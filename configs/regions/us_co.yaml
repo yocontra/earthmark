@@ -1,0 +1,19 @@
+region: us_co
+name: Colorado high desert
+state: COLORADO
+bounds: [-108.60, 37.20, -108.40, 37.40]
+resolution_m: 1.0
+data_root: data_hires/regions/us_co
+metric_crs: EPSG:32612
+source: 3dep
+aois:
+  co_train:
+    bbox: [-108.60, 37.20, -108.50, 37.30]
+    role: train
+    sensitivity: public
+  co_heldout:
+    bbox: [-108.50, 37.30, -108.40, 37.40]
+    role: heldout
+    sensitivity: public
+test_sites: [co_heldout]
+seed_coordinates: {}

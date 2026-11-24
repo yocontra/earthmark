@@ -42,6 +42,9 @@ PRIVATE_DIRS = {
     "review",
     "review_site",
     "web/dist",
+    "data_hires",
+    "runs/hires",
+    "review_hires",
 }
 TEXT_SUFFIXES = {
     ".html",
@@ -96,13 +99,31 @@ _EXTERNAL_SCRIPT_RE = re.compile(
 # --------------------------------------------------------------------------- #
 # Files
 # --------------------------------------------------------------------------- #
-_GENERATED = {"data", "runs", "review", "review_site", "web/dist"}
+_GENERATED = {
+    "data",
+    "runs",
+    "review",
+    "review_site",
+    "web/dist",
+    "data_hires",
+    "runs/hires",
+    "review_hires",
+}
 
 
 def _is_generated(relative: Path) -> bool:
     posix = relative.as_posix()
     return posix in _GENERATED or posix.startswith(
-        ("data/", "runs/", "review/", "review_site/", "web/dist/")
+        (
+            "data/",
+            "runs/",
+            "review/",
+            "review_site/",
+            "web/dist/",
+            "data_hires/",
+            "runs/hires/",
+            "review_hires/",
+        )
     )
 
 
@@ -117,7 +138,16 @@ def _walk_files(root: Path) -> list[Path]:
             not in {".git", ".venv", "node_modules", "__pycache__", ".ruff_cache", ".pytest_cache"}
             and not (relative / name)
             .as_posix()
-            .startswith(("data/", "runs/", "review/", "review_site/", "web/dist/"))
+            .startswith((
+            "data/",
+            "runs/",
+            "review/",
+            "review_site/",
+            "web/dist/",
+            "data_hires/",
+            "runs/hires/",
+            "review_hires/",
+        ))
         ]
         files.extend(Path(current) / name for name in filenames)
     return files

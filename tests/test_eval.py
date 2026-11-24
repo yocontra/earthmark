@@ -451,12 +451,12 @@ def _write_stack(path: Path, lat: float, lon: float, size: int = 1000) -> None:
         driver="GTiff",
         width=size,
         height=size,
-        count=3,
+        count=6,
         dtype="float32",
         crs="EPSG:32612",
         transform=from_origin(x - size / 2, y + size / 2, 1.0, 1.0),
     ) as dataset:
-        dataset.write(np.ones((3, size, size), dtype="float32"))
+        dataset.write(np.ones((6, size, size), dtype="float32"))
 
 
 async def test_evaluate_run_filters_gt_to_fold_and_run_aois(tmp_path: Path) -> None:

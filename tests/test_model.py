@@ -106,7 +106,7 @@ def _checkpoint_unet(path: Path) -> Path:
 
 def _write_stack(path: Path, *, size: int = 260, seed: int = 3) -> Path:
     rng = np.random.default_rng(seed)
-    data = rng.random((3, size, size)).astype(np.float32)
+    data = rng.random((6, size, size)).astype(np.float32)
     data[:, :20, :20] = -9999.0
     path.parent.mkdir(parents=True, exist_ok=True)
     with rasterio.open(
@@ -115,7 +115,7 @@ def _write_stack(path: Path, *, size: int = 260, seed: int = 3) -> Path:
         driver="GTiff",
         height=size,
         width=size,
-        count=3,
+        count=6,
         dtype="float32",
         crs="EPSG:32612",
         transform=from_origin(500_000.0, 3_700_000.0, 1.0, 1.0),

@@ -125,7 +125,7 @@ def _write_stack(path: Path, center_lon: float, center_lat: float, size: int = 2
     projector = Transformer.from_crs("EPSG:4326", UTM, always_xy=True)
     center_x, center_y = projector.transform(center_lon, center_lat)
     transform = Affine(1.0, 0.0, center_x - size / 2, 0.0, -1.0, center_y + size / 2)
-    bands = np.ones((3, size, size), dtype=np.float32)
+    bands = np.ones((6, size, size), dtype=np.float32)
     bands[1] += np.linspace(0.0, 1.0, size, dtype=np.float32)[None, :]
     path.parent.mkdir(parents=True, exist_ok=True)
     with rasterio.open(
@@ -134,7 +134,7 @@ def _write_stack(path: Path, center_lon: float, center_lat: float, size: int = 2
         driver="GTiff",
         height=size,
         width=size,
-        count=3,
+        count=6,
         dtype="float32",
         crs=UTM,
         transform=transform,
@@ -170,7 +170,7 @@ async def test_bootstrap_splits_and_validation(tmp_path: Path) -> None:
 
     splits_path = gpkg.parent / "splits.json"
     manifest = json.loads(splits_path.read_text(encoding="utf-8"))
-    assert manifest["fold_roles"]["0"] == "test"
+    assert manifest["fold_roles"]["0"] == "sample"
     assert manifest["counts"]["0"] == 10
     assert len(manifest["test_centers"]) >= 3
 

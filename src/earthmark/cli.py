@@ -24,6 +24,12 @@ chips_app = typer.Typer(no_args_is_help=True)
 eval_app = typer.Typer(no_args_is_help=True)
 findings_app = typer.Typer(no_args_is_help=True)
 web_app = typer.Typer(no_args_is_help=True)
+hires_app = typer.Typer(no_args_is_help=True)
+hires_labels_app = typer.Typer(no_args_is_help=True)
+hires_statewide_app = typer.Typer(no_args_is_help=True)
+hires_app.add_typer(hires_labels_app, name="labels")
+hires_app.add_typer(hires_statewide_app, name="statewide")
+app.add_typer(hires_app, name="hires")
 app.add_typer(sites_app, name="sites")
 app.add_typer(labels_app, name="labels")
 app.add_typer(patches_app, name="patches")
@@ -114,6 +120,388 @@ async def terrain(
         f"[green]terrain[/green] {result.stack} crs={result.crs} "
         f"res={result.resolution_m} valid={result.valid_fraction:.3f}"
     )
+
+
+@hires_app.command("preflight")
+@async_command
+async def hires_preflight(
+    region: Annotated[str, typer.Option()] = "az_hires",
+    out: Annotated[Path | None, typer.Option()] = None,
+) -> None:
+    """Verify QL1 density and tile coverage for every sample/training AOI."""
+    from .hires_data import preflight_region, preflight_summary
+
+    cfg = await load_region(region)
+    target = out if out is not None else Path(cfg.data_root) / "preflight"
+    report = await preflight_region(cfg, out_dir=target)
+    console.print(preflight_summary(report))
+    if not report.get("passed", False):
+        raise typer.Exit(1)
+
+
+@hires_app.command("fetch")
+@async_command
+async def hires_fetch(
+    region: Annotated[str, typer.Option()] = "az_hires",
+    aoi: Annotated[str, typer.Option()] = "circlestone",
+    kind: Annotated[str, typer.Option()] = "lidar",
+) -> None:
+    """Download every QL1 LAZ tile intersecting an AOI plus its 200 m clip."""
+    from .hires_data import fetch_aoi_lidar
+
+    cfg = await load_region(region)
+    if kind != "lidar":
+        msg = "--kind must be lidar for hi-res"
+        raise typer.BadParameter(msg)
+    path = await fetch_aoi_lidar(cfg, aoi, out_dir=Path(cfg.data_root) / "raw")
+    console.print(f"[green]fetched[/green] {path}")
+
+
+@hires_app.command("terrain")
+@async_command
+async def hires_terrain(
+    region: Annotated[str, typer.Option()] = "az_hires",
+    aoi: Annotated[str, typer.Option()] = "circlestone",
+    resolution: Annotated[float, typer.Option()] = 0.5,
+) -> None:
+    """Build the six-band terrain stack and four azimuth stacks for one AOI."""
+    from .hires_data import build_aoi_terrain
+
+    cfg = await load_region(region)
+    result = await build_aoi_terrain(
+        cfg,
+        aoi,
+        data_root=Path(cfg.data_root),
+        resolution_m=resolution,
+    )
+    console.print(
+        f"[green]terrain[/green] {result.stack} crs={result.crs} "
+        f"res={result.resolution_m} valid={result.valid_fraction:.3f}"
+    )
+
+
+@hires_labels_app.command("assign")
+@async_command
+async def hires_labels_assign(
+    region: Annotated[str, typer.Option()] = "az_hires",
+    gpkg: Annotated[Path, typer.Option()] = Path("data_hires/labels/az_hires.gpkg"),
+    seed: Annotated[int, typer.Option()] = 42,
+) -> None:
+    """Assign role-aware grouped folds (sample/heldout 0, validation 1, train 2-4)."""
+    from .labels import assign_gpkg_splits
+
+    cfg = await load_region(region)
+    folds = await assign_gpkg_splits(gpkg, cfg, seed=seed)
+    console.print(f"[green]labels[/green] folds={folds}")
+
+
+@hires_labels_app.command("validate")
+@async_command
+async def hires_labels_validate(
+    region: Annotated[str, typer.Option()] = "az_hires",
+    gpkg: Annotated[Path, typer.Option()] = Path("data_hires/labels/az_hires.gpkg"),
+    sample: Annotated[Path | None, typer.Option()] = None,
+    heldout: Annotated[Path | None, typer.Option()] = None,
+) -> None:
+    """Check role folds, sample census, heldout counts, and 520 m isolation."""
+    from .labels import validate_hires_labels
+
+    cfg = await load_region(region)
+    errors = validate_hires_labels(gpkg, cfg, sample_gpkg=sample, heldout_gpkg=heldout)
+    if errors:
+        for error in errors:
+            console.print(f"[red]{error}[/red]")
+        raise typer.Exit(1)
+    console.print("[green]labels valid[/green]")
+
+
+@hires_app.command("label-freeze")
+@async_command
+async def hires_label_freeze(
+    region: Annotated[str, typer.Option()] = "az_hires",
+    samples: Annotated[Path, typer.Option()] = Path("data_hires/labels/sample_frozen.gpkg"),
+    heldout: Annotated[Path, typer.Option()] = Path(
+        "data_hires/labels/heldout_frozen.gpkg"
+    ),
+    source: Annotated[Path, typer.Option()] = Path("data_hires/labels/az_hires.gpkg"),
+    annotator: Annotated[str, typer.Option()] = "",
+    qgis_scale: Annotated[str, typer.Option()] = "",
+) -> None:
+    """Freeze the four sample polygons and the heldout feature set with hashes."""
+    from datetime import UTC, datetime
+
+    from .hires import HELDOUT_MIN_FEATURES, SAMPLE_FEATURES
+    from .labels import freeze_label_subset
+
+    cfg = await load_region(region)
+    _ = cfg
+    metadata = {
+        "frozen_at": datetime.now(UTC).isoformat(),
+        "annotator": annotator,
+        "qgis_scale": qgis_scale,
+    }
+    sample_path, sample_payload = freeze_label_subset(
+        source, samples, names=SAMPLE_FEATURES, metadata=metadata, expected_role="sample"
+    )
+    console.print(f"[green]frozen[/green] {sample_path} n={sample_payload['features']}")
+    if heldout.exists() or source.exists():
+        frame = __import__("geopandas").read_file(source, layer="features")
+        names = frame["feature_id"].astype(str).tolist()
+        if len(names) >= HELDOUT_MIN_FEATURES:
+            held_path, held_payload = freeze_label_subset(
+                source,
+                heldout,
+                names=names[:HELDOUT_MIN_FEATURES],
+                metadata=metadata,
+                expected_role="heldout",
+            )
+            console.print(f"[green]frozen[/green] {held_path} n={held_payload['features']}")
+        else:
+            console.print(
+                f"[yellow]heldout not frozen: {len(names)} features "
+                f"< {HELDOUT_MIN_FEATURES}[/yellow]"
+            )
+
+
+@hires_app.command("patches")
+@async_command
+async def hires_patches(
+    region: Annotated[str, typer.Option()] = "az_hires",
+    size: Annotated[int, typer.Option()] = 224,
+    positive_per_feature: Annotated[int, typer.Option()] = 20,
+    negative_per_feature: Annotated[int, typer.Option()] = 40,
+    out: Annotated[Path, typer.Option()] = Path("data_hires/patches"),
+    labels: Annotated[Path, typer.Option()] = Path("data_hires/labels/az_hires.gpkg"),
+) -> None:
+    """Build azimuth-aware 112 m polygon patches."""
+    from .hires_chips import build_hires_patches
+
+    cfg = await load_region(region)
+    stats = await build_hires_patches(
+        cfg,
+        labels,
+        derived_dir=Path(cfg.data_root) / "derived",
+        out_dir=out,
+        size=size,
+        positive_per_feature=positive_per_feature,
+        negative_per_feature=negative_per_feature,
+    )
+    console.print(
+        f"[green]patches[/green] +{stats.positive_patches} -{stats.negative_patches} "
+        f"dropped={len(stats.dropped_features)}"
+    )
+
+
+@hires_app.command("chips")
+@async_command
+async def hires_chips(
+    region: Annotated[str, typer.Option()] = "az_hires",
+    size: Annotated[int, typer.Option()] = 1024,
+    stride: Annotated[int, typer.Option()] = 256,
+    out: Annotated[Path, typer.Option()] = Path("data_hires/chips"),
+    labels: Annotated[Path, typer.Option()] = Path("data_hires/labels/az_hires.gpkg"),
+) -> None:
+    """Build 512 m chips with binary polygon masks and 520 m fold isolation."""
+    from .hires_chips import build_hires_chips
+
+    cfg = await load_region(region)
+    stats = await build_hires_chips(
+        cfg,
+        labels,
+        derived_dir=Path(cfg.data_root) / "derived",
+        out_dir=out,
+        size=size,
+        stride=stride,
+    )
+    console.print(
+        f"[green]chips[/green] +{stats.positive_chips} -{stats.negative_chips}"
+    )
+
+
+@hires_app.command("train")
+@async_command
+async def hires_train(
+    config: Annotated[Path, typer.Option()] = Path("configs/train_az_hires.yaml"),
+    run_id: Annotated[str, typer.Option()] = "iter1",
+    region: Annotated[str, typer.Option()] = "az_hires",
+    patches: Annotated[Path, typer.Option()] = Path("data_hires/patches"),
+    chips: Annotated[Path, typer.Option()] = Path("data_hires/chips"),
+    labels: Annotated[Path, typer.Option()] = Path("data_hires/labels/az_hires.gpkg"),
+    init_patch: Annotated[Path | None, typer.Option()] = None,
+    init_unet: Annotated[Path | None, typer.Option()] = None,
+) -> None:
+    """Train patch/U-Net on folds 2-4 and freeze fold-1 thresholds."""
+    from .config import load_train
+    from .hires_train import train_hires
+
+    cfg = await load_region(region)
+    manifest = await train_hires(
+        cfg,
+        await load_train(str(config)),
+        run_dir=Path("runs/hires") / run_id,
+        patches_dir=patches,
+        chips_dir=chips,
+        labels_gpkg=labels,
+        init_patch=init_patch,
+        init_unet=init_unet,
+    )
+    console.print(f"[green]trained[/green] {manifest['run_id']}")
+
+
+@hires_app.command("hillclimb")
+@async_command
+async def hires_hillclimb(
+    run_id: Annotated[str, typer.Option()] = "iter1",
+    region: Annotated[str, typer.Option()] = "az_hires",
+    labels: Annotated[Path, typer.Option()] = Path("data_hires/labels/sample_frozen.gpkg"),
+    resolution: Annotated[float, typer.Option()] = 1.0,
+) -> None:
+    """Evaluate the sample set and record the iteration; stop on PASS_SAMPLE."""
+    from datetime import UTC, datetime
+
+    from .hires_eval import sample_evaluation
+
+    cfg = await load_region(region)
+    run_dir = Path("runs/hires") / run_id
+    payload = sample_evaluation(
+        cfg,
+        run_dir,
+        data_root=Path(cfg.data_root),
+        resolution=resolution,
+        label_gpkg=labels,
+        artifact="sample_1m.json" if resolution >= 1.0 else "sample.json",
+    )
+    lines = [
+        f"## {run_id} ({datetime.now(UTC).date().isoformat()})",
+        "",
+        f"- resolution: {resolution} m",
+        f"- hits: {payload['hit_count']}/{len(payload['features'])}",
+        f"- bbox passes: {payload['bbox_pass_count']}/{len(payload['features'])}",
+        f"- density: {payload['density_per_km2']} /km2",
+        f"- failures: {payload['failures']}",
+        "",
+    ]
+    iterations = run_dir / "iterations.md"
+    iterations.parent.mkdir(parents=True, exist_ok=True)
+    with iterations.open("a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
+    console.print("\n".join(lines))
+    if not payload["passes"]:
+        raise typer.Exit(1)
+    (run_dir / ("PASS_SAMPLE" if resolution < 1.0 else "PASS_SAMPLE_1M")).write_text(
+        datetime.now(UTC).isoformat() + "\n", encoding="utf-8"
+    )
+
+
+@hires_app.command("city")
+@async_command
+async def hires_city(
+    run_id: Annotated[str, typer.Option()] = "iter1",
+    region: Annotated[str, typer.Option()] = "az_hires",
+) -> None:
+    """Screen city test AOIs with known-site masks and top-20 review sheets."""
+    from .hires_eval import city_evaluation
+
+    cfg = await load_region(region)
+    payload = city_evaluation(cfg, Path("runs/hires") / run_id, data_root=Path(cfg.data_root))
+    console.print(f"[green]city[/green] passes={payload['passes']}")
+    if not payload["passes"]:
+        raise typer.Exit(1)
+
+
+@hires_app.command("negative")
+@async_command
+async def hires_negative(
+    run_id: Annotated[str, typer.Option()] = "iter1",
+    region: Annotated[str, typer.Option()] = "az_hires",
+) -> None:
+    """Measure false positives on eval-only negative controls."""
+    from .hires_eval import negative_evaluation
+
+    cfg = await load_region(region)
+    payload = negative_evaluation(cfg, Path("runs/hires") / run_id, data_root=Path(cfg.data_root))
+    console.print(f"[green]negative[/green] fp/km2={payload['fp_per_km2']}")
+    if not payload["passes"]:
+        raise typer.Exit(1)
+
+
+@hires_app.command("eval-heldout")
+@async_command
+async def hires_eval_heldout(
+    run_id: Annotated[str, typer.Option()] = "iter1",
+    region: Annotated[str, typer.Option()] = "az_hires",
+) -> None:
+    """Run the single frozen held-out evaluation."""
+    from .hires_eval import heldout_evaluation
+
+    cfg = await load_region(region)
+    payload = heldout_evaluation(cfg, Path("runs/hires") / run_id, data_root=Path(cfg.data_root))
+    console.print(f"[green]heldout[/green] recall={payload['site_recall']}")
+    if not payload["passes"]:
+        raise typer.Exit(1)
+
+
+@hires_app.command("acceptance")
+@async_command
+async def hires_acceptance(
+    run_id: Annotated[str, typer.Option()] = "iter1",
+    config: Annotated[Path, typer.Option()] = Path("configs/train_az_hires.yaml"),
+) -> None:
+    """Write acceptance.json: one row per gate, missing artifacts fail."""
+    from .config import load_train
+    from .hires_acceptance import write_acceptance
+
+    cfg = await load_train(str(config))
+    path = write_acceptance(Path("runs/hires") / run_id, cfg.gates)
+    console.print(f"[green]acceptance[/green] {path}")
+
+
+@hires_app.command("cross-region")
+@async_command
+async def hires_cross_region(
+    run_id: Annotated[str, typer.Option()] = "iter1",
+) -> None:
+    """Zero-shot audit of Mexico, Colorado, and Alaska; writes cross_region.json."""
+    from .hires_eval import cross_region_evaluation
+
+    payload = await cross_region_evaluation(Path("runs/hires") / run_id)
+    console.print(f"[green]cross-region[/green] passes={payload['passes']}")
+    if not payload["passes"]:
+        raise typer.Exit(1)
+
+
+@hires_statewide_app.command("prepare")
+@async_command
+async def hires_statewide_prepare(
+    region: Annotated[str, typer.Option()] = "az",
+    workers: Annotated[int, typer.Option()] = 2,
+) -> None:
+    """Blocked until sample/city/negative/heldout/1 m gates pass."""
+    from .hires_acceptance import require_all_passed
+
+    _ = (region, workers)
+    require_all_passed(Path("runs/hires/iter1"))
+    console.print(
+        "[yellow]statewide prepare is gated; gate artifacts passed, run the tile builder[/yellow]"
+    )
+    raise typer.Exit(2)
+
+
+@hires_statewide_app.command("screen")
+@async_command
+async def hires_statewide_screen(
+    run_id: Annotated[str, typer.Option()] = "PASS",
+    stride_coarse: Annotated[int, typer.Option()] = 50,
+    stride_fine: Annotated[int, typer.Option()] = 5,
+    max_candidates: Annotated[int, typer.Option()] = 10000,
+) -> None:
+    """Blocked until all gates pass; never runs 5 m statewide."""
+    from .hires_acceptance import require_all_passed
+
+    _ = (stride_coarse, stride_fine, max_candidates)
+    require_all_passed(Path("runs/hires") / run_id)
+    console.print("[yellow]statewide screen is gated[/yellow]")
+    raise typer.Exit(2)
 
 
 @sites_app.command("build")

@@ -1,0 +1,46 @@
+seed: 42
+stack_bands: [dem, slrm_5m, svf_5m, positive_openness_5m, slope, hillshade_315]
+patch:
+  size: 224
+  in_channels: 6
+  encoder: convnext_tiny
+  positive_per_feature: 20
+  negative_per_feature: 40
+  batch_size: 32
+  epochs: 20
+  lr: 0.0001
+unet:
+  size: 1024
+  in_channels: 6
+  encoder: tu-hrnet_w18
+  batch_size: 2
+  epochs: 40
+  lr: 0.0001
+  weight_decay: 0.0001
+  patience: 8
+  pos_weight: 10
+  loss: bce_dice_lovasz
+  sigma_manual: 3.0
+  sigma_weak: 10.0
+ssl:
+  enabled: false
+  method: dino
+  epochs: 100
+  gpu: 2xa100
+  exclude_buffer_m: 520
+gates:
+  sample_iou_min: 0.50
+  sample_bbox_center_max_m: 5.0
+  sample_bbox_corner_max_m: 10.0
+  sample_bbox_iou_min: 0.60
+  sample_boundary_p95_m: 5.0
+  sample_max_ordinal_rank: 3
+  sample_max_density_per_km2: 1.0
+  city_max_density_per_km2: 0.2
+  city_top20_max_plausible: 1
+  negative_min_aois: 8
+  negative_max_fp_per_km2: 0.5
+  heldout_min_features: 50
+  heldout_min_sites: 20
+  heldout_min_site_recall: 0.80
+  heldout_max_fp_per_km2: 0.5

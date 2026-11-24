@@ -6,6 +6,15 @@ Open LiDAR candidate detector for ancestral earthworks in the US Southwest. Eart
 
 *Circlestone, a known circular stone enclosure, in 1 m USGS 3DEP terrain. The ring is visible as a low-contrast circle near the centre of each panel. The pilot model's nearest candidate to this ring is 884 m away; its top-ranked candidate is 1,934 m away.*
 
+## Hi-res structure-boundary model
+
+The next stage is a 0.5 m lidar **structure-footprint** model, not a coarse
+candidate-centre model: six-band terrain (dem, 5 m SLRM, 5 m SVF, 5 m positive
+openness, slope, hillshade), filled manual polygons, AOI-first U-Net masks, and
+bbox centre/corner/IoU/boundary gates. See [docs/HIRES.md](docs/HIRES.md) for
+the exact commands, preflight measurements, and the current blockers (QL1 at
+Cane Spring, missing manual polygons/held-out labels, no field access).
+
 ## What this is
 
 - A reproducible pipeline for public LiDAR: 3DEP 1 m DEM → hillshade, slope, 10 m local relief model → 3-band terrain stack → ranked candidates.

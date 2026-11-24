@@ -49,7 +49,7 @@ def _latlon(transform: Affine, row: float, col: float) -> tuple[float, float]:
 
 def _write_stack(path: Path) -> None:
     transform = _transform()
-    bands = np.ones((3, STACK_SIZE, STACK_SIZE), dtype=np.float32)
+    bands = np.ones((6, STACK_SIZE, STACK_SIZE), dtype=np.float32)
     rows = np.arange(STACK_SIZE, dtype=np.float32)[:, None]
     bands[0] += rows / STACK_SIZE
     bands[2] += np.linspace(0.0, 1.0, STACK_SIZE, dtype=np.float32)[None, :]
@@ -60,7 +60,7 @@ def _write_stack(path: Path) -> None:
         driver="GTiff",
         height=STACK_SIZE,
         width=STACK_SIZE,
-        count=3,
+        count=6,
         dtype="float32",
         crs=UTM,
         transform=transform,
@@ -167,7 +167,7 @@ async def test_patches_keys_counts_and_isolation(tmp_path: Path) -> None:
             "valid_mask",
         }
         assert shard["x"].dtype == np.float16
-        assert shard["x"].shape[1:] == (3, PATCH_SIZE, PATCH_SIZE)
+        assert shard["x"].shape[1:] == (6, PATCH_SIZE, PATCH_SIZE)
         assert shard["valid_mask"].shape[1:] == (PATCH_SIZE, PATCH_SIZE)
         assert shard["transform"].shape[1:] == (6,)
         assert np.isfinite(shard["x"]).all()
@@ -237,7 +237,7 @@ async def test_chips_keys_heatmaps_and_stats(tmp_path: Path) -> None:
         shard = _read_shard(chip_dir / str(path_value))
         assert set(shard) == {"x", "y", "meta"}
         assert shard["x"].dtype == np.float16
-        assert shard["x"].shape[1:] == (3, CHIP_SIZE, CHIP_SIZE)
+        assert shard["x"].shape[1:] == (6, CHIP_SIZE, CHIP_SIZE)
         assert shard["y"].shape[1:] == (CHIP_SIZE, CHIP_SIZE)
         assert np.isfinite(shard["x"]).all()
         assert np.isfinite(shard["y"]).all()

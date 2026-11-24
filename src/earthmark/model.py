@@ -46,6 +46,7 @@ RANK_I_FRACTION: Final = 0.1
 RANK_II_FRACTION: Final = 0.4
 MAX_BAND_VALUE: Final = 1.0
 BANDS: Final = 3
+RGB_CHANNELS: Final = 3
 STACK_DIMS: Final = 3
 SENTINEL_TOLERANCE: Final = 0.5
 PROB_BATCH_SIZE: Final = 128
@@ -64,12 +65,47 @@ def resolve_device(prefer: str | torch.device | None = None) -> torch.device:
     return torch.device("cpu")
 
 
-class PatchClassifier(nn.Module):
-    """ImageNet ResNet-18 with one logit over 3x112x112 terrain crops."""
+def _adapt_first_conv(model: nn.Module, in_channels: int) -> None:
+    """Replace the first Conv2d for a non-RGB band count, preserving weights."""
+    for name, module in model.named_modules():
+        if isinstance(module, nn.Conv2d) and module.in_channels == RGB_CHANNELS:
+            weight = module.weight.detach()
+            new_weight = weight.mean(dim=1, keepdim=True).repeat(1, in_channels, 1, 1)
+            new_conv = nn.Conv2d(
+                in_channels,
+                module.out_channels,
+                kernel_size=module.kernel_size,
+                stride=module.stride,
+                padding=module.padding,
+                dilation=module.dilation,
+                groups=module.groups,
+                bias=module.bias is not None,
+                padding_mode=module.padding_mode,
+            )
+            new_conv.weight.data.copy_(new_weight * (3.0 / in_channels))
+            if module.bias is not None:
+                new_conv.bias.data.copy_(module.bias.data)
+            parent_name, _, child_name = name.rpartition(".")
+            parent = model.get_submodule(parent_name) if parent_name else model
+            setattr(parent, child_name, new_conv)
+            return
 
-    def __init__(self, *, pretrained: bool = True) -> None:
+
+class PatchClassifier(nn.Module):
+    """timm patch encoder with one logit over an arbitrary band count."""
+
+    def __init__(
+        self,
+        *,
+        pretrained: bool = True,
+        encoder: str = "resnet18",
+        in_channels: int = 3,
+    ) -> None:
         super().__init__()
-        self.net = timm.create_model("resnet18", pretrained=pretrained, num_classes=1)
+        self.net = timm.create_model(encoder, pretrained=pretrained, num_classes=1)
+        if in_channels != RGB_CHANNELS:
+            _adapt_first_conv(self.net, in_channels)
+        self.in_channels = in_channels
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Return one logit per crop, shape ``(batch,)``."""
@@ -77,17 +113,26 @@ class PatchClassifier(nn.Module):
 
 
 class ContextUNet(nn.Module):
-    """EfficientNet-B0 U-Net predicting a structure heatmap for context chips."""
+    """smp U-Net with a configurable encoder and band count."""
 
-    def __init__(self, *, pretrained: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        pretrained: bool = True,
+        encoder: str = "efficientnet-b0",
+        in_channels: int = 3,
+    ) -> None:
         super().__init__()
         encoder_weights = "imagenet" if pretrained else None
+        if encoder.startswith("tu-"):
+            encoder_weights = "imagenet" if pretrained else None
         self.net = smp.Unet(
-            encoder_name="efficientnet-b0",
+            encoder_name=encoder,
             encoder_weights=encoder_weights,
-            in_channels=3,
+            in_channels=in_channels,
             classes=1,
         )
+        self.in_channels = in_channels
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Return logits, shape ``(batch, 1, height, width)``."""
@@ -101,18 +146,28 @@ def _move(model: nn.Module, device: torch.device | str | None) -> nn.Module:
 
 
 def build_patch(
-    *, pretrained: bool = True, device: torch.device | str | None = None
+    *,
+    pretrained: bool = True,
+    device: torch.device | str | None = None,
+    encoder: str = "resnet18",
+    in_channels: int = 3,
 ) -> PatchClassifier:
     """Build the patch classifier; ``pretrained`` downloads ImageNet weights."""
-    model = PatchClassifier(pretrained=pretrained)
+    model = PatchClassifier(pretrained=pretrained, encoder=encoder, in_channels=in_channels)
     if device is not None:
         model = cast("PatchClassifier", _move(model, device))
     return model.eval()
 
 
-def build_unet(*, pretrained: bool = True, device: torch.device | str | None = None) -> ContextUNet:
+def build_unet(
+    *,
+    pretrained: bool = True,
+    device: torch.device | str | None = None,
+    encoder: str = "efficientnet-b0",
+    in_channels: int = 3,
+) -> ContextUNet:
     """Build the context U-Net; ``pretrained`` downloads ImageNet encoder weights."""
-    model = ContextUNet(pretrained=pretrained)
+    model = ContextUNet(pretrained=pretrained, encoder=encoder, in_channels=in_channels)
     if device is not None:
         model = cast("ContextUNet", _move(model, device))
     return model.eval()
@@ -153,27 +208,39 @@ def _load_state(path: Path) -> dict[str, torch.Tensor]:
     return _strip_module_prefix(_extract_state_dict(blob))
 
 
-def load_patch(path: Path, device: torch.device | str | None = None) -> PatchClassifier:
+def load_patch(
+    path: Path,
+    device: torch.device | str | None = None,
+    *,
+    encoder: str = "resnet18",
+    in_channels: int = 3,
+) -> PatchClassifier:
     """Load a patch checkpoint; never downloads weights."""
-    model = PatchClassifier(pretrained=False)
+    model = PatchClassifier(pretrained=False, encoder=encoder, in_channels=in_channels)
     model.load_state_dict(_load_state(path))
     model.eval()
     return cast("PatchClassifier", _move(model, device))
 
 
-def load_unet(path: Path, device: torch.device | str | None = None) -> ContextUNet:
+def load_unet(
+    path: Path,
+    device: torch.device | str | None = None,
+    *,
+    encoder: str = "efficientnet-b0",
+    in_channels: int = 3,
+) -> ContextUNet:
     """Load a U-Net checkpoint; never downloads weights."""
-    model = ContextUNet(pretrained=False)
+    model = ContextUNet(pretrained=False, encoder=encoder, in_channels=in_channels)
     model.load_state_dict(_load_state(path))
     model.eval()
     return cast("ContextUNet", _move(model, device))
 
 
 def _prepare_stack(stack: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Clamp a 3-band stack to [0, 1] and return an all-band validity mask."""
+    """Clamp a (C, H, W) stack to [0, 1] and return an all-band validity mask."""
     arr = np.asarray(stack, dtype=np.float32)
-    if arr.ndim != STACK_DIMS or arr.shape[0] != BANDS:
-        msg = f"stack must be (3, H, W); got {arr.shape}"
+    if arr.ndim != STACK_DIMS or arr.shape[0] < 1:
+        msg = f"stack must be (C, H, W); got {arr.shape}"
         raise ValueError(msg)
     finite = np.isfinite(arr)
     sentinel = np.abs(arr - NODATA_VALUE) < SENTINEL_TOLERANCE
@@ -446,10 +513,10 @@ def predict_unet(
 ) -> np.ndarray:
     """Run the U-Net on one ``(3, H, W)`` chip and return a same-size heatmap."""
     arr = np.asarray(chip, dtype=np.float32)
-    if arr.ndim == STACK_DIMS and arr.shape[0] != BANDS and arr.shape[-1] == BANDS:
+    if arr.ndim == STACK_DIMS and arr.shape[-1] in (3, 6) and arr.shape[0] not in (3, 6):
         arr = np.moveaxis(arr, -1, 0)
-    if arr.ndim != STACK_DIMS or arr.shape[0] != BANDS:
-        msg = f"chip must be (3, H, W); got {arr.shape}"
+    if arr.ndim != STACK_DIMS or arr.shape[0] < 1:
+        msg = f"chip must be (C, H, W); got {arr.shape}"
         raise ValueError(msg)
     arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
     np.clip(arr, 0.0, MAX_BAND_VALUE, out=arr)
@@ -479,8 +546,8 @@ def extract_chip(
     the original array (negative if padding was needed).
     """
     arr = np.asarray(stack, dtype=np.float32)
-    if arr.ndim != STACK_DIMS or arr.shape[0] != BANDS:
-        msg = f"stack must be (3, H, W); got {arr.shape}"
+    if arr.ndim != STACK_DIMS or arr.shape[0] < 1:
+        msg = f"stack must be (C, H, W); got {arr.shape}"
         raise ValueError(msg)
     half = size // 2
     top = row - half

@@ -96,11 +96,19 @@ async def test_build_terrain_writes_all_products(tmp_path: Path) -> None:
         "dem_1m.tif",
         "hillshade_315.tif",
         "hillshade_45.tif",
-        "lrm_10m.tif",
+        "hillshade_135.tif",
+        "hillshade_225.tif",
+        "slrm_5m.tif",
+        "svf_5m.tif",
+        "positive_openness_5m.tif",
+        "lrm_5m.tif",
         "slope.tif",
         "stack.tif",
+        "stack_az315.tif",
         "preview.png",
+        "preview_0.25m.png",
         "preview.json",
+        "terrain_qa.json",
         "manifest.json",
     ):
         assert (result.out_dir / name).exists(), name
@@ -113,7 +121,7 @@ async def test_build_terrain_writes_all_products(tmp_path: Path) -> None:
 
     with rasterio.open(result.stack) as ds:
         stack = ds.read()
-        assert stack.shape == (3, 400, 400)
+        assert stack.shape == (6, 400, 400)
         assert stack.dtype == np.float32
         assert ds.nodata == pytest.approx(-9999.0)
         assert ds.crs is not None
@@ -124,7 +132,7 @@ async def test_build_terrain_writes_all_products(tmp_path: Path) -> None:
     assert stack[:, valid].max() <= 1.0
     assert stack[:, valid].min() < stack[:, valid].max()
 
-    lrm = terrain_stats(result.out_dir / "lrm_10m.tif")
+    lrm = terrain_stats(result.out_dir / "slrm_5m.tif")
     assert isinstance(lrm["mean"], float)
     assert abs(lrm["mean"]) < 0.05
     assert lrm["nodata"] == pytest.approx(-9999.0)
@@ -132,7 +140,14 @@ async def test_build_terrain_writes_all_products(tmp_path: Path) -> None:
     manifest = json.loads((result.out_dir / "manifest.json").read_text())
     assert manifest["aoi"] == "demo"
     assert manifest["valid_fraction_gate"] is True
-    assert manifest["stack_bands"] == ["lrm_10m", "hillshade_315", "slope"]
+    assert manifest["stack_bands"] == [
+        "dem",
+        "slrm_5m",
+        "svf_5m",
+        "positive_openness_5m",
+        "slope",
+        "hillshade_315",
+    ]
 
     preview = json.loads((result.out_dir / "preview.json").read_text())
     assert preview["crs"] == UTM
@@ -181,7 +196,8 @@ def test_pdal_pipeline_uses_ground_class_and_idw(tmp_path: Path) -> None:
     dest = tmp_path / "dem_0.5m.tif"
     stages = _pdal_pipeline([laz], dest, 0.5, use_smrf=False)
     assert stages[0] == {"type": "readers.las", "filename": str(laz)}
-    assert {"type": "filters.range", "limits": "Classification[2:2]"} in stages
+    expected_limits = "Classification[2:2],Classification[8:8],Classification[20:20]"
+    assert {"type": "filters.range", "limits": expected_limits} in stages
     writer = stages[-1]
     assert writer["type"] == "writers.gdal"
     assert writer["output_type"] == "idw"

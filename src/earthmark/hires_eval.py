@@ -1,0 +1,724 @@
+"""Hi-res gate evaluation: sample, city, negative controls, held-out.
+
+Every function reads the frozen thresholds and checkpoints, runs AOI-first mask
+inference, and writes a JSON artifact with the exact n, density, and CI used by
+the acceptance table. The evaluators never train on sample or held-out labels.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Final
+
+import geopandas as gpd
+import numpy as np
+import pandas as pd
+import torch
+from scipy import stats
+from shapely import wkt
+from shapely.geometry import Point, box
+from shapely.geometry.base import BaseGeometry
+
+from .config import RegionConfig
+from .hires import (
+    AZIMUTHS,
+    CITY_MAX_DENSITY_PER_KM2,
+    CITY_TOP20_MAX_PLAUSIBLE,
+    HELDOUT_BBOX_CENTER_MAX_M,
+    HELDOUT_BBOX_CORNER_MAX_M,
+    HELDOUT_BBOX_PASS_FRACTION,
+    HELDOUT_MAX_FP_PER_KM2,
+    HELDOUT_MIN_FEATURES,
+    HELDOUT_MIN_SITE_RECALL,
+    HELDOUT_MIN_SITES,
+    NEGATIVE_MAX_FP_PER_KM2,
+    NEGATIVE_MIN_AOIS,
+    SAMPLE_FEATURES,
+    SAMPLE_MAX_DENSITY_PER_KM2,
+    Thresholds,
+    aoi_bbox,
+    bbox_metrics,
+    metric_crs_for,
+    read_thresholds,
+    score_sample,
+)
+from .infer import (
+    predict_unet_aoi,
+    read_stack,
+    segment_components,
+    write_candidates,
+)
+from .model import load_patch, load_unet, resolve_device
+from .types import Candidate
+
+LOGGER = logging.getLogger(__name__)
+
+CITY_MASK_BUFFER_M: Final[float] = 500.0
+MIN_ANALYZABLE_FRACTION: Final[float] = 0.5
+CITY_REVIEW_TOP_N: Final[int] = 20
+CITY_MAX_ROUNDS: Final[int] = 3
+BOOTSTRAP_DRAWS: Final[int] = 1000
+CI_ALPHA: Final[float] = 0.05
+MIN_CI_SAMPLES: Final[int] = 2
+PERCENT_LOW: Final[float] = 2.5
+PERCENT_HIGH: Final[float] = 97.5
+NEGATIVE_MIN_AREA_KM2: Final[float] = 0.01
+
+
+class EvalGateError(RuntimeError):
+    """Raised when a gate artifact cannot be produced."""
+
+
+@dataclass(frozen=True, slots=True)
+class AoiCandidates:
+    aoi: str
+    candidates: tuple[Candidate, ...]
+    area_km2: float
+    probability_path: Path
+
+    @property
+    def density_per_km2(self) -> float:
+        return len(self.candidates) / self.area_km2 if self.area_km2 > 0 else 0.0
+
+
+def _load_frame(path: Path) -> gpd.GeoDataFrame:
+    frame = gpd.read_file(path, layer="features", engine="pyogrio")
+    if frame.crs is None:
+        frame = frame.set_crs("EPSG:4326")
+    return frame.to_crs("EPSG:4326")
+
+
+def _checkpoints(run_dir: Path) -> tuple[Path, Path]:
+    patch = run_dir / "patch" / "best.pt"
+    unet = run_dir / "unet" / "best.pt"
+    if patch.exists() and unet.exists():
+        return patch, unet
+    candidates = [
+        (
+            run_dir / f"{run_dir.name}_patch" / "best.pt",
+            run_dir / f"{run_dir.name}_unet" / "best.pt",
+        ),
+        (run_dir / "az_patch_fold0" / "best.pt", run_dir / "az_unet_fold0" / "best.pt"),
+    ]
+    for patch_path, unet_path in candidates:
+        if patch_path.exists() and unet_path.exists():
+            return patch_path, unet_path
+    msg = f"no patch/U-Net checkpoints under {run_dir}"
+    raise EvalGateError(msg)
+
+
+def _stack_paths(cfg: RegionConfig, aoi: str, *, data_root: Path, resolution: float) -> list[Path]:
+    if cfg.aois[aoi].role == "city_test" or resolution >= 1.0:
+        azimuths = (AZIMUTHS[-1],)
+    else:
+        azimuths = AZIMUTHS
+    paths = []
+    for azimuth in azimuths:
+        path = data_root / "derived" / aoi / f"stack_az{azimuth}.tif"
+        if path.exists():
+            paths.append(path)
+    fallback = data_root / "derived" / aoi / "stack.tif"
+    if not paths and fallback.exists():
+        paths = [fallback]
+    if not paths:
+        msg = f"missing terrain stack for {aoi}"
+        raise EvalGateError(msg)
+    return paths
+
+
+def _aoi_area_km2(cfg: RegionConfig, aoi: str) -> float:
+    bbox = aoi_bbox(cfg, aoi)
+    lat = (bbox[1] + bbox[3]) / 2.0
+    lon = (bbox[0] + bbox[2]) / 2.0
+    from .hires import project_geometry  # noqa: PLC0415
+
+    crs = metric_crs_for(cfg, lon, lat)
+    projected = project_geometry(box(*bbox), crs)
+    return float(projected.area / 1_000_000.0)
+
+
+def _resolve_device(device: str | None) -> torch.device:
+    return resolve_device(device)
+
+
+def infer_aoi_candidates(
+    cfg: RegionConfig,
+    aoi: str,
+    *,
+    run_dir: Path,
+    data_root: Path,
+    resolution: float,
+    thresholds: Thresholds,
+    stride_m: float = 2.0,
+    device: str | None = None,
+) -> AoiCandidates:
+    """Run U-Net-first segmentation and write one candidate GeoPackage."""
+    patch_ckpt, unet_ckpt = _checkpoints(run_dir)
+    device_obj = _resolve_device(device)
+    from .infer import _checkpoint_channels, _checkpoint_config  # noqa: PLC0415
+
+    patch_config = _checkpoint_config(patch_ckpt).get("patch", {})
+    unet_config = _checkpoint_config(unet_ckpt).get("unet", {})
+    patch_encoder = (
+        str(patch_config.get("encoder", "resnet18"))
+        if isinstance(patch_config, dict)
+        else "resnet18"
+    )
+    unet_encoder = (
+        str(unet_config.get("encoder", "efficientnet-b0"))
+        if isinstance(unet_config, dict)
+        else "efficientnet-b0"
+    )
+    patch = load_patch(
+        patch_ckpt,
+        device_obj,
+        encoder=patch_encoder,
+        in_channels=_checkpoint_channels(patch_ckpt, fallback=6),
+    )
+    unet = load_unet(
+        unet_ckpt,
+        device_obj,
+        encoder=unet_encoder,
+        in_channels=_checkpoint_channels(unet_ckpt, fallback=6),
+    )
+    paths = _stack_paths(cfg, aoi, data_root=data_root, resolution=resolution)
+    stack, _transform, _crs, actual_resolution = read_stack(paths[0])
+    stacks = [read_stack(path)[0] for path in paths]
+    probability = predict_unet_aoi(
+        unet,
+        stacks,
+        device=device_obj,
+        stride_m=stride_m,
+        resolution_m=actual_resolution,
+        flip=len(stacks) == 1,
+    )
+    candidates = segment_components(
+        probability,
+        transform=_transform,
+        crs=_crs,
+        resolution_m=actual_resolution,
+        thresholds=thresholds,
+        patch_model=patch,
+        stack=stack,
+        device=device_obj,
+    )
+    out = run_dir / "candidates" / f"{aoi}.gpkg"
+    write_candidates(candidates, out)
+    prob_path = run_dir / "candidates" / f"{aoi}_unet_prob.tif"
+    from .infer import write_prob_grid  # noqa: PLC0415 - avoid a heavy import at module load
+
+    write_prob_grid(
+        probability,
+        prob_path,
+        transform=_transform,
+        crs=_crs,
+        resolution_m=actual_resolution,
+        stride=max(1, round(stride_m / actual_resolution)),
+        size=1,
+    )
+    return AoiCandidates(
+        aoi=aoi,
+        candidates=tuple(
+            candidate.model_copy(update={"aoi": aoi}) for candidate in candidates
+        ),
+        area_km2=_aoi_area_km2(cfg, aoi),
+        probability_path=prob_path,
+    )
+
+
+def _candidate_polygon(candidate: Candidate) -> BaseGeometry:
+    if candidate.geometry_wkt:
+        return wkt.loads(candidate.geometry_wkt)
+    return Point(candidate.lon, candidate.lat).buffer(0.0001)
+
+
+def _sample_references(
+    frame: gpd.GeoDataFrame,
+) -> dict[str, BaseGeometry]:
+    references: dict[str, BaseGeometry] = {}
+    for _, row in frame.iterrows():
+        name = str(row.get("feature_id", ""))
+        if name in SAMPLE_FEATURES:
+            references[name] = wkt.loads(row.geometry.wkt)
+    return references
+
+
+def _sample_aoi_for(name: str) -> str:
+    if name.startswith("cane_spring"):
+        return "cane_spring"
+    return name
+
+
+def sample_evaluation(
+    cfg: RegionConfig,
+    run_dir: Path,
+    *,
+    data_root: Path,
+    resolution: float = 1.0,
+    label_gpkg: Path | None = None,
+    artifact: str = "sample.json",
+    stride_m: float = 2.0,
+    device: str | None = None,
+) -> dict[str, object]:
+    """Score the four sample features with one-to-one bbox assignment."""
+    thresholds = read_thresholds(run_dir)
+    labels = label_gpkg or (data_root / "labels" / "sample_frozen.gpkg")
+    if not labels.exists():
+        msg = f"frozen sample labels not found: {labels}"
+        raise EvalGateError(msg)
+    frame = _load_frame(labels)
+    references = _sample_references(frame)
+    per_aoi: dict[str, AoiCandidates] = {}
+    for name in references:
+        aoi = _sample_aoi_for(name)
+        if aoi not in cfg.aois:
+            msg = f"sample feature {name} has no AOI {aoi}"
+            raise EvalGateError(msg)
+        per_aoi[aoi] = infer_aoi_candidates(
+            cfg,
+            aoi,
+            run_dir=run_dir,
+            data_root=data_root,
+            resolution=resolution,
+            thresholds=thresholds,
+            stride_m=stride_m,
+            device=device,
+        )
+    candidates = [candidate for entry in per_aoi.values() for candidate in entry.candidates]
+    centroid = next(iter(references.values())).centroid
+    metric_crs = metric_crs_for(cfg, centroid.x, centroid.y)
+    area = sum(entry.area_km2 for entry in per_aoi.values())
+    report = score_sample(
+        references,
+        candidates,
+        metric_crs=metric_crs,
+        aoi_area_km2=area,
+    )
+    payload: dict[str, object] = {
+        "created_at": datetime.now(UTC).isoformat(),
+        "resolution_m": resolution,
+        "label_gpkg": str(labels),
+        "thresholds": thresholds.to_dict(),
+        "thresholds_sha256": thresholds.sha256,
+        "aoi_density_per_km2": {
+            name: entry.density_per_km2 for name, entry in per_aoi.items()
+        },
+        "missing_features": [
+            name for name in SAMPLE_FEATURES if name not in references
+        ],
+        **report.to_dict(),
+    }
+    # Per-AOI density gate: no single AOI may exceed 1 candidate/km2.
+    payload["aoi_density_gate"] = all(
+        entry.density_per_km2 <= SAMPLE_MAX_DENSITY_PER_KM2 for entry in per_aoi.values()
+    )
+    payload["passes"] = bool(
+        report.passes
+        and payload["aoi_density_gate"]
+        and not payload["missing_features"]
+    )
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / artifact).write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return payload
+
+
+def _poisson_upper(count: int, area_km2: float, *, alpha: float = CI_ALPHA) -> float:
+    """One-sided Poisson upper bound on FP/km2."""
+    if area_km2 <= 0.0:
+        return math.inf
+    upper_count = float(stats.chi2.ppf(1.0 - alpha, 2 * (count + 1)) / 2.0)
+    return upper_count / area_km2
+
+
+def city_evaluation(
+    cfg: RegionConfig,
+    run_dir: Path,
+    *,
+    data_root: Path,
+    device: str | None = None,
+) -> dict[str, object]:
+    """Screen city test AOIs with authoritative known-site masking."""
+    thresholds = read_thresholds(run_dir)
+    sites_path = data_root.parent / "data" / "private" / "sites.parquet"
+    city_aois = [name for name, aoi in cfg.aois.items() if aoi.role == "city_test"]
+    if not city_aois:
+        msg = "no city_test AOIs configured"
+        raise EvalGateError(msg)
+    known_points: list[Point] = []
+    if sites_path.exists():
+        frame = pd.read_parquet(sites_path)
+        known_points = [
+            Point(float(row.lon), float(row.lat))
+            for row in frame.itertuples()
+            if hasattr(row, "lon") and hasattr(row, "lat")
+        ]
+    results: dict[str, object] = {}
+    for aoi in city_aois:
+        entry = infer_aoi_candidates(
+            cfg,
+            aoi,
+            run_dir=run_dir,
+            data_root=data_root,
+            resolution=1.0,
+            thresholds=thresholds,
+            stride_m=2.0,
+            device=device,
+        )
+        bbox = aoi_bbox(cfg, aoi)
+        total_area = _aoi_area_km2(cfg, aoi)
+        masked_area = total_area
+        candidates = list(entry.candidates)
+        if known_points:
+            from .hires import project_geometry  # noqa: PLC0415
+
+            metric_crs = metric_crs_for(cfg, (bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2)
+            buffered = [
+                project_geometry(point, metric_crs).buffer(CITY_MASK_BUFFER_M)
+                for point in known_points
+            ]
+            # Mask only candidates within the buffer, and reduce analyzable area.
+            candidate_geoms = [
+                project_geometry(wkt.loads(candidate.geometry_wkt), metric_crs)
+                for candidate in candidates
+            ]
+            keep = [
+                not any(geometry.intersects(mask) for mask in buffered)
+                for geometry in candidate_geoms
+            ]
+            candidates = [candidate for candidate, ok in zip(candidates, keep, strict=True) if ok]
+            aoi_geom = project_geometry(box(*bbox), metric_crs)
+            masked = aoi_geom
+            for mask in buffered:
+                masked = masked.difference(mask)
+            masked_area = float(masked.area / 1_000_000.0)
+        density = len(candidates) / masked_area if masked_area > 0 else math.inf
+        analyzable_fraction = masked_area / total_area if total_area > 0 else 0.0
+        top = sorted(candidates, key=lambda c: c.score, reverse=True)[:CITY_REVIEW_TOP_N]
+        review_rows = [
+            {
+                "aoi": aoi,
+                "candidate_id": candidate.candidate_id,
+                "score": candidate.score,
+                "plausible_archaeological": "",
+                "evidence": "",
+                "reviewer_1": "",
+                "reviewer_2": "",
+                "adjudication": "",
+                "minutes": "",
+            }
+            for candidate in top
+        ]
+        review_path = run_dir / "review" / f"{aoi}_top20.csv"
+        review_path.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(review_rows).to_csv(review_path, index=False)
+        plausible = sum(
+            1 for row in review_rows if str(row["plausible_archaeological"]).lower() == "yes"
+        )
+        passed = (
+            density <= CITY_MAX_DENSITY_PER_KM2
+            and analyzable_fraction >= MIN_ANALYZABLE_FRACTION
+            and plausible <= CITY_TOP20_MAX_PLAUSIBLE
+        )
+        results[aoi] = {
+            "candidates": len(candidates),
+            "density_per_km2": density,
+            "total_area_km2": total_area,
+            "analyzable_area_km2": masked_area,
+            "analyzable_fraction": analyzable_fraction,
+            "top20": review_rows,
+            "top20_plausible": plausible,
+            "review_csv": str(review_path),
+            "passes": passed,
+        }
+    payload = {
+        "created_at": datetime.now(UTC).isoformat(),
+        "cities": results,
+        "passes": all(bool(entry["passes"]) for entry in results.values()),
+        "note": "top-20 plausibility is blank until two reviewers adjudicate",
+    }
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "city.json").write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return payload
+
+
+def negative_evaluation(
+    cfg: RegionConfig,
+    run_dir: Path,
+    *,
+    data_root: Path,
+    device: str | None = None,
+) -> dict[str, object]:
+    """Measure false positives on eval-only negative-control AOIs."""
+    thresholds = read_thresholds(run_dir)
+    controls = [name for name, aoi in cfg.aois.items() if aoi.role == "negative_control"]
+    if len(controls) < NEGATIVE_MIN_AOIS:
+        msg = f"only {len(controls)} negative-control AOIs; minimum {NEGATIVE_MIN_AOIS}"
+        raise EvalGateError(msg)
+    total_candidates = 0
+    total_area = 0.0
+    per_aoi: dict[str, object] = {}
+    for aoi in controls:
+        entry = infer_aoi_candidates(
+            cfg,
+            aoi,
+            run_dir=run_dir,
+            data_root=data_root,
+            resolution=1.0,
+            thresholds=thresholds,
+            stride_m=2.0,
+            device=device,
+        )
+        total_candidates += len(entry.candidates)
+        total_area += entry.area_km2
+        per_aoi[aoi] = {
+            "candidates": len(entry.candidates),
+            "area_km2": entry.area_km2,
+            "density_per_km2": entry.density_per_km2,
+        }
+    density = total_candidates / total_area if total_area > 0 else math.inf
+    upper = _poisson_upper(total_candidates, total_area)
+    payload = {
+        "created_at": datetime.now(UTC).isoformat(),
+        "aois": per_aoi,
+        "candidate_count": total_candidates,
+        "area_km2": total_area,
+        "fp_per_km2": density,
+        "fp_per_km2_upper_95": upper,
+        "passes": upper <= NEGATIVE_MAX_FP_PER_KM2,
+    }
+    (run_dir / "negative_controls.json").write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return payload
+
+
+def _heldout_references(frame: gpd.GeoDataFrame) -> dict[str, BaseGeometry]:
+    refs = {}
+    for _, row in frame.iterrows():
+        refs[str(row.get("feature_id"))] = wkt.loads(row.geometry.wkt)
+    return refs
+
+
+def _site_key(feature_id: str, frame: gpd.GeoDataFrame) -> str:
+    rows = frame.loc[frame["feature_id"].astype(str) == feature_id, "site_id"]
+    return str(rows.iloc[0]) if len(rows) else feature_id
+
+
+def heldout_evaluation(  # noqa: PLR0912 - flat gate checklist
+    cfg: RegionConfig,
+    run_dir: Path,
+    *,
+    data_root: Path,
+    device: str | None = None,
+) -> dict[str, object]:
+    """One frozen held-out evaluation with site-cluster bootstrap."""
+    thresholds = read_thresholds(run_dir)
+    labels = data_root / "labels" / "heldout_frozen.gpkg"
+    if not labels.exists():
+        msg = f"heldout labels not found: {labels}"
+        raise EvalGateError(msg)
+    frame = _load_frame(labels)
+    if len(frame) < HELDOUT_MIN_FEATURES or frame["site_id"].nunique() < HELDOUT_MIN_SITES:
+        msg = (
+            f"heldout has {len(frame)} features / {frame['site_id'].nunique()} sites; "
+            f"minimum {HELDOUT_MIN_FEATURES}/{HELDOUT_MIN_SITES}"
+        )
+        raise EvalGateError(msg)
+    # Heldout AOIs are the configured AOIs whose role is heldout; each must
+    # contain only heldout features.
+    held_aois = [name for name, aoi in cfg.aois.items() if aoi.role == "heldout"]
+    if not held_aois:
+        msg = "no heldout AOIs configured"
+        raise EvalGateError(msg)
+    references: dict[str, BaseGeometry] = {}
+    feature_aoi: dict[str, str] = {}
+    for _, row in frame.iterrows():
+        point = row.geometry.representative_point()
+        for aoi in held_aois:
+            bbox = aoi_bbox(cfg, aoi)
+            if bbox[0] <= point.x <= bbox[2] and bbox[1] <= point.y <= bbox[3]:
+                references[str(row["feature_id"])] = wkt.loads(row.geometry.wkt)
+                feature_aoi[str(row["feature_id"])] = aoi
+                break
+    candidates: list[Candidate] = []
+    area = 0.0
+    for aoi in held_aois:
+        entry = infer_aoi_candidates(
+            cfg,
+            aoi,
+            run_dir=run_dir,
+            data_root=data_root,
+            resolution=1.0,
+            thresholds=thresholds,
+            stride_m=2.0,
+            device=device,
+        )
+        candidates.extend(entry.candidates)
+        area += entry.area_km2
+    metric_crs = metric_crs_for(cfg, -111.0, 34.0)
+    # One-to-one IoU assignment.
+    from scipy.optimize import linear_sum_assignment  # noqa: PLC0415
+
+    names = list(references)
+    ious = np.zeros((len(names), len(candidates)), dtype=np.float64)
+    for row, name in enumerate(names):
+        ref = references[name]
+        for col, candidate in enumerate(candidates):
+            ious[row, col] = bbox_metrics(
+                _candidate_polygon(candidate), ref, metric_crs=metric_crs
+            ).polygon_iou
+    rows, cols = linear_sum_assignment(-ious)
+    matches: dict[str, tuple[str, float, bool]] = {}
+    for row, col in zip(rows, cols, strict=True):
+        if ious[row, col] <= 0.0:
+            continue
+        name = names[row]
+        candidate = candidates[col]
+        metrics = bbox_metrics(
+            _candidate_polygon(candidate),
+            references[name],
+            metric_crs=metric_crs,
+        )
+        matches[name] = (
+            candidate.candidate_id,
+            metrics.center_error_m,
+            metrics.center_error_m <= HELDOUT_BBOX_CENTER_MAX_M
+            and metrics.max_corner_error_m <= HELDOUT_BBOX_CORNER_MAX_M,
+        )
+    site_totals: dict[str, list[bool]] = {}
+    for name in names:
+        site = _site_key(name, frame)
+        site_totals.setdefault(site, []).append(name in matches)
+    site_recall = float(np.mean([any(values) for values in site_totals.values()]))
+    bbox_pass = float(
+        np.mean([value[2] for value in matches.values()])
+    ) if matches else 0.0
+    fp = max(0, len(candidates) - len(matches))
+    fp_density = fp / area if area > 0 else math.inf
+    rng = np.random.default_rng(42)
+    cluster_names = list(site_totals)
+    bootstrap: list[float] = []
+    for _ in range(BOOTSTRAP_DRAWS):
+        sample_names = rng.choice(cluster_names, size=len(cluster_names), replace=True)
+        bootstrap.append(
+            float(np.mean([any(site_totals[name]) for name in sample_names]))
+        )
+    payload = {
+        "created_at": datetime.now(UTC).isoformat(),
+        "features": len(frame),
+        "sites": len(site_totals),
+        "matched_features": len(matches),
+        "site_recall": site_recall,
+        "site_recall_ci95": [
+            float(np.percentile(bootstrap, PERCENT_LOW)),
+            float(np.percentile(bootstrap, PERCENT_HIGH)),
+        ],
+        "bbox_pass_fraction": bbox_pass,
+        "candidates": len(candidates),
+        "area_km2": area,
+        "fp_per_km2": fp_density,
+        "passes": bool(
+            site_recall >= HELDOUT_MIN_SITE_RECALL
+            and fp_density <= HELDOUT_MAX_FP_PER_KM2
+            and bbox_pass >= HELDOUT_BBOX_PASS_FRACTION
+        ),
+        "matches": {
+            name: {
+                "candidate_id": value[0],
+                "center_error_m": value[1],
+                "bbox_pass": value[2],
+            }
+            for name, value in matches.items()
+        },
+    }
+    (run_dir / "heldout.json").write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return payload
+
+
+async def cross_region_evaluation(
+    run_dir: Path,
+    *,
+    regions: Sequence[str] = ("mx_maya", "us_co", "us_ak"),
+) -> dict[str, object]:
+    """Zero-shot audit for Mexico/Colorado/Alaska; missing labels are a blocker."""
+    from .config import load_region  # noqa: PLC0415
+
+    results: dict[str, object] = {}
+    for region in regions:
+        cfg = await load_region(region)
+        data_root = Path(cfg.data_root)
+        labels = data_root / "labels" / "heldout_frozen.gpkg"
+        held_aois = [name for name, aoi in cfg.aois.items() if aoi.role == "heldout"]
+        missing_stacks = [
+            name
+            for name in held_aois
+            if not (data_root / "derived" / name / "stack.tif").exists()
+            and not (data_root / "derived" / name / "stack_az315.tif").exists()
+        ]
+        if not labels.exists() or missing_stacks:
+            results[region] = {
+                "blocked": True,
+                "reason": "missing regional heldout labels or terrain",
+                "labels": str(labels),
+                "missing_stacks": missing_stacks,
+            }
+            continue
+
+        thresholds = read_thresholds(run_dir)
+        frame = _load_frame(labels)
+        references = _heldout_references(frame)
+        candidates: list[Candidate] = []
+        area = 0.0
+        for aoi in held_aois:
+            entry = infer_aoi_candidates(
+                cfg,
+                aoi,
+                run_dir=run_dir,
+                data_root=data_root,
+                resolution=cfg.resolution_m,
+                thresholds=thresholds,
+                stride_m=2.0,
+            )
+            candidates.extend(entry.candidates)
+            area += entry.area_km2
+        metric_crs = metric_crs_for(cfg, -111.0, 34.0)
+        report = score_sample(
+            references,
+            candidates,
+            metric_crs=metric_crs,
+            aoi_area_km2=area,
+        )
+        results[region] = {
+            "blocked": False,
+            "features": len(references),
+            "hits": report.hit_count,
+            "bbox_passes": report.bbox_pass_count,
+            "density_per_km2": report.density_per_km2,
+            "zero_shot_recall": report.hit_count / max(len(references), 1),
+            "few_shot": False,
+        }
+    payload = {
+        "created_at": datetime.now(UTC).isoformat(),
+        "regions": results,
+        "passes": False,
+        "note": (
+            "zero-shot is diagnostic; 20-shot fine-tune labels are required "
+            "for the transfer gate"
+        ),
+    }
+    (run_dir / "cross_region.json").write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return payload

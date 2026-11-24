@@ -25,10 +25,26 @@ import rasterio
 import torch
 from PIL import Image, ImageDraw
 from pyproj import Transformer
+from rasterio import features as raster_features
 from rasterio.transform import Affine, from_origin
-from shapely.geometry import Point
+from scipy import ndimage
+from shapely import wkt
+from shapely.geometry import Point, shape
+from shapely.ops import transform as shapely_transform
+from shapely.ops import unary_union
 
 from .config import project_path
+from .hires import (
+    COMPONENT_MERGE_M,
+    COMPONENT_MIN_AREA_M2,
+    HIRES_RESOLUTION_M,
+    PATCH_FOV_M,
+    PATCH_INPUT_PX,
+    PATCH_WEIGHT,
+    UNET_FOV_M,
+    UNET_INPUT_PX,
+    UNET_WEIGHT,
+)
 from .model import (
     NODATA_VALUE,
     PATCH_SIZE,
@@ -64,6 +80,7 @@ NODATA_TOLERANCE: Final = 1e-6
 SENTINEL_TOLERANCE: Final = 0.5
 STATEWIDE_HOURS_BUDGET: Final = 72.0
 OVERLAY_ALPHA: Final = 0.5
+CONV_DIMS: Final = 4
 
 CANDIDATE_COLUMNS: Final = (
     "candidate_id",
@@ -81,6 +98,15 @@ CANDIDATE_COLUMNS: Final = (
     "bbox_maxy",
     "source",
     "model_run_id",
+    "geometry_wkt",
+    "bbox_center_x",
+    "bbox_center_y",
+    "bbox_size_w",
+    "bbox_size_h",
+    "predicted_iou",
+    "bbox_center_error_m",
+    "bbox_corner_error_m",
+    "ordinal_rank",
 )
 
 
@@ -89,13 +115,42 @@ def _write_json(path: Path, payload: Mapping[str, object]) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
 
 
+def _checkpoint_config(path: Path) -> dict[str, object]:
+    try:
+        payload = torch.load(path, map_location="cpu", weights_only=False)
+    except (OSError, RuntimeError):
+        return {}
+    if isinstance(payload, dict) and isinstance(payload.get("config"), dict):
+        return payload["config"]
+    return {}
+
+
+def _checkpoint_channels(path: Path, *, fallback: int) -> int:
+    """Infer the input-channel count from a checkpoint's first convolution."""
+    try:
+        state = torch.load(path, map_location="cpu", weights_only=True)
+    except (OSError, RuntimeError):
+        return fallback
+    if not isinstance(state, dict):
+        return fallback
+    for value in state.values():
+        if isinstance(value, dict):
+            for tensor in value.values():
+                if isinstance(tensor, torch.Tensor) and tensor.ndim == CONV_DIMS:
+                    return int(tensor.shape[1])
+    for tensor in state.values():
+        if isinstance(tensor, torch.Tensor) and tensor.ndim == CONV_DIMS:
+            return int(tensor.shape[1])
+    return fallback
+
+
 def read_stack(path: Path) -> tuple[np.ndarray, Affine, str, float]:
-    """Read a 3-band terrain stack and normalise nodata to the module sentinel."""
+    """Read a terrain stack and normalise nodata to the module sentinel."""
     with rasterio.open(path) as src:
-        if src.count < BANDS:
-            msg = f"stack must have 3 bands, {path} has {src.count}"
+        if src.count < 1:
+            msg = f"stack has no bands: {path}"
             raise ValueError(msg)
-        data = src.read([1, 2, 3]).astype(np.float32)
+        data = src.read().astype(np.float32)
         transform = src.transform
         nodata = src.nodata
         if src.crs is None:
@@ -203,6 +258,12 @@ def finalise_candidates(
     ]
 
 
+def _candidate_geometry(cand: Candidate) -> object:
+    if cand.geometry_wkt:
+        return wkt.loads(cand.geometry_wkt)
+    return Point(cand.lon, cand.lat)
+
+
 def _candidate_records(candidates: Sequence[Candidate]) -> list[dict[str, object]]:
     return [
         {
@@ -221,7 +282,16 @@ def _candidate_records(candidates: Sequence[Candidate]) -> list[dict[str, object
             "bbox_maxy": cand.bbox[3],
             "source": cand.source,
             "model_run_id": cand.model_run_id,
-            "geometry": Point(cand.lon, cand.lat),
+            "geometry_wkt": cand.geometry_wkt,
+            "bbox_center_x": cand.bbox_center[0] if cand.bbox_center else None,
+            "bbox_center_y": cand.bbox_center[1] if cand.bbox_center else None,
+            "bbox_size_w": cand.bbox_size_m[0] if cand.bbox_size_m else None,
+            "bbox_size_h": cand.bbox_size_m[1] if cand.bbox_size_m else None,
+            "predicted_iou": cand.predicted_iou,
+            "bbox_center_error_m": cand.bbox_center_error_m,
+            "bbox_corner_error_m": cand.bbox_corner_error_m,
+            "ordinal_rank": cand.ordinal_rank,
+            "geometry": _candidate_geometry(cand),
         }
         for cand in candidates
     ]
@@ -249,6 +319,34 @@ def write_candidates(candidates: Sequence[Candidate], path: Path) -> Path:
         msg = f"candidate output must be .gpkg, .geojson, or .json, got {path.suffix}"
         raise ValueError(msg)
     return path
+
+
+def _optional_float(row: object, key: str) -> float | None:
+    try:
+        value = row[key]  # type: ignore[index]
+    except (KeyError, IndexError):
+        return None
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _pair_value(row: object, x_key: str, y_key: str) -> tuple[float, float] | None:
+    x = _optional_float(row, x_key)
+    y = _optional_float(row, y_key)
+    return (x, y) if x is not None and y is not None else None
+
+
+def _text_value(row: object, key: str) -> str:
+    try:
+        value = row[key]  # type: ignore[index]
+    except (KeyError, IndexError):
+        return ""
+    return str(value) if value is not None else ""
 
 
 def _rank_value(raw: object) -> Rank:
@@ -282,6 +380,13 @@ def read_candidates(path: Path) -> list[Candidate]:
                 ),
                 source=str(row["source"]),
                 model_run_id=str(row["model_run_id"]),
+                geometry_wkt=_text_value(row, "geometry_wkt"),
+                bbox_center=_pair_value(row, "bbox_center_x", "bbox_center_y"),
+                bbox_size_m=_pair_value(row, "bbox_size_w", "bbox_size_h"),
+                predicted_iou=_optional_float(row, "predicted_iou"),
+                bbox_center_error_m=_optional_float(row, "bbox_center_error_m"),
+                bbox_corner_error_m=_optional_float(row, "bbox_corner_error_m"),
+                ordinal_rank=int(_optional_float(row, "ordinal_rank") or 0),
             )
         )
     return candidates
@@ -456,8 +561,33 @@ def _infer_sync(
         msg = f"stack has <{MIN_VALID_FRACTION:.0%} valid data: {stack_path}"
         raise ValueError(msg)
     device_obj = resolve_device(device)
-    patch = load_patch(patch_ckpt, device_obj)
-    unet = load_unet(unet_ckpt, device_obj)
+    patch_channels = _checkpoint_channels(patch_ckpt, fallback=stack.shape[0])
+    unet_channels = _checkpoint_channels(unet_ckpt, fallback=stack.shape[0])
+    patch_config = _checkpoint_config(patch_ckpt).get("patch", {})
+    unet_config = _checkpoint_config(unet_ckpt).get("unet", {})
+    patch_encoder = (
+        str(patch_config.get("encoder", "resnet18"))
+        if isinstance(patch_config, dict)
+        else "resnet18"
+    )
+    unet_encoder = (
+        str(unet_config.get("encoder", "efficientnet-b0"))
+        if isinstance(unet_config, dict)
+        else "efficientnet-b0"
+    )
+    patch = load_patch(
+        patch_ckpt,
+        device_obj,
+        encoder=patch_encoder,
+        in_channels=patch_channels,
+    )
+    unet = load_unet(
+        unet_ckpt,
+        device_obj,
+        encoder=unet_encoder,
+        in_channels=unet_channels,
+    )
+    stack = stack[: max(patch_channels, unet_channels)]
     model_run_id = f"{patch_ckpt.parent.name}+{unet_ckpt.parent.name}"
     grid, candidates = predict_patch_grid(
         patch,
@@ -629,3 +759,232 @@ async def benchmark_aoi(
         derived_dir=derived_dir,
         device=device,
     )
+
+
+# --------------------------------------------------------------------------
+# Hi-res AOI-first mask segmentation
+# --------------------------------------------------------------------------
+
+
+def _resize_stack_window(window: np.ndarray, size: int) -> np.ndarray:
+    """Resize a (C, H, W) window to (C, size, size) with bilinear sampling."""
+    from PIL import Image  # noqa: PLC0415
+
+    channels = []
+    for band in window:
+        image = Image.fromarray(band.astype(np.float32), mode="F")
+        channels.append(
+            np.asarray(
+                image.resize((size, size), resample=Image.Resampling.BILINEAR),
+                dtype=np.float32,
+            )
+        )
+    return np.stack(channels, axis=0)
+
+
+def _resize_probability(probability: np.ndarray, height: int, width: int) -> np.ndarray:
+    from PIL import Image  # noqa: PLC0415
+
+    image = Image.fromarray(probability.astype(np.float32), mode="F")
+    return np.array(
+        image.resize((width, height), resample=Image.Resampling.BILINEAR),
+        dtype=np.float32,
+        copy=True,
+    )
+
+
+@torch.inference_mode()
+def predict_unet_aoi(
+    unet: ContextUNet,
+    stacks: Sequence[np.ndarray],
+    *,
+    device: torch.device | str | None = None,
+    window_px: int = UNET_INPUT_PX,
+    stride_m: float = 2.0,
+    resolution_m: float = HIRES_RESOLUTION_M,
+    flip: bool = False,
+) -> np.ndarray:
+    """Mosaic U-Net probabilities over the full AOI, averaging azimuth/TTA."""
+    if not stacks:
+        msg = "predict_unet_aoi requires at least one stack"
+        raise ValueError(msg)
+    height, width = stacks[0].shape[1], stacks[0].shape[2]
+    native = round(UNET_FOV_M / resolution_m)
+    native = max(1, min(native, height, width))
+    stride_px = max(1, round(stride_m / resolution_m))
+    accumulator = np.zeros((height, width), dtype=np.float32)
+    counts = np.zeros((height, width), dtype=np.float32)
+    device_obj = resolve_device(device)
+    unet = unet.to(device_obj)
+    unet.eval()
+    rows = list(range(0, max(1, height - native + 1), stride_px))
+    cols = list(range(0, max(1, width - native + 1), stride_px))
+    if rows[-1] != max(0, height - native):
+        rows.append(max(0, height - native))
+    if cols[-1] != max(0, width - native):
+        cols.append(max(0, width - native))
+    for row in rows:
+        for col in cols:
+            patch = stacks[0][:, row : row + native, col : col + native]
+            # Input must be the network size; 1 m windows are upsampled.
+            resized = _resize_stack_window(patch, window_px)
+            tensor = torch.from_numpy(np.ascontiguousarray(resized)).unsqueeze(0).to(device_obj)
+            probability = torch.sigmoid(unet(tensor))[0, 0].cpu().numpy().copy()
+            if flip:
+                flipped = torch.from_numpy(
+                    np.ascontiguousarray(resized[:, :, ::-1])
+                ).unsqueeze(0).to(device_obj)
+                probability = (
+                    probability
+                    + torch.sigmoid(unet(flipped))[0, 0].cpu().numpy()[:, ::-1]
+                ) / 2.0
+            if probability.shape != (native, native):
+                probability = _resize_probability(probability, native, native)
+            for extra in stacks[1:]:
+                other = extra[:, row : row + native, col : col + native]
+                other_resized = _resize_stack_window(other, window_px)
+                other_tensor = (
+                    torch.from_numpy(np.ascontiguousarray(other_resized))
+                    .unsqueeze(0)
+                    .to(device_obj)
+                )
+                probability += torch.sigmoid(other_tensor)[0, 0].cpu().numpy()
+            probability /= float(len(stacks))
+            if probability.shape != (native, native):
+                probability = _resize_probability(probability, native, native)
+            accumulator[row : row + native, col : col + native] += probability
+            counts[row : row + native, col : col + native] += 1.0
+    covered = counts > 0
+    np.divide(accumulator, counts, out=accumulator, where=covered)
+    accumulator[~covered] = 0.0
+    return np.clip(accumulator, 0.0, 1.0)
+
+
+def _patch_score_at(
+    patch_model: PatchClassifier,
+    stack: np.ndarray,
+    *,
+    row: float,
+    col: float,
+    resolution_m: float,
+    device: torch.device | str | None,
+) -> float:
+    pixels = max(2, round(PATCH_FOV_M / resolution_m))
+    top = round(row - pixels / 2)
+    left = round(col - pixels / 2)
+    height, width = stack.shape[1], stack.shape[2]
+    top = max(0, min(top, max(0, height - pixels)))
+    left = max(0, min(left, max(0, width - pixels)))
+    window = stack[:, top : top + pixels, left : left + pixels]
+    if window.shape[1] != pixels or window.shape[2] != pixels:
+        return 0.0
+    resized = _resize_stack_window(window, PATCH_INPUT_PX)
+    device_obj = resolve_device(device)
+    tensor = torch.from_numpy(np.ascontiguousarray(resized)).unsqueeze(0).to(device_obj)
+    with torch.inference_mode():
+        return float(torch.sigmoid(patch_model(tensor)).item())
+
+
+def segment_components(
+    probability: np.ndarray,
+    *,
+    transform: Affine,
+    crs: str,
+    resolution_m: float,
+    thresholds: object,
+    patch_model: PatchClassifier | None = None,
+    stack: np.ndarray | None = None,
+    device: torch.device | str | None = None,
+) -> list[Candidate]:
+    """Threshold, morphologically merge, vectorize, and score mask components."""
+    from .hires import Thresholds  # noqa: PLC0415 - avoid a module-level cycle
+
+    if not isinstance(thresholds, Thresholds):
+        msg = "thresholds must be a Thresholds instance"
+        raise TypeError(msg)
+    binary = probability >= thresholds.mask
+    if not binary.any():
+        return []
+    merge_px = max(1, round(COMPONENT_MERGE_M / resolution_m / 2.0))
+    structure = np.ones((2 * merge_px + 1, 2 * merge_px + 1), dtype=bool)
+    merged = ndimage.binary_closing(binary, structure=structure)
+    labels, count = ndimage.label(merged, structure=np.ones((3, 3), dtype=bool))
+    min_cells = max(1, round(COMPONENT_MIN_AREA_M2 / (resolution_m * resolution_m)))
+    transformer = Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
+    rated: list[tuple[float, Candidate]] = []
+    for label_id in range(1, count + 1):
+        component = labels == label_id
+        cells = int(component.sum())
+        if cells < min_cells:
+            continue
+        unet_score = float(probability[component].mean())
+        shapes = list(
+            raster_features.shapes(
+                component.astype(np.uint8),
+                mask=component,
+                transform=transform,
+                connectivity=8,
+            )
+        )
+        polygons = [shape(geom) for geom, _ in shapes]
+        if not polygons:
+            continue
+        geometry = unary_union(polygons).simplify(0.25, preserve_topology=True)
+        if geometry.is_empty:
+            continue
+        centroid = geometry.centroid
+        # Candidate row/col for the patch crop.
+        col_f, row_f = ~transform @ (centroid.x, centroid.y)
+        patch_score = 0.0
+        if patch_model is not None and stack is not None:
+            patch_score = _patch_score_at(
+                patch_model,
+                stack,
+                row=float(row_f),
+                col=float(col_f),
+                resolution_m=resolution_m,
+                device=device,
+            )
+        score = PATCH_WEIGHT * patch_score + UNET_WEIGHT * unet_score
+        if score < thresholds.score:
+            continue
+        lon, lat = transformer.transform(centroid.x, centroid.y)
+        geometry_4326 = shapely_transform(transformer.transform, geometry)
+        minx, miny, maxx, maxy = geometry.bounds
+        candidate = Candidate(
+            candidate_id="pending",
+            aoi="",
+            lon=float(lon),
+            lat=float(lat),
+            score=float(score),
+            patch_score=float(patch_score),
+            unet_score=float(unet_score),
+            area_m2=float(geometry.area),
+            bbox=(
+                float(
+                    transformer.transform(minx, miny)[0]
+                ),
+                float(transformer.transform(minx, miny)[1]),
+                float(transformer.transform(maxx, maxy)[0]),
+                float(transformer.transform(maxx, maxy)[1]),
+            ),
+            source="mask",
+            geometry_wkt=geometry_4326.wkt,
+            bbox_center=(float(centroid.x), float(centroid.y)),
+            bbox_size_m=(float(maxx - minx), float(maxy - miny)),
+        )
+        rated.append((score, candidate))
+    rated.sort(key=lambda item: item[0], reverse=True)
+    # Merge/drop components within 5 m of a better-scoring kept component.
+    kept: list[tuple[float, Candidate]] = []
+    kept_geoms: list[object] = []
+    for score, candidate in rated:
+        geometry = wkt.loads(candidate.geometry_wkt)
+        if any(geometry.distance(other) < COMPONENT_MERGE_M for other in kept_geoms):
+            continue
+        kept.append((score, candidate))
+        kept_geoms.append(geometry)
+    return [
+        candidate.model_copy(update={"ordinal_rank": index + 1})
+        for index, (_, candidate) in enumerate(kept)
+    ]

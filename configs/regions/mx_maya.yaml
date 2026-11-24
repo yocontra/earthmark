@@ -1,0 +1,19 @@
+region: mx_maya
+name: Yucatan Maya
+state: YUCATAN
+bounds: [-89.85, 18.05, -89.65, 18.25]
+resolution_m: 0.5
+data_root: data_hires/regions/mx_maya
+metric_crs: EPSG:32616
+source: gliht
+aois:
+  mx_train:
+    bbox: [-89.85, 18.05, -89.75, 18.15]
+    role: train
+    sensitivity: public
+  mx_heldout:
+    bbox: [-89.75, 18.15, -89.65, 18.25]
+    role: heldout
+    sensitivity: public
+test_sites: [mx_heldout]
+seed_coordinates: {}

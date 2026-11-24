@@ -19,11 +19,27 @@ class FrozenModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+AoiRole = Literal[
+    "train",
+    "validation",
+    "sample",
+    "heldout",
+    "train_negative",
+    "city_test",
+    "city_negative",
+    "negative_control",
+    # Legacy pilot roles; mapped onto the hi-res roles by labels.role_fold().
+    "test",
+    "test_extra",
+    "negative",
+]
+
+
 class AoiConfig(FrozenModel):
     center: LatLon | None = None
     bbox: BBox | None = None
     buffer_m: int = Field(default=1500, ge=100, le=50_000)
-    role: Literal["test", "train", "validation", "test_extra", "negative"]
+    role: AoiRole
     sensitivity: Sensitivity = "public"
     project: str = ""
 
@@ -43,10 +59,17 @@ class RegionConfig(FrozenModel):
     aois: dict[str, AoiConfig]
     test_sites: tuple[str, ...] = ()
     seed_coordinates: dict[str, LatLon] = Field(default_factory=dict)
+    resolution_m: float = 1.0
+    data_root: str = "data"
+    metric_crs: str | None = None
+    source: str = "3dep"
+    strata: tuple[str, ...] = ()
 
 
 class PatchConfig(FrozenModel):
     size: int = 112
+    in_channels: int = 3
+    encoder: str = "resnet18"
     positive_per_feature: int = 10
     negative_per_feature: int = 25
     batch_size: int = 64
@@ -56,14 +79,27 @@ class PatchConfig(FrozenModel):
 
 class UnetConfig(FrozenModel):
     size: int = 512
+    in_channels: int = 3
+    encoder: str = "efficientnet-b0"
     batch_size: int = 8
     epochs: int = 30
     lr: float = 1e-4
     weight_decay: float = 1e-4
     patience: int = 8
     pos_weight: float = 10.0
+    loss: str = "bce_dice"
     sigma_manual: float = 6.0
     sigma_weak: float = 20.0
+
+
+class SslConfig(FrozenModel):
+    enabled: bool = False
+    method: str = "dino"
+    epochs: int = 100
+    gpu: str = ""
+    exclude_buffer_m: float = 520.0
+    tiles: int = 0
+    size: int = 256
 
 
 class GateConfig(FrozenModel):
@@ -72,12 +108,34 @@ class GateConfig(FrozenModel):
     fp_per_km2: float = 2.0
     screening_ratio: float = 20.0
     rank1_precision: float = 0.5
+    sample_iou_min: float = 0.50
+    sample_bbox_center_max_m: float = 5.0
+    sample_bbox_corner_max_m: float = 10.0
+    sample_bbox_iou_min: float = 0.60
+    sample_boundary_p95_m: float = 5.0
+    sample_max_ordinal_rank: int = 3
+    sample_max_density_per_km2: float = 1.0
+    city_max_density_per_km2: float = 0.2
+    city_top20_max_plausible: int = 1
+    negative_min_aois: int = 8
+    negative_max_fp_per_km2: float = 0.5
+    heldout_min_features: int = 50
+    heldout_min_sites: int = 20
+    heldout_min_site_recall: float = 0.80
+    heldout_max_fp_per_km2: float = 0.5
+    heldout_bbox_pass_fraction: float = 0.90
+    global_zero_shot_min_recall: float = 0.30
+    global_few_shot_min_recall: float = 0.70
+    global_bbox_pass_fraction: float = 0.80
+    global_max_fp_per_km2: float = 0.5
 
 
 class TrainConfig(FrozenModel):
     seed: int = 42
+    stack_bands: tuple[str, ...] = ("lrm_10m", "hillshade_315", "slope")
     patch: PatchConfig = PatchConfig()
     unet: UnetConfig = UnetConfig()
+    ssl: SslConfig = SslConfig()
     gates: GateConfig = GateConfig()
 
 

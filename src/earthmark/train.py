@@ -39,6 +39,7 @@ from .model import (
     UNET_SIZE_MULTIPLE,
     ContextUNet,
     PatchClassifier,
+    _load_state,
     build_patch,
     build_unet,
     resolve_device,
@@ -55,7 +56,7 @@ MAX_CACHED_SHARDS: Final = 2
 CHIP_CACHED_SHARDS: Final = 1
 VAL_FRACTION: Final = 0.2
 DEFAULT_SPLIT: Final = -1
-BANDS: Final = 3
+MAX_CHANNELS: Final = 32
 STACK_DIMS: Final = 3
 MIN_CLASS_SAMPLES: Final = 2
 STACKED_DIMS: Final = 4
@@ -237,14 +238,6 @@ def _patch_transform(*, size: int, augment: bool, seed: int) -> albumentations.C
             albumentations.RandomGamma(gamma_limit=(80, 120), p=0.25),
             albumentations.GaussNoise(std_range=(0.01, 0.05), p=0.25),
             albumentations.GaussianBlur(blur_limit=(3, 5), p=0.15),
-            albumentations.Downscale(
-                scale_range=(0.6, 0.85),
-                interpolation_pair={
-                    "downscale": cv2.INTER_AREA,
-                    "upscale": cv2.INTER_LINEAR,
-                },
-                p=0.15,
-            ),
         ],
         seed=seed,
         strict=False,
@@ -335,7 +328,7 @@ class TerrainDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         image = np.asarray(sample, dtype=np.float32)
         image = np.nan_to_num(image, nan=0.0, posinf=1.0, neginf=0.0)
         np.clip(image, 0.0, 1.0, out=image)
-        if image.ndim != STACK_DIMS or image.shape[0] != BANDS:
+        if image.ndim != STACK_DIMS or not 1 <= image.shape[0] <= MAX_CHANNELS:
             msg = f"unexpected sample shape in {ref.path}: {image.shape}"
             raise TrainingDataError(msg)
         return image
@@ -396,6 +389,7 @@ def _datasets(
     cfg: TrainConfig,
     size: int,
     chip: bool,
+    strict_folds: bool = False,
 ) -> tuple[Dataset[tuple[torch.Tensor, torch.Tensor]], Dataset[tuple[torch.Tensor, torch.Tensor]]]:
     train_ds = TerrainDataset(
         root, folds=TRAIN_FOLDS, size=size, augment=True, seed=cfg.seed, chip=chip
@@ -405,6 +399,12 @@ def _datasets(
     )
     if len(train_ds) > 0 and len(val_ds) > 0:
         return train_ds, val_ds
+    if strict_folds:
+        msg = (
+            f"strict fold policy requires fold 2-4 train and fold 1 validation "
+            f"shards under {root}"
+        )
+        raise TrainingDataError(msg)
 
     pool = TerrainDataset(
         root,
@@ -533,6 +533,7 @@ def _train_patch_model(
     *,
     device: torch.device,
     pretrained: bool,
+    init_patch: Path | None = None,
 ) -> dict[str, float]:
     batch_size = max(1, min(cfg.patch.batch_size, _length(train_ds)))
     generator = torch.Generator().manual_seed(cfg.seed)
@@ -547,7 +548,13 @@ def _train_patch_model(
     val_loader: DataLoader[tuple[torch.Tensor, torch.Tensor]] = DataLoader(
         val_ds, batch_size=batch_size, shuffle=False, num_workers=0
     )
-    model = build_patch(pretrained=pretrained).to(device)
+    model = build_patch(
+        pretrained=pretrained,
+        encoder=cfg.patch.encoder,
+        in_channels=cfg.patch.in_channels,
+    ).to(device)
+    if init_patch is not None and init_patch.exists():
+        model.load_state_dict(_load_state(init_patch))
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=cfg.patch.lr, weight_decay=PATCH_WEIGHT_DECAY
     )
@@ -654,11 +661,12 @@ def _evaluate_unet(
     bce: nn.Module,
     dice_loss: nn.Module,
     device: torch.device,
-) -> tuple[float, np.ndarray, np.ndarray, float]:
+) -> tuple[float, np.ndarray, np.ndarray, float, float]:
     model.eval()
     total_loss = 0.0
     total_samples = 0
     dice_total = 0.0
+    feature_iou_total = 0.0
     probabilities: list[np.ndarray] = []
     targets: list[np.ndarray] = []
     with torch.inference_mode():
@@ -674,15 +682,25 @@ def _evaluate_unet(
             probs = torch.sigmoid(logits).detach().cpu().numpy()
             truth = labels_tensor.detach().cpu().numpy()
             dice_total += _dice_score(probs, truth) * features.shape[0]
+            for sample_prob, sample_truth in zip(probs[:, 0], truth[:, 0], strict=True):
+                predicted = sample_prob >= DICE_THRESHOLD
+                expected = sample_truth >= DICE_THRESHOLD
+                union = float(np.logical_or(predicted, expected).sum())
+                if union > 0.0:
+                    feature_iou_total += float(np.logical_and(predicted, expected).sum()) / union
+                else:
+                    feature_iou_total += 1.0
             probabilities.append(probs[:, 0, ::AP_PIXEL_STRIDE, ::AP_PIXEL_STRIDE].reshape(-1))
             targets.append(truth[:, 0, ::AP_PIXEL_STRIDE, ::AP_PIXEL_STRIDE].reshape(-1))
     mean_loss = total_loss / max(total_samples, 1)
     mean_dice = dice_total / max(total_samples, 1)
+    feature_iou = feature_iou_total / max(total_samples, 1)
     return (
         mean_loss,
         np.concatenate(probabilities),
         np.concatenate(targets),
         mean_dice,
+        feature_iou,
     )
 
 
@@ -694,6 +712,7 @@ def _train_unet_model(
     *,
     device: torch.device,
     pretrained: bool,
+    init_unet: Path | None = None,
 ) -> dict[str, float]:
     if cfg.unet.size % UNET_SIZE_MULTIPLE != 0:
         msg = f"unet.size must be a multiple of {UNET_SIZE_MULTIPLE}, got {cfg.unet.size}"
@@ -711,7 +730,13 @@ def _train_unet_model(
     val_loader: DataLoader[tuple[torch.Tensor, torch.Tensor]] = DataLoader(
         val_ds, batch_size=batch_size, shuffle=False, num_workers=0
     )
-    model = build_unet(pretrained=pretrained).to(device)
+    model = build_unet(
+        pretrained=pretrained,
+        encoder=cfg.unet.encoder,
+        in_channels=cfg.unet.in_channels,
+    ).to(device)
+    if init_unet is not None and init_unet.exists():
+        model.load_state_dict(_load_state(init_unet))
     pos_weight = torch.tensor([cfg.unet.pos_weight], dtype=torch.float32, device=device)
     bce = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
     dice_loss = smp.losses.DiceLoss(mode="binary", from_logits=True)
@@ -728,6 +753,7 @@ def _train_unet_model(
     last_ap = 0.0
     ap_defined = False
     last_dice = 0.0
+    last_feature_iou = 0.0
     train_loss = 0.0
     epochs_run = 0
 
@@ -754,11 +780,11 @@ def _train_unet_model(
             seen += features.shape[0]
         train_loss = running / max(seen, 1)
         scheduler.step()
-        last_val_loss, probabilities, targets, last_dice = _evaluate_unet(
+        last_val_loss, probabilities, targets, last_dice, last_feature_iou = _evaluate_unet(
             model, val_loader, bce, dice_loss, device
         )
         last_ap, ap_defined = _average_precision(targets, probabilities)
-        monitor = last_ap if ap_defined else -last_val_loss
+        monitor = last_feature_iou
         if monitor > best_monitor:
             best_monitor = monitor
             best_epoch = epoch
@@ -769,6 +795,7 @@ def _train_unet_model(
                 "val_loss": float(last_val_loss),
                 "val_ap": float(last_ap),
                 "val_dice": float(last_dice),
+                "val_feature_iou": float(last_feature_iou),
                 "ap_defined": 1.0 if ap_defined else 0.0,
             }
         else:
@@ -793,6 +820,7 @@ def _train_unet_model(
             "val_loss": float(last_val_loss),
             "val_ap": float(last_ap),
             "val_dice": float(last_dice),
+            "val_feature_iou": float(last_feature_iou),
             "ap_defined": 1.0 if ap_defined else 0.0,
         }
     metrics = {
@@ -800,6 +828,7 @@ def _train_unet_model(
         "val_loss": _finite(best_metrics["val_loss"]),
         "val_ap": _finite(best_metrics["val_ap"]),
         "val_dice": _finite(best_metrics["val_dice"]),
+        "val_feature_iou": _finite(best_metrics["val_feature_iou"]),
         "ap_defined": best_metrics["ap_defined"],
         "best_epoch": float(best_epoch),
         "epochs_run": float(epochs_run),
@@ -833,14 +862,30 @@ def _train_all_sync(
     out_dir: Path,
     device: torch.device | str | None,
     pretrained: bool,
+    strict_folds: bool,
+    init_patch: Path | None,
+    init_unet: Path | None,
+    run_id: str,
 ) -> TrainReport:
     _seed_all(cfg.seed)
     device_obj = resolve_device(device)
     LOGGER.info("training on %s", device_obj)
-    patch_run = out_dir / "az_patch_fold0"
-    unet_run = out_dir / "az_unet_fold0"
-    patch_train, patch_val = _datasets(patches_dir, cfg=cfg, size=cfg.patch.size, chip=False)
-    unet_train, unet_val = _datasets(chips_dir, cfg=cfg, size=cfg.unet.size, chip=True)
+    patch_run = out_dir / ("az_patch_fold0" if run_id == "az" else f"{run_id}_patch")
+    unet_run = out_dir / ("az_unet_fold0" if run_id == "az" else f"{run_id}_unet")
+    patch_train, patch_val = _datasets(
+        patches_dir,
+        cfg=cfg,
+        size=cfg.patch.size,
+        chip=False,
+        strict_folds=strict_folds,
+    )
+    unet_train, unet_val = _datasets(
+        chips_dir,
+        cfg=cfg,
+        size=cfg.unet.size,
+        chip=True,
+        strict_folds=strict_folds,
+    )
     if _length(patch_train) == 0:
         msg = f"no patch crops found under {patches_dir}"
         raise TrainingDataError(msg)
@@ -851,10 +896,22 @@ def _train_all_sync(
     _write_config(patch_run / "config.yaml", cfg)
     _write_config(unet_run / "config.yaml", cfg)
     patch_metrics = _train_patch_model(
-        cfg, patch_train, patch_val, patch_run, device=device_obj, pretrained=pretrained
+        cfg,
+        patch_train,
+        patch_val,
+        patch_run,
+        device=device_obj,
+        pretrained=pretrained,
+        init_patch=init_patch,
     )
     unet_metrics = _train_unet_model(
-        cfg, unet_train, unet_val, unet_run, device=device_obj, pretrained=pretrained
+        cfg,
+        unet_train,
+        unet_val,
+        unet_run,
+        device=device_obj,
+        pretrained=pretrained,
+        init_unet=init_unet,
     )
     metrics: dict[str, float] = {f"patch_{key}": value for key, value in patch_metrics.items()}
     metrics.update({f"unet_{key}": value for key, value in unet_metrics.items()})
@@ -875,6 +932,10 @@ async def train_all(
     out_dir: Path,
     device: torch.device | str | None = None,
     pretrained: bool = True,
+    strict_folds: bool = False,
+    init_patch: Path | None = None,
+    init_unet: Path | None = None,
+    run_id: str = "az",
 ) -> TrainReport:
     """Train both stages and write ``runs/az_patch_fold0`` / ``az_unet_fold0``.
 
@@ -890,4 +951,8 @@ async def train_all(
         out_dir=out_dir,
         device=device,
         pretrained=pretrained,
+        strict_folds=strict_folds,
+        init_patch=init_patch,
+        init_unet=init_unet,
+        run_id=run_id,
     )

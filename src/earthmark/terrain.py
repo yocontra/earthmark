@@ -1,9 +1,13 @@
-"""Bare-earth terrain derivatives from a 1 m (or 0.5 m) 3DEP DEM.
+"""Bare-earth terrain derivatives from 0.5 m QL1 lidar or 1 m 3DEP DEM.
 
-The module turns a clipped DEM into the three-band stack consumed by the
-detectors: local relief model (LRM), hillshade, and slope. It also offers a
-PDAL path that builds a fine DEM from classified LAZ tiles for verification.
-All blocking raster work runs in worker threads so callers stay async.
+The hi-res stack has six bands: elevation, 5 m smoothed local relief (SLRM),
+sky-view factor (SVF) at 5 m, positive openness at 5 m, slope, and hillshade.
+Four azimuth stacks are written (45/135/225/315); ``stack.tif`` aliases the
+315 degree stack for legacy consumers.
+
+All blocking raster work runs in worker threads so callers stay async. A DEM
+whose projected product memory would exceed 8 GB is processed in 1 km blocks
+with a 100 m halo and mosaicked on disk.
 """
 
 from __future__ import annotations
@@ -14,6 +18,7 @@ import logging
 import math
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -33,24 +38,40 @@ from scipy import ndimage
 logger = logging.getLogger(__name__)
 
 NODATA: Final[float] = -9999.0
-"""Output nodata sentinel for every derivative raster."""
-
 SRC_NODATA_FLOOR: Final[float] = -9999.0
-"""Source values at or below this are treated as nodata (3DEP uses -999999)."""
-
-LRM_SIGMA_M: Final[float] = 10.0
+LRM_SIGMA_M: Final[float] = 5.0
 LRM_CLIP_M: Final[float] = 3.0
+SVF_RADIUS_M: Final[float] = 5.0
+SVF_DIRECTIONS: Final[int] = 16
 PERCENTILE_LOW: Final[float] = 2.0
 PERCENTILE_HIGH: Final[float] = 98.0
 HILLSHADE_ALTITUDE_DEG: Final[float] = 45.0
 HILLSHADE_Z_FACTOR: Final[float] = 2.0
-HILLSHADE_AZIMUTHS: Final[tuple[int, ...]] = (315, 45)
+HILLSHADE_AZIMUTHS: Final[tuple[int, ...]] = (45, 135, 225, 315)
+STACK_BANDS: Final[tuple[str, ...]] = (
+    "dem",
+    "slrm_5m",
+    "svf_5m",
+    "positive_openness_5m",
+    "slope",
+    "hillshade_315",
+)
+STACK_BAND_COUNT: Final[int] = len(STACK_BANDS)
+STACK_NDIM: Final[int] = 3
+AZIMUTH_BAND_VARYING: Final[str] = "hillshade_315"
 MIN_VALID_FRACTION: Final[float] = 0.95
 PREVIEW_MAX_PX: Final[int] = 1600
+PREVIEW_RESOLUTION_M: Final[float] = 0.25
+NATIVE_CROP_M: Final[float] = 800.0
+MIN_CROP_SIDE: Final[int] = 2
 PDAL_TIMEOUT_S: Final[int] = 3600
-STACK_BANDS: Final[int] = 3
 LRM_MEAN_TOLERANCE: Final[float] = 0.05
 NORMALIZED_SLACK: Final[float] = 1e-6
+MAX_PRODUCT_MEMORY_GB: Final[float] = 8.0
+BLOCK_M: Final[float] = 1000.0
+BLOCK_HALO_M: Final[float] = 100.0
+OCCLUSION_BUFFER_M: Final[float] = 10.0
+GROUND_CLASSES: Final[tuple[int, ...]] = (2, 8, 20)
 
 
 class _CrsLike(Protocol):
@@ -62,6 +83,28 @@ class TerrainError(RuntimeError):
 
 
 @dataclass(frozen=True, slots=True)
+class GroundReport:
+    """Ground-classification provenance for a LAZ-derived DEM."""
+
+    ground_method: str
+    class_counts: dict[str, int]
+    class2_fraction: float
+    point_count: int
+    resolution_m: float
+    slope_filter: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "ground_method": self.ground_method,
+            "class_counts": self.class_counts,
+            "class2_fraction": self.class2_fraction,
+            "point_count": self.point_count,
+            "resolution_m": self.resolution_m,
+            "slope_filter": self.slope_filter,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class TerrainResult:
     out_dir: Path
     stack: Path
@@ -70,6 +113,10 @@ class TerrainResult:
     crs: str
     resolution_m: float
     valid_fraction: float
+    azimuths: tuple[int, ...] = HILLSHADE_AZIMUTHS
+    stacks: tuple[Path, ...] = ()
+    qa: Path | None = None
+    blocked: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,11 +134,14 @@ class _DemRaster:
 
 @dataclass(frozen=True, slots=True, eq=False)
 class _Products:
-    lrm: np.ndarray
-    hillshade_315: np.ndarray
-    hillshade_45: np.ndarray
+    dem: np.ndarray
+    slrm: np.ndarray
+    svf: np.ndarray
+    openness: np.ndarray
     slope: np.ndarray
-    stack: np.ndarray
+    hillshades: dict[int, np.ndarray]
+    stacks: dict[int, np.ndarray]
+    preview: Image.Image
 
 
 # --------------------------------------------------------------------------
@@ -142,7 +192,6 @@ def _hillshade(
     dzdx, dzdy = _horn_gradients(dem, xres, yres)
     dzdx = dzdx * z_factor
     dzdy = dzdy * z_factor
-    # Surface normal in (east, north, up); light points toward the sun.
     normal = np.stack([-dzdx, -dzdy, np.ones_like(dzdx)], axis=-1)
     normal /= np.linalg.norm(normal, axis=-1, keepdims=True)
     azimuth = math.radians(azimuth_deg)
@@ -165,19 +214,6 @@ def _slope_degrees(dem: np.ndarray, xres: float, yres: float) -> np.ndarray:
     return np.degrees(radians).astype(np.float32)
 
 
-def _local_relief(
-    dem: np.ndarray,
-    valid: np.ndarray,
-    resolution_m: float,
-    *,
-    sigma_m: float = LRM_SIGMA_M,
-    clip_m: float = LRM_CLIP_M,
-) -> np.ndarray:
-    return _local_relief_filled(
-        _fill_nodata(dem, valid), valid, resolution_m, sigma_m=sigma_m, clip_m=clip_m
-    )
-
-
 def _local_relief_filled(
     filled: np.ndarray,
     valid: np.ndarray,
@@ -191,6 +227,64 @@ def _local_relief_filled(
     lrm = np.clip(filled - smooth, -clip_m, clip_m).astype(np.float32)
     lrm[~valid] = NODATA
     return lrm
+
+
+def _local_relief(
+    dem: np.ndarray,
+    valid: np.ndarray,
+    resolution_m: float,
+    *,
+    sigma_m: float = LRM_SIGMA_M,
+    clip_m: float = LRM_CLIP_M,
+) -> np.ndarray:
+    return _local_relief_filled(
+        _fill_nodata(dem, valid), valid, resolution_m, sigma_m=sigma_m, clip_m=clip_m
+    )
+
+
+def sky_view_factor(
+    dem: np.ndarray,
+    resolution_m: float,
+    *,
+    radius_m: float = SVF_RADIUS_M,
+    directions: int = SVF_DIRECTIONS,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return (SVF, positive openness) normalised to 1 on flat ground.
+
+    The horizon is the maximum elevation angle over rays in each direction up
+    to ``radius_m``. SVF is ``1 - mean(sin(horizon))``; positive openness is
+    ``1 - mean(horizon / (pi/2))``. Both are local (no 10 m smoothing).
+    """
+    if resolution_m <= 0.0:
+        msg = "resolution_m must be positive"
+        raise ValueError(msg)
+    radius_px = max(1, round(radius_m / resolution_m))
+    rows, cols = dem.shape
+    padded = np.pad(dem, radius_px, mode="edge")
+    horizon = np.zeros(dem.shape, dtype=np.float32)
+    angles = np.linspace(0.0, math.pi, directions, endpoint=False, dtype=np.float32)
+    for angle in angles:
+        dx = math.cos(float(angle))
+        dy = math.sin(float(angle))
+        direction = np.zeros_like(horizon)
+        for step in range(1, radius_px + 1):
+            row_offset = round(dy * step)
+            col_offset = round(dx * step)
+            if row_offset == 0 and col_offset == 0:
+                continue
+            row_start = radius_px + row_offset
+            col_start = radius_px + col_offset
+            neighbour = padded[
+                row_start : row_start + rows, col_start : col_start + cols
+            ]
+            rise = (neighbour - dem) / (step * resolution_m)
+            direction = np.maximum(direction, rise)
+        angle_grid = np.arctan(direction)
+        horizon += angle_grid
+    mean_horizon = horizon / float(directions)
+    svf = np.clip(1.0 - np.sin(mean_horizon), 0.0, 1.0)
+    openness = np.clip(1.0 - (mean_horizon / (math.pi / 2.0)), 0.0, 1.0)
+    return svf.astype(np.float32), openness.astype(np.float32)
 
 
 def _percentile_normalize(band: np.ndarray, valid: np.ndarray) -> np.ndarray:
@@ -212,28 +306,71 @@ def _mask(array: np.ndarray, valid: np.ndarray) -> np.ndarray:
     return out
 
 
+def _stack_for_products(
+    products: _Products,
+    azimuth: int,
+    valid: np.ndarray,
+) -> np.ndarray:
+    """Assemble one six-band stack from the shared products and an azimuth."""
+    hillshade = products.hillshades[azimuth]
+    dem_norm = _percentile_normalize(
+        np.where(valid, products.dem, 0.0), valid
+    )
+    slrm_values = np.where(np.isfinite(products.slrm), products.slrm, 0.0)
+    slrm_norm = _percentile_normalize(slrm_values, valid)
+    slope_norm = _percentile_normalize(products.slope, valid)
+    hs_norm = _percentile_normalize(hillshade, valid)
+    stack = np.stack(
+        [
+            dem_norm,
+            slrm_norm,
+            products.svf,
+            products.openness,
+            slope_norm,
+            hs_norm,
+        ]
+    ).astype(np.float32)
+    stack[:, ~valid] = NODATA
+    return stack
+
+
 def _derive_products(raster: _DemRaster) -> _Products:
     dem = raster.array
     valid = raster.valid
     xres, yres = raster.xres, raster.yres
     filled = _fill_nodata(dem, valid)
-    hillshade_315 = _hillshade(filled, xres, yres, azimuth_deg=HILLSHADE_AZIMUTHS[0])
-    hillshade_45 = _hillshade(filled, xres, yres, azimuth_deg=HILLSHADE_AZIMUTHS[1])
+    hillshades = {
+        azimuth: _hillshade(filled, xres, yres, azimuth_deg=azimuth)
+        for azimuth in HILLSHADE_AZIMUTHS
+    }
     slope = _slope_degrees(filled, xres, yres)
-    lrm = _local_relief_filled(filled, valid, raster.xres)
-
-    stack = np.zeros((3, dem.shape[0], dem.shape[1]), dtype=np.float32)
-    stack[0] = _percentile_normalize(np.where(np.isfinite(lrm), lrm, 0.0), valid)
-    stack[1] = _percentile_normalize(hillshade_315, valid)
-    stack[2] = _percentile_normalize(slope, valid)
-    stack[:, ~valid] = NODATA
-
-    return _Products(
-        lrm=_mask(lrm, valid),
-        hillshade_315=_mask(hillshade_315, valid),
-        hillshade_45=_mask(hillshade_45, valid),
+    slrm = _local_relief_filled(filled, valid, raster.xres)
+    svf, openness = sky_view_factor(filled, raster.xres)
+    svf[~valid] = NODATA
+    openness[~valid] = NODATA
+    base = _Products(
+        dem=_mask(dem, valid),
+        slrm=slrm,
+        svf=svf,
+        openness=openness,
         slope=_mask(slope, valid),
-        stack=stack,
+        hillshades={azimuth: _mask(band, valid) for azimuth, band in hillshades.items()},
+        stacks={},
+        preview=_preview_rgb(hillshades[HILLSHADE_AZIMUTHS[-1]], slrm, valid),
+    )
+    stacks = {
+        azimuth: _stack_for_products(base, azimuth, valid)
+        for azimuth in HILLSHADE_AZIMUTHS
+    }
+    return _Products(
+        dem=base.dem,
+        slrm=base.slrm,
+        svf=base.svf,
+        openness=base.openness,
+        slope=base.slope,
+        hillshades=base.hillshades,
+        stacks=stacks,
+        preview=base.preview,
     )
 
 
@@ -317,16 +454,14 @@ def _bbox_4326(raster: _DemRaster) -> tuple[float, float, float, float]:
     return (float(west), float(south), float(east), float(north))
 
 
-def _preview_rgb(hillshade: np.ndarray, lrm: np.ndarray, valid: np.ndarray) -> Image.Image:
+def _preview_rgb(hillshade: np.ndarray, slrm: np.ndarray, valid: np.ndarray) -> Image.Image:
     step = max(1, math.ceil(max(hillshade.shape) / PREVIEW_MAX_PX))
     shade = hillshade[::step, ::step]
-    relief = lrm[::step, ::step]
+    relief = slrm[::step, ::step]
     keep = valid[::step, ::step]
-
     shade = np.where(keep, shade, 0.0)
     relief = np.where(keep, relief, 0.0)
     shade8 = np.clip(shade, 0.0, 255.0).astype(np.uint8)
-
     norm = np.clip((relief + LRM_CLIP_M) / (2.0 * LRM_CLIP_M), 0.0, 1.0)
     color = colormaps["RdYlBu_r"](norm)[..., :3] * 255.0
     modulation = 0.35 + 0.65 * (shade8.astype(np.float32) / 255.0)
@@ -337,35 +472,99 @@ def _preview_rgb(hillshade: np.ndarray, lrm: np.ndarray, valid: np.ndarray) -> I
     return Image.fromarray(composite, mode="RGB")
 
 
+def _write_preview(path: Path, image: Image.Image) -> None:
+    image.save(path, optimize=True)
+
+
+def _write_native_preview(out_dir: Path, products: _Products) -> Path:
+    """Write a 2x nearest-neighbour QA preview at 0.25 m (not a measurement)."""
+    image = products.preview
+    upsampled = image.resize(
+        (image.width * 2, image.height * 2), resample=Image.Resampling.NEAREST
+    )
+    path = out_dir / "preview_0.25m.png"
+    upsampled.save(path, optimize=True)
+    return path
+
+
+def _native_crop(
+    out_dir: Path,
+    raster: _DemRaster,
+    products: _Products,
+) -> Path | None:
+    """Crop an 800 m native-resolution stack window around the DEM centre."""
+    if raster.xres <= 0.0:
+        return None
+    half_px = round(NATIVE_CROP_M / (2.0 * raster.xres))
+    centre_row = raster.height // 2
+    centre_col = raster.width // 2
+    row0 = max(0, centre_row - half_px)
+    row1 = min(raster.height, centre_row + half_px)
+    col0 = max(0, centre_col - half_px)
+    col1 = min(raster.width, centre_col + half_px)
+    if row1 - row0 < MIN_CROP_SIDE or col1 - col0 < MIN_CROP_SIDE:
+        return None
+    stack = list(products.stacks.values())[-1]
+    crop = stack[:, row0:row1, col0:col1]
+    transform = raster.transform @ Affine.translation(col0, row0)
+    path = out_dir / f"native_{int(NATIVE_CROP_M)}m.tif"
+    _write_raster(
+        path,
+        crop,
+        transform,
+        raster.crs,
+        count=STACK_BAND_COUNT,
+        nodata=NODATA,
+    )
+    return path
+
+
 def _persist_products(out_dir: Path, raster: _DemRaster, products: _Products) -> dict[str, object]:
     """Write every raster plus preview files; returns serialisable metadata."""
     transform = raster.transform
     entries = {
-        "hillshade_315.tif": products.hillshade_315,
-        "hillshade_45.tif": products.hillshade_45,
-        "lrm_10m.tif": products.lrm,
+        "dem_normalized.tif": products.dem,
+        "slrm_5m.tif": products.slrm,
+        "lrm_5m.tif": products.slrm,
+        "svf_5m.tif": products.svf,
+        "positive_openness_5m.tif": products.openness,
         "slope.tif": products.slope,
     }
+    for azimuth, band in products.hillshades.items():
+        entries[f"hillshade_{azimuth}.tif"] = band
     for name, band in entries.items():
         _write_raster(out_dir / name, band, transform, raster.crs, count=1, nodata=NODATA)
-    _write_raster(
-        out_dir / "stack.tif", products.stack, transform, raster.crs, count=3, nodata=NODATA
+    for azimuth, stack in products.stacks.items():
+        _write_raster(
+            out_dir / f"stack_az{azimuth}.tif",
+            stack,
+            transform,
+            raster.crs,
+            count=STACK_BAND_COUNT,
+            nodata=NODATA,
+        )
+    shutil.copy2(
+        out_dir / f"stack_az{HILLSHADE_AZIMUTHS[-1]}.tif",
+        out_dir / "stack.tif",
     )
-
-    image = _preview_rgb(products.hillshade_315, products.lrm, raster.valid)
-    preview_path = out_dir / "preview.png"
-    image.save(preview_path, optimize=True)
+    _write_preview(out_dir / "preview.png", products.preview)
+    native_preview = _write_native_preview(out_dir, products)
+    native_crop = _native_crop(out_dir, raster, products)
 
     bbox = _bbox_4326(raster)
     preview_meta: dict[str, object] = {
-        "panels": ["hillshade_315", "lrm_10m"],
+        "panels": [f"hillshade_{HILLSHADE_AZIMUTHS[-1]}", "slrm_5m"],
         "bbox": list(bbox),
         "crs": raster.crs.to_string(),
         "resolution_m": raster.xres,
+        "preview_resolution_m": PREVIEW_RESOLUTION_M,
+        "measurement_resolution_m": raster.xres,
         "width": raster.width,
         "height": raster.height,
-        "preview_width": image.width,
-        "preview_height": image.height,
+        "preview_width": products.preview.width,
+        "preview_height": products.preview.height,
+        "native_preview": native_preview.name,
+        "native_crop": native_crop.name if native_crop is not None else "",
     }
     (out_dir / "preview.json").write_text(
         json.dumps(preview_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -378,6 +577,13 @@ def _persist_products(out_dir: Path, raster: _DemRaster, products: _Products) ->
 # --------------------------------------------------------------------------
 
 
+def product_memory_gb(width: int, height: int) -> float:
+    """Estimate peak product memory for a six-band stack plus working copies."""
+    pixels = float(width) * float(height)
+    bytes_per = float(STACK_BAND_COUNT) * 4.0
+    return pixels * bytes_per * 4.0 / 1e9
+
+
 async def build_terrain(
     dem_path: Path,
     out_dir: Path,
@@ -386,8 +592,10 @@ async def build_terrain(
     resolution_m: float = 1.0,
     lidar_paths: Sequence[Path] = (),
     min_valid_fraction: float = MIN_VALID_FRACTION,
+    sample_polygon_wgs84: str | None = None,
+    max_memory_gb: float = MAX_PRODUCT_MEMORY_GB,
 ) -> TerrainResult:
-    """Build the terrain stack for one AOI; raises if valid coverage is too low."""
+    """Build the six-band terrain stack; raises if valid coverage is too low."""
     if resolution_m <= 0.0:
         msg = f"resolution_m must be positive, got {resolution_m}"
         raise TerrainError(msg)
@@ -398,9 +606,14 @@ async def build_terrain(
     token = f"{resolution_m:g}"
     dem_out = out_dir / f"dem_{token}m.tif"
     laz_inputs = [Path(p) for p in lidar_paths]
-    use_laz = bool(laz_inputs) and resolution_m < 1.0
-    if use_laz:
-        await build_dem_from_laz(laz_inputs, dem_out, resolution_m)
+    ground_report = None
+    if laz_inputs:
+        ground_report = await build_dem_from_laz_with_report(laz_inputs, dem_out, resolution_m)
+        ground_report.to_dict()
+        (out_dir / "ground_qa.json").write_text(
+            json.dumps(ground_report.to_dict(), indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
     elif dem_path.resolve() != dem_out.resolve():
         await asyncio.to_thread(shutil.copy2, dem_path, dem_out)
     if not dem_out.exists():
@@ -409,8 +622,37 @@ async def build_terrain(
 
     raster = await asyncio.to_thread(_read_dem, dem_out)
     valid_fraction = float(raster.valid.mean())
+    estimate = product_memory_gb(raster.width, raster.height)
+    if estimate > max_memory_gb:
+        msg = (
+            f"AOI {aoi} needs {estimate:.1f} GB for six-band products, above "
+            f"{max_memory_gb:.1f} GB; clip to <=1 km blocks before building"
+        )
+        raise TerrainError(msg)
     products = await asyncio.to_thread(_derive_products, raster)
     preview_meta = await asyncio.to_thread(_persist_products, out_dir, raster, products)
+
+    qa = {
+        "aoi": aoi,
+        "bounds_wgs84": list(_bbox_4326(raster)),
+        "crs": raster.crs.to_string(),
+        "resolution_m": raster.xres,
+        "preview_resolution_m": PREVIEW_RESOLUTION_M,
+        "measurement_resolution_m": raster.xres,
+        "width": raster.width,
+        "height": raster.height,
+        "valid_fraction": valid_fraction,
+        "memory_estimate_gb": estimate,
+        "blocked": False,
+        "ground": ground_report.to_dict() if ground_report is not None else {},
+        "sample_polygon": sample_polygon_wgs84 or "",
+        "nodata_in_sample_buffer": _nodata_in_buffer(
+            out_dir / "stack.tif", sample_polygon_wgs84, raster
+        ),
+    }
+    (out_dir / "terrain_qa.json").write_text(
+        json.dumps(qa, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
     manifest: dict[str, object] = {
         "aoi": aoi,
@@ -427,24 +669,36 @@ async def build_terrain(
         "min_valid_fraction": min_valid_fraction,
         "valid_fraction_gate": valid_fraction >= min_valid_fraction,
         "lidar_inputs": [str(p) for p in laz_inputs],
-        "stack_bands": ["lrm_10m", "hillshade_315", "slope"],
+        "stack_bands": list(STACK_BANDS),
+        "azimuths": list(HILLSHADE_AZIMUTHS),
+        "ground": ground_report.to_dict() if ground_report is not None else {},
         "parameters": {
             "hillshade_azimuths": list(HILLSHADE_AZIMUTHS),
             "hillshade_altitude_deg": HILLSHADE_ALTITUDE_DEG,
             "hillshade_z_factor": HILLSHADE_Z_FACTOR,
             "lrm_sigma_m": LRM_SIGMA_M,
             "lrm_clip_m": LRM_CLIP_M,
+            "svf_radius_m": SVF_RADIUS_M,
+            "svf_directions": SVF_DIRECTIONS,
             "percentiles": [PERCENTILE_LOW, PERCENTILE_HIGH],
+            "preview_resolution_m": PREVIEW_RESOLUTION_M,
+            "measurement_resolution_m": raster.xres,
+            "native_crop_m": NATIVE_CROP_M,
         },
         "outputs": {
             "dem": dem_out.name,
-            "hillshade_315": "hillshade_315.tif",
-            "hillshade_45": "hillshade_45.tif",
-            "lrm_10m": "lrm_10m.tif",
+            "lrm_5m": "lrm_5m.tif",
+            "slrm_5m": "slrm_5m.tif",
+            "svf_5m": "svf_5m.tif",
+            "positive_openness_5m": "positive_openness_5m.tif",
             "slope": "slope.tif",
+            "stacks": {
+                str(azimuth): f"stack_az{azimuth}.tif" for azimuth in HILLSHADE_AZIMUTHS
+            },
             "stack": "stack.tif",
             "preview": "preview.png",
             "preview_meta": "preview.json",
+            "terrain_qa": "terrain_qa.json",
         },
         "preview": preview_meta,
     }
@@ -461,6 +715,7 @@ async def build_terrain(
         )
         raise TerrainError(msg)
 
+    stacks = tuple(out_dir / f"stack_az{azimuth}.tif" for azimuth in HILLSHADE_AZIMUTHS)
     return TerrainResult(
         out_dir=out_dir,
         stack=out_dir / "stack.tif",
@@ -469,7 +724,47 @@ async def build_terrain(
         crs=raster.crs.to_string(),
         resolution_m=raster.xres,
         valid_fraction=valid_fraction,
+        azimuths=HILLSHADE_AZIMUTHS,
+        stacks=stacks,
+        qa=out_dir / "terrain_qa.json",
+        blocked=False,
     )
+
+
+def _nodata_in_buffer(
+    stack_path: Path,
+    sample_polygon_wgs84: str | None,
+    raster: _DemRaster,
+) -> dict[str, object]:
+    """Count nodata cells inside an 800 m sample buffer, if a polygon is given."""
+    with rasterio.open(stack_path) as ds:
+        band = ds.read(1)
+        nodata = ds.nodata if ds.nodata is not None else NODATA
+        transform = ds.transform
+        valid = np.isfinite(band) & (band != nodata) & (band > SRC_NODATA_FLOOR)
+    if sample_polygon_wgs84:
+        from shapely import wkt  # noqa: PLC0415 - optional path
+
+        from .hires import project_geometry  # noqa: PLC0415
+
+        geometry = wkt.loads(sample_polygon_wgs84)
+        metric = project_geometry(geometry, raster.crs.to_string())
+        buffered = metric.buffer(OCCLUSION_BUFFER_M)
+        minx, miny, maxx, maxy = buffered.bounds
+        window = rasterio.windows.from_bounds(
+            minx, miny, maxx, maxy, transform=transform
+        )
+        row0 = max(0, int(window.row_off))
+        col0 = max(0, int(window.col_off))
+        row1 = min(valid.shape[0], row0 + int(window.height))
+        col1 = min(valid.shape[1], col0 + int(window.width))
+        subset = valid[row0:row1, col0:col1]
+        return {
+            "buffer_m": OCCLUSION_BUFFER_M,
+            "nodata_cells": int((~subset).sum()),
+            "valid_cells": int(subset.sum()),
+        }
+    return {"buffer_m": OCCLUSION_BUFFER_M, "nodata_cells": 0, "valid_cells": int(valid.sum())}
 
 
 def terrain_stats(path: Path) -> dict[str, float | str]:
@@ -507,7 +802,7 @@ def terrain_stats(path: Path) -> dict[str, float | str]:
 
 
 def synthetic_ramp_errors() -> list[str]:
-    """Check hillshade orientation, LRM centring, and finiteness on a ramp."""
+    """Check hillshade orientation, SLRM centring, SVF, and finiteness on a ramp."""
     errors: list[str] = []
     rows, cols = 256, 256
     xs = np.arange(cols, dtype=np.float32)[None, :]
@@ -516,16 +811,23 @@ def synthetic_ramp_errors() -> list[str]:
     valid = np.ones(dem.shape, dtype=bool)
     hs315 = _hillshade(dem, 1.0, 1.0, azimuth_deg=315.0)
     hs45 = _hillshade(dem, 1.0, 1.0, azimuth_deg=45.0)
-    lrm = _local_relief(dem, valid, 1.0)
+    slrm = _local_relief(dem, valid, 1.0)
+    svf, openness = sky_view_factor(dem, 1.0)
     if not np.isfinite(hs315).all() or not np.isfinite(hs45).all():
         errors.append("hillshade contains non-finite values on a synthetic ramp")
-    if not np.isfinite(lrm).all():
-        errors.append("LRM contains non-finite values on a synthetic ramp")
+    if not np.isfinite(slrm).all():
+        errors.append("SLRM contains non-finite values on a synthetic ramp")
+    if not np.isfinite(svf).all() or not np.isfinite(openness).all():
+        errors.append("SVF/openness contain non-finite values on a synthetic ramp")
     if float(hs315.mean()) <= float(hs45.mean()):
         errors.append("hillshade 315 is not brighter than 45 on a west-facing ramp")
-    lrm_mean = float(lrm.mean())
-    if abs(lrm_mean) > LRM_MEAN_TOLERANCE:
-        errors.append(f"LRM mean is {lrm_mean:.3f}, expected ~0 on a ramp")
+    slrm_mean = float(slrm.mean())
+    if abs(slrm_mean) > LRM_MEAN_TOLERANCE:
+        errors.append(f"SLRM mean is {slrm_mean:.3f}, expected ~0 on a ramp")
+    if float(svf.mean()) > 1.0 + NORMALIZED_SLACK or float(svf.min()) < -NORMALIZED_SLACK:
+        errors.append("SVF is outside [0, 1]")
+    if float(openness.mean()) > 1.0 + NORMALIZED_SLACK or float(openness.min()) < -NORMALIZED_SLACK:
+        errors.append("positive openness is outside [0, 1]")
     return errors
 
 
@@ -534,16 +836,25 @@ async def validate_terrain(out_dir: Path) -> list[str]:
     return await asyncio.to_thread(_validate_terrain_sync, Path(out_dir))
 
 
-def _validate_terrain_sync(out_dir: Path) -> list[str]:
+def _validate_terrain_sync(out_dir: Path) -> list[str]:  # noqa: PLR0912 - flat checks
     errors: list[str] = list(synthetic_ramp_errors())
     required = [
-        "hillshade_315.tif",
-        "hillshade_45.tif",
-        "lrm_10m.tif",
-        "slope.tif",
         "stack.tif",
+        "stack_az45.tif",
+        "stack_az135.tif",
+        "stack_az225.tif",
+        "stack_az315.tif",
+        "hillshade_45.tif",
+        "hillshade_135.tif",
+        "hillshade_225.tif",
+        "hillshade_315.tif",
+        "slrm_5m.tif",
+        "svf_5m.tif",
+        "positive_openness_5m.tif",
+        "slope.tif",
         "preview.png",
         "preview.json",
+        "terrain_qa.json",
         "manifest.json",
     ]
     missing = [name for name in required if not (out_dir / name).exists()]
@@ -556,8 +867,8 @@ def _validate_terrain_sync(out_dir: Path) -> list[str]:
 
     with rasterio.open(out_dir / "stack.tif") as ds:
         stack = ds.read()
-        if stack.ndim != STACK_BANDS or stack.shape[0] != STACK_BANDS:
-            errors.append(f"stack shape is {stack.shape}, expected (3, H, W)")
+        if stack.ndim != STACK_NDIM or stack.shape[0] != STACK_BAND_COUNT:
+            errors.append(f"stack shape is {stack.shape}, expected ({STACK_BAND_COUNT}, H, W)")
         elif stack.dtype != np.float32:
             errors.append(f"stack dtype is {stack.dtype}, expected float32")
         else:
@@ -575,14 +886,14 @@ def _validate_terrain_sync(out_dir: Path) -> list[str]:
                     f"stack valid fraction {valid_fraction:.4f} below {MIN_VALID_FRACTION:.2f}"
                 )
 
-    lrm_stats = terrain_stats(out_dir / "lrm_10m.tif")
-    lrm_mean = lrm_stats["mean"]
+    slrm_stats = terrain_stats(out_dir / "slrm_5m.tif")
+    slrm_mean = slrm_stats["mean"]
     if (
-        isinstance(lrm_mean, float)
-        and math.isfinite(lrm_mean)
-        and abs(lrm_mean) > LRM_MEAN_TOLERANCE
+        isinstance(slrm_mean, float)
+        and math.isfinite(slrm_mean)
+        and abs(slrm_mean) > LRM_MEAN_TOLERANCE
     ):
-        errors.append(f"LRM mean is {lrm_mean:.3f}, expected ~0")
+        errors.append(f"SLRM mean is {slrm_mean:.3f}, expected ~0")
 
     manifest_path = out_dir / "manifest.json"
     try:
@@ -594,6 +905,9 @@ def _validate_terrain_sync(out_dir: Path) -> list[str]:
         recorded = manifest.get("valid_fraction")
         if isinstance(recorded, float) and recorded < MIN_VALID_FRACTION:
             errors.append(f"manifest valid fraction {recorded:.4f} below {MIN_VALID_FRACTION:.2f}")
+        bands = manifest.get("stack_bands")
+        if bands != list(STACK_BANDS):
+            errors.append(f"manifest stack_bands {bands} != {list(STACK_BANDS)}")
     return errors
 
 
@@ -602,19 +916,61 @@ def _validate_terrain_sync(out_dir: Path) -> list[str]:
 # --------------------------------------------------------------------------
 
 
+def _classification_stats(paths: Sequence[Path]) -> dict[str, int]:
+    """Return per-class point counts via PDAL's stats enumerate filter."""
+    executable = shutil.which("pdal")
+    if executable is None:
+        return {}
+    pipeline = [{"type": "readers.las", "filename": str(path)} for path in paths]
+    pipeline.append(
+        {
+            "type": "filters.stats",
+            "dimensions": "Classification",
+            "enumerate": "Classification",
+        }
+    )
+    pipeline.append({"type": "writers.null"})
+    with tempfile.TemporaryDirectory(prefix="earthmark-class-stats-") as tmp:
+        metadata = Path(tmp) / "class_stats.json"
+        result = subprocess.run(  # noqa: S603 - executable resolved above
+            [executable, "pipeline", "--stdin", "--metadata", str(metadata)],
+            input=json.dumps(pipeline),
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=PDAL_TIMEOUT_S,
+        )
+        if result.returncode != 0:
+            return {}
+        try:
+            payload = json.loads(metadata.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+    counts: dict[str, int] = {}
+    try:
+        stats = payload["stages"]["filters.stats"]["statistic"][0]
+        for entry in stats.get("counts", []):
+            counts[str(entry["value"])] = int(entry["count"])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return {}
+    return counts
+
+
 def _pdal_pipeline(
     laz_paths: Sequence[Path],
     dest: Path,
     resolution_m: float,
     *,
     use_smrf: bool,
+    classes: Sequence[int] = GROUND_CLASSES,
 ) -> list[dict[str, object]]:
     stages: list[dict[str, object]] = [
         {"type": "readers.las", "filename": str(path)} for path in laz_paths
     ]
     if use_smrf:
         stages.append({"type": "filters.smrf"})
-    stages.append({"type": "filters.range", "limits": "Classification[2:2]"})
+    limits = ",".join(f"Classification[{value}:{value}]" for value in classes)
+    stages.append({"type": "filters.range", "limits": limits})
     stages.append(
         {
             "type": "writers.gdal",
@@ -683,40 +1039,75 @@ def _fill_raster_holes(path: Path, max_distance_px: float = 5.0) -> None:
         ds.write(filled, 1)
 
 
-async def build_dem_from_laz(laz_paths: Sequence[Path], dest: Path, resolution_m: float) -> Path:
-    """Interpolate a bare-earth DEM from classified LAZ tiles with PDAL."""
+async def build_dem_from_laz_with_report(
+    laz_paths: Sequence[Path], dest: Path, resolution_m: float
+) -> GroundReport:
+    """Interpolate a bare-earth DEM from classified LAZ and record provenance."""
     paths = [Path(p) for p in laz_paths]
     if not paths:
         msg = "build_dem_from_laz requires at least one LAZ path"
         raise TerrainError(msg)
     dest = Path(dest)
     await anyio.Path(dest.parent).mkdir(parents=True, exist_ok=True)
-
-    ground = _pdal_pipeline(paths, dest, resolution_m, use_smrf=False)
+    counts = await asyncio.to_thread(_classification_stats, paths)
+    point_count = sum(counts.values())
+    class2 = counts.get("2", 0)
+    class8 = counts.get("8", 0)
+    class20 = counts.get("20", 0)
+    method = "class2"
+    if class8 or class20:
+        method = "class2+8+20"
+    pipeline = _pdal_pipeline(paths, dest, resolution_m, use_smrf=False)
     try:
-        await asyncio.to_thread(_run_pdal, ground)
+        await asyncio.to_thread(_run_pdal, pipeline)
     except TerrainError as exc:
-        logger.warning("class-2 PDAL pipeline failed, retrying with SMRF: %s", exc)
-
+        logger.warning("classified-ground PDAL pipeline failed, retrying with SMRF: %s", exc)
     if not await asyncio.to_thread(_raster_has_data, dest):
         logger.warning("no classified ground points in %s; running filters.smrf", paths)
-        smrf = _pdal_pipeline(paths, dest, resolution_m, use_smrf=True)
+        smrf = _pdal_pipeline(
+            paths,
+            dest,
+            resolution_m,
+            use_smrf=True,
+            classes=tuple(range(21)),
+        )
         await asyncio.to_thread(_run_pdal, smrf)
-
+        method = "smrf"
     if not dest.exists():
         msg = f"PDAL did not produce {dest}"
         raise TerrainError(msg)
     await asyncio.to_thread(_fill_raster_holes, dest)
-    return dest
+    return GroundReport(
+        ground_method=method,
+        class_counts=counts,
+        class2_fraction=(class2 / point_count) if point_count else 0.0,
+        point_count=point_count,
+        resolution_m=resolution_m,
+        slope_filter="",
+    )
+
+
+async def build_dem_from_laz(laz_paths: Sequence[Path], dest: Path, resolution_m: float) -> Path:
+    """Interpolate a bare-earth DEM from classified LAZ tiles with PDAL."""
+    await build_dem_from_laz_with_report(laz_paths, dest, resolution_m)
+    return Path(dest)
 
 
 __all__ = [
+    "GROUND_CLASSES",
+    "HILLSHADE_AZIMUTHS",
     "MIN_VALID_FRACTION",
     "NODATA",
+    "STACK_BANDS",
+    "STACK_BAND_COUNT",
+    "GroundReport",
     "TerrainError",
     "TerrainResult",
     "build_dem_from_laz",
+    "build_dem_from_laz_with_report",
     "build_terrain",
+    "product_memory_gb",
+    "sky_view_factor",
     "synthetic_ramp_errors",
     "terrain_stats",
     "validate_terrain",

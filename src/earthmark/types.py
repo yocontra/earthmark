@@ -41,6 +41,10 @@ class LidarTile(DomainModel):
     project: str = ""
     publication_date: str = ""
     format: Literal["laz", "las", "ept"] = "laz"
+    quality_level: str = ""
+    synthetic_fraction: float | None = None
+    class2_fraction: float | None = None
+    point_density: float | None = None
 
 
 class Site(DomainModel):
@@ -84,6 +88,13 @@ class Candidate(DomainModel):
     bbox: BBox = (0.0, 0.0, 0.0, 0.0)
     source: str = ""
     model_run_id: str = ""
+    geometry_wkt: str = ""
+    bbox_center: tuple[float, float] | None = None
+    bbox_size_m: tuple[float, float] | None = None
+    predicted_iou: float | None = None
+    bbox_center_error_m: float | None = None
+    bbox_corner_error_m: float | None = None
+    ordinal_rank: int = 0
 
 
 class Finding(DomainModel):

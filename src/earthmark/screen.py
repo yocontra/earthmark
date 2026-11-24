@@ -208,6 +208,7 @@ def _process_tile(
     started = time.perf_counter()
     tile_id = stack_path.parent.name
     stack, transform, crs, resolution = read_stack(stack_path)
+    stack = stack[: max(patch.in_channels, unet.in_channels)]
     if valid_fraction(stack) < MIN_VALID_FRACTION:
         return (), 0, 0, time.perf_counter() - started, "skipped_nodata"
 
@@ -364,8 +365,12 @@ def _screen_sync(
     manifest["tiles"] = entries
 
     device_obj = resolve_device(device)
-    patch = load_patch(patch_ckpt, device_obj)
-    unet = load_unet(unet_ckpt, device_obj)
+    from .infer import _checkpoint_channels  # noqa: PLC0415 - shared checkpoint probe
+
+    patch_channels = _checkpoint_channels(patch_ckpt, fallback=6)
+    unet_channels = _checkpoint_channels(unet_ckpt, fallback=6)
+    patch = load_patch(patch_ckpt, device_obj, in_channels=patch_channels)
+    unet = load_unet(unet_ckpt, device_obj, in_channels=unet_channels)
     model_run_id = f"{patch_ckpt.parent.name}+{unet_ckpt.parent.name}"
     LOGGER.info(
         "screening %d tiles on %s (coarse=%d m fine=%d m)",

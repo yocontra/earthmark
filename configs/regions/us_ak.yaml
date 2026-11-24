@@ -1,0 +1,19 @@
+region: us_ak
+name: Alaska tundra and boreal
+state: ALASKA
+bounds: [-149.50, 64.50, -149.30, 64.70]
+resolution_m: 1.0
+data_root: data_hires/regions/us_ak
+metric_crs: EPSG:3338
+source: 3dep
+aois:
+  ak_train:
+    bbox: [-149.50, 64.50, -149.40, 64.60]
+    role: train
+    sensitivity: public
+  ak_heldout:
+    bbox: [-149.40, 64.60, -149.30, 64.70]
+    role: heldout
+    sensitivity: public
+test_sites: [ak_heldout]
+seed_coordinates: {}
