@@ -36,6 +36,8 @@ uv run earthmark hires city --run-id iter1
 uv run earthmark hires negative --run-id iter1
 uv run earthmark hires eval-heldout --run-id iter1
 uv run earthmark hires acceptance --run-id iter1
+uv run earthmark hires heldout-select
+uv run earthmark hires pretrain --epochs 100 --tiles 300000
 ```
 
 ## Measured preflight (2026-11-24)
@@ -77,6 +79,11 @@ dropped from training; `pueblo_grande` needs a header re-probe after a 429.
   sanity result, not a detection claim.
 - `acceptance.json` with every gate marked `pass=false` and `missing` where no
   artifact exists.
+- 25 deterministic NRHP held-out AOIs (`data_hires/heldout/`), selected by
+  OBJECTID and excluding sites within 5 km of sample/training AOIs. Polygons are
+  not drawn; the AOIs alone do not satisfy the held-out gate.
+- One-epoch DINO-style SSL smoke run (`runs/hires/ssl/ssl_backbone.pt`,
+  loss 5.31); the 100-epoch 2×A100 run remains blocked.
 
 ## Blockers (cannot be solved by more code)
 
