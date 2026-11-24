@@ -93,6 +93,26 @@ aois:
     bbox: [-112.20, 36.40, -112.10, 36.60]
     role: negative_control
     sensitivity: public
+  neg_mining:
+    bbox: [-109.78, 33.03, -109.68, 33.13]
+    role: negative_control
+    sensitivity: public
+  neg_golf_reservoir:
+    bbox: [-112.32, 33.83, -112.24, 33.91]
+    role: negative_control
+    sensitivity: public
+  neg_modern_earthworks:
+    bbox: [-112.40, 33.30, -112.32, 33.38]
+    role: negative_control
+    sensitivity: public
+  neg_military:
+    bbox: [-112.50, 32.50, -112.40, 32.60]
+    role: negative_control
+    sensitivity: public
+  neg_grassland:
+    bbox: [-110.75, 31.60, -110.65, 31.70]
+    role: negative_control
+    sensitivity: public
   phx_train_neg:
     bbox: [-112.15, 33.35, -112.10, 33.40]
     role: train_negative
