@@ -89,8 +89,10 @@ dropped from training; `pueblo_grande` needs a header re-probe after a 429.
    and 3 provisional sample shapes; no human adjudication exists. The code
    refuses to report a sample or held-out proof without these.
 3. **QL1 download throughput.** `rockyweb.usgs.gov` served ~50–60 KB/s per tile
-   in this session; the Circlestone AOI alone is 12 tiles (~2.6 GB). The 0.5 m
-   full-AOI run is therefore not completed here; one tile was left downloading.
+   and stalled at ~150/195 MB in this session; the Circlestone AOI alone is 12
+   tiles (~2.6 GB). The partial file was removed and the 0.5 m full-AOI run is
+   not completed here. The 0.5 m code path is exercised by unit tests and by the
+   PDAL pipeline builder, not by a completed statewide download.
 4. **GPU/SSL.** No 2×A100. `ssl.enabled=false`; the hi-res config records the
    ImageNet fallback. HRNet-W18 at 1024 px was smoke-tested, not trained for 40
    epochs.
