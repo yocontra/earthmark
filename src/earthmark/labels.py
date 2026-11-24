@@ -14,6 +14,7 @@ import random
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 import geopandas as gpd
 import numpy as np
@@ -26,7 +27,7 @@ from shapely.geometry.base import BaseGeometry
 
 from .config import AoiConfig, RegionConfig, project_path
 from .geo import bbox_around, haversine_m
-from .types import Feature
+from .types import Confidence, Feature
 
 CANONICAL_TYPES: tuple[str, ...] = (
     "circular_enclosure",
@@ -839,6 +840,10 @@ FREEZE_META_COLUMNS: tuple[str, ...] = (
 )
 
 
+def _confidence(raw: str) -> Confidence:
+    return raw if raw in {"high", "medium", "low"} else "medium"
+
+
 def _features_from_frame(frame: gpd.GeoDataFrame) -> list[Feature]:
     features: list[Feature] = []
     for _, row in frame.iterrows():
@@ -849,7 +854,7 @@ def _features_from_frame(frame: gpd.GeoDataFrame) -> list[Feature]:
                 site_id=_text(row.get("site_id")),
                 type=canonical_type(_text(row.get("type"))),
                 geometry_wkt=geometry.wkt,
-                confidence=_text(row.get("confidence")) or "medium",  # type: ignore[arg-type]
+                confidence=_confidence(_text(row.get("confidence"))),
                 annotator=_text(row.get("annotator")),
                 date=_text(row.get("date")),
                 notes=_text(row.get("notes")),
@@ -860,7 +865,7 @@ def _features_from_frame(frame: gpd.GeoDataFrame) -> list[Feature]:
     return features
 
 
-def _assign_gpkg_sync(gpkg: Path, cfg: RegionConfig, seed: int) -> dict[str, int]:
+def _assign_gpkg_sync(gpkg: Path, cfg: RegionConfig, seed: int) -> dict[int, int]:
     if not gpkg.exists():
         msg = f"labels GeoPackage not found: {gpkg}"
         raise FileNotFoundError(msg)
@@ -880,7 +885,7 @@ def _assign_gpkg_sync(gpkg: Path, cfg: RegionConfig, seed: int) -> dict[str, int
     return folds
 
 
-async def assign_gpkg_splits(gpkg: Path, cfg: RegionConfig, *, seed: int = 42) -> dict[str, int]:
+async def assign_gpkg_splits(gpkg: Path, cfg: RegionConfig, *, seed: int = 42) -> dict[int, int]:
     """Rewrite the features layer with role-aware grouped folds."""
     return await asyncio.to_thread(_assign_gpkg_sync, gpkg, cfg, seed)
 
@@ -1089,7 +1094,14 @@ def freeze_label_subset(
             msg = f"frozen subset name {name!r} matches {len(matches)} features"
             raise ValueError(msg)
         selected.append(matches.iloc[0])
-    frozen = gpd.GeoDataFrame(selected, geometry="geometry", crs="EPSG:4326").reset_index(drop=True)
+    frozen = cast(
+        "gpd.GeoDataFrame",
+        gpd.GeoDataFrame(
+            pd.DataFrame(selected),
+            geometry="geometry",
+            crs="EPSG:4326",
+        ).reset_index(drop=True),
+    )
     frozen["split"] = pd.Series([0] * len(frozen), dtype="int64")
     for column in FREEZE_META_COLUMNS:
         if column == "sha256":

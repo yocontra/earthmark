@@ -17,7 +17,7 @@ import time
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 import geopandas as gpd
 import numpy as np
@@ -321,7 +321,7 @@ def write_candidates(candidates: Sequence[Candidate], path: Path) -> Path:
     return path
 
 
-def _optional_float(row: object, key: str) -> float | None:
+def _optional_float(row: Any, key: str) -> float | None:
     try:
         value = row[key]  # type: ignore[index]
     except (KeyError, IndexError):
@@ -335,13 +335,13 @@ def _optional_float(row: object, key: str) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _pair_value(row: object, x_key: str, y_key: str) -> tuple[float, float] | None:
+def _pair_value(row: Any, x_key: str, y_key: str) -> tuple[float, float] | None:
     x = _optional_float(row, x_key)
     y = _optional_float(row, y_key)
     return (x, y) if x is not None and y is not None else None
 
 
-def _text_value(row: object, key: str) -> str:
+def _text_value(row: Any, key: str) -> str:
     try:
         value = row[key]  # type: ignore[index]
     except (KeyError, IndexError):

@@ -235,7 +235,7 @@ async def hires_label_freeze(
 
     cfg = await load_region(region)
     _ = cfg
-    metadata = {
+    metadata: dict[str, object] = {
         "frozen_at": datetime.now(UTC).isoformat(),
         "annotator": annotator,
         "qgis_scale": qgis_scale,
@@ -375,12 +375,14 @@ async def hires_hillclimb(
         label_gpkg=labels,
         artifact="sample_1m.json" if resolution >= 1.0 else "sample.json",
     )
+    features = payload["features"]
+    feature_count = len(features) if isinstance(features, dict) else 0
     lines = [
         f"## {run_id} ({datetime.now(UTC).date().isoformat()})",
         "",
         f"- resolution: {resolution} m",
-        f"- hits: {payload['hit_count']}/{len(payload['features'])}",
-        f"- bbox passes: {payload['bbox_pass_count']}/{len(payload['features'])}",
+        f"- hits: {payload['hit_count']}/{feature_count}",
+        f"- bbox passes: {payload['bbox_pass_count']}/{feature_count}",
         f"- density: {payload['density_per_km2']} /km2",
         f"- failures: {payload['failures']}",
         "",

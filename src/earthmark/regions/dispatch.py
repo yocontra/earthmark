@@ -1,4 +1,3 @@
-# ruff: noqa: N999
 """Dispatch a region config to a local, G-LiHT, or 3DEP source.
 
 No consumer hardcodes Arizona paths or EPSG:32612. A region without an explicit
@@ -19,7 +18,7 @@ from .us_3dep import US3DEP
 def get_region_source(cfg: RegionConfig) -> RegionSource:
     source = cfg.source.lower()
     if source == "3dep":
-        return US3DEP()
+        return US3DEP()  # ty: ignore[invalid-explicit-return]
     if source in {"local", "gliht"}:
         root = Path(cfg.data_root) / "source"
         return local_source(

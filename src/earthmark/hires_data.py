@@ -24,6 +24,7 @@ import anyio
 import httpx
 import numpy as np
 from shapely.geometry import box
+from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
 from .config import RegionConfig
@@ -142,7 +143,7 @@ def _tile_area_m2(tile: LidarTile, crs: str) -> float:
     return float(geometry.area)
 
 
-def _coverage_polygon(tiles: Sequence[LidarTile], crs: str) -> object:
+def _coverage_polygon(tiles: Sequence[LidarTile], crs: str) -> BaseGeometry:
     return unary_union([project_geometry(box(*tile.bbox), crs) for tile in tiles])
 
 
@@ -332,7 +333,8 @@ async def _download_tile(
                 response.raise_for_status()
                 downloaded = 0
                 digest = hashlib.sha256()
-                async with anyio.open_file(part, "wb") as handle:
+                handle = await anyio.open_file(part, "wb")
+                async with handle:
                     async for chunk in response.aiter_bytes(CHUNK_SIZE):
                         await handle.write(chunk)
                         digest.update(chunk)
@@ -405,8 +407,9 @@ async def fetch_aoi_lidar(
             manifest_path.write_text(
                 json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
             )
-    lat = (cfg.aois[aoi].center[0] if cfg.aois[aoi].center else (bbox[1] + bbox[3]) / 2)
-    lon = (cfg.aois[aoi].center[1] if cfg.aois[aoi].center else (bbox[0] + bbox[2]) / 2)
+    center = cfg.aois[aoi].center
+    lat = center[0] if center else (bbox[1] + bbox[3]) / 2
+    lon = center[1] if center else (bbox[0] + bbox[2]) / 2
     crs = metric_crs_for(cfg, lon, lat)
     coverage = _coverage_polygon(
         [
@@ -471,9 +474,11 @@ async def build_aoi_terrain(
 
 
 def preflight_summary(report: dict[str, object]) -> str:
-    aois = report.get("aois", {})
+    aois = report.get("aois")
     lines = []
-    for name, entry in aois.items():  # type: ignore[union-attr]
+    if not isinstance(aois, dict):
+        return "no preflight AOIs"
+    for name, entry in aois.items():
         lines.append(
             f"{name}: role={entry['role']} tiles={entry['tile_count']} "
             f"density={entry['density_per_m2']} quality={entry['quality_level']} "

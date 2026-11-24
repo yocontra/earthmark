@@ -96,8 +96,10 @@ async def train_hires(
     unet_target.parent.mkdir(parents=True, exist_ok=True)
     if report.patch_ckpt != patch_target:
         shutil.copy2(report.patch_ckpt, patch_target)
+        shutil.rmtree(report.patch_ckpt.parent, ignore_errors=True)
     if report.unet_ckpt != unet_target:
         shutil.copy2(report.unet_ckpt, unet_target)
+        shutil.rmtree(report.unet_ckpt.parent, ignore_errors=True)
     thresholds = await select_thresholds(
         cfg,
         run_dir,

@@ -281,7 +281,7 @@ def _shard_writer(out_dir: Path) -> tuple[Path, Path]:
 
 
 def _write_shard(path: Path, payload: dict[str, NDArray[np.generic]]) -> None:
-    np.savez_compressed(path, **payload)
+    np.savez_compressed(path, allow_pickle=True, **payload)
 
 
 def _index_rows(
@@ -359,11 +359,16 @@ def _build_patches_sync(  # noqa: PLR0912 - flat builder checklist
             continue
         point = label.geometry.representative_point()
         for name, aoi in cfg.aois.items():
+            center = aoi.center
             bbox = (
                 aoi.bbox
                 if aoi.bbox is not None
-                else bbox_around(aoi.center[0], aoi.center[1], aoi.buffer_m)  # type: ignore[index]
+                else bbox_around(center[0], center[1], aoi.buffer_m)
+                if center is not None
+                else None
             )
+            if bbox is None:
+                continue
             if bbox[0] <= point.x <= bbox[2] and bbox[1] <= point.y <= bbox[3]:
                 by_aoi.setdefault(name, []).append(label)
                 break
@@ -601,7 +606,7 @@ def _append_hard_negatives(
 ) -> list[dict[str, object]]:
     frame = pd.read_parquet(path)
     rows: list[dict[str, object]] = []
-    for row in frame.itertuples():
+    for _, row in frame.iterrows():
         aoi = str(row.get("source_aoi", ""))
         if aoi not in cfg.aois:
             continue
@@ -676,11 +681,16 @@ def _build_chips_sync(  # noqa: PLR0912 - flat window loop
             continue
         stack = _open_stack(aoi_name, stack_path)
         aoi_labels = []
+        center = aoi.center
         bbox = (
             aoi.bbox
             if aoi.bbox is not None
-            else bbox_around(aoi.center[0], aoi.center[1], aoi.buffer_m)  # type: ignore[index]
+            else bbox_around(center[0], center[1], aoi.buffer_m)
+            if center is not None
+            else None
         )
+        if bbox is None:
+            continue
         for label in labels:
             point = label.geometry.representative_point()
             if bbox[0] <= point.x <= bbox[2] and bbox[1] <= point.y <= bbox[3]:

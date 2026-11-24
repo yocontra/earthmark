@@ -33,6 +33,7 @@ from PIL import Image
 from rasterio.fill import fillnodata
 from rasterio.transform import Affine, array_bounds
 from rasterio.warp import transform_bounds
+from rasterio.windows import from_bounds
 from scipy import ndimage
 
 logger = logging.getLogger(__name__)
@@ -751,9 +752,7 @@ def _nodata_in_buffer(
         metric = project_geometry(geometry, raster.crs.to_string())
         buffered = metric.buffer(OCCLUSION_BUFFER_M)
         minx, miny, maxx, maxy = buffered.bounds
-        window = rasterio.windows.from_bounds(
-            minx, miny, maxx, maxy, transform=transform
-        )
+        window = from_bounds(minx, miny, maxx, maxy, transform=transform)
         row0 = max(0, int(window.row_off))
         col0 = max(0, int(window.col_off))
         row1 = min(valid.shape[0], row0 + int(window.height))

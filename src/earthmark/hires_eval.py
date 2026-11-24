@@ -373,11 +373,10 @@ def city_evaluation(
     if sites_path.exists():
         frame = pd.read_parquet(sites_path)
         known_points = [
-            Point(float(row.lon), float(row.lat))
-            for row in frame.itertuples()
-            if hasattr(row, "lon") and hasattr(row, "lat")
+            Point(float(lon), float(lat))
+            for lon, lat in zip(frame.get("lon", []), frame.get("lat", []), strict=False)
         ]
-    results: dict[str, object] = {}
+    results: dict[str, dict[str, object]] = {}
     for aoi in city_aois:
         entry = infer_aoi_candidates(
             cfg,

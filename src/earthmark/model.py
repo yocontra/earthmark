@@ -83,7 +83,7 @@ def _adapt_first_conv(model: nn.Module, in_channels: int) -> None:
                 padding_mode=module.padding_mode,
             )
             new_conv.weight.data.copy_(new_weight * (3.0 / in_channels))
-            if module.bias is not None:
+            if module.bias is not None and new_conv.bias is not None:
                 new_conv.bias.data.copy_(module.bias.data)
             parent_name, _, child_name = name.rpartition(".")
             parent = model.get_submodule(parent_name) if parent_name else model
