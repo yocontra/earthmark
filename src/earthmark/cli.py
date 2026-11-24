@@ -510,6 +510,30 @@ async def hires_statewide_screen(
     raise typer.Exit(2)
 
 
+@hires_app.command("heldout-select")
+@async_command
+async def hires_heldout_select(
+    region: Annotated[str, typer.Option()] = "az_hires",
+    out: Annotated[Path, typer.Option()] = Path("data_hires/heldout"),
+    target: Annotated[int, typer.Option()] = 25,
+    merge: Annotated[bool, typer.Option(help="Write a merged region YAML")] = False,
+) -> None:
+    """Deterministically select 25 NRHP clusters and write heldout AOIs."""
+    from .hires_heldout import merge_region_config, write_selection
+
+    cfg = await load_region(region)
+    csv_path, yaml_path, clusters = await write_selection(cfg, out, target=target)
+    console.print(
+        f"[green]heldout[/green] {len(clusters)} clusters -> {csv_path} / {yaml_path}"
+    )
+    if merge:
+        base = Path("configs/regions") / f"{region}.yaml"
+        merged = await anyio.to_thread.run_sync(
+            merge_region_config, base, yaml_path, base
+        )
+        console.print(f"[green]merged[/green] {merged}")
+
+
 @sites_app.command("build")
 @async_command
 async def sites_build(

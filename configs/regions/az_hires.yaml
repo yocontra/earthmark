@@ -121,7 +121,107 @@ aois:
     bbox: [-111.05, 32.16, -111.00, 32.20]
     role: train_negative
     sensitivity: public
-test_sites: [circlestone, cane_spring_a, cane_spring_b, queen_valley]
+  heldout_01:
+    bbox: [-114.59805, 35.111835, -114.576085, 35.129802]
+    role: heldout
+    sensitivity: public
+  heldout_02:
+    bbox: [-112.080271, 35.417815, -112.058222, 35.435781]
+    role: heldout
+    sensitivity: public
+  heldout_03:
+    bbox: [-112.84762, 31.920533, -112.826451, 31.938499]
+    role: heldout
+    sensitivity: public
+  heldout_04:
+    bbox: [-110.988769, 32.205786, -110.967533, 32.223752]
+    role: heldout
+    sensitivity: public
+  heldout_05:
+    bbox: [-109.486226, 32.884392, -109.464829, 32.902358]
+    role: heldout
+    sensitivity: public
+  heldout_06:
+    bbox: [-111.056, 31.602928, -111.034904, 31.620895]
+    role: heldout
+    sensitivity: public
+  heldout_07:
+    bbox: [-110.180212, 35.803331, -110.158057, 35.821297]
+    role: heldout
+    sensitivity: public
+  heldout_08:
+    bbox: [-110.888535, 32.252415, -110.867289, 32.270381]
+    role: heldout
+    sensitivity: public
+  heldout_09:
+    bbox: [-112.242628, 34.503091, -112.220824, 34.521057]
+    role: heldout
+    sensitivity: public
+  heldout_10:
+    bbox: [-109.872713, 34.796041, -109.850832, 34.814007]
+    role: heldout
+    sensitivity: public
+  heldout_11:
+    bbox: [-113.060132, 33.014421, -113.038704, 33.032387]
+    role: heldout
+    sensitivity: public
+  heldout_12:
+    bbox: [-110.913858, 31.401021, -110.892807, 31.418987]
+    role: heldout
+    sensitivity: public
+  heldout_13:
+    bbox: [-111.990665, 35.923691, -111.968477, 35.941658]
+    role: heldout
+    sensitivity: public
+  heldout_14:
+    bbox: [-112.143851, 35.121949, -112.121883, 35.139915]
+    role: heldout
+    sensitivity: public
+  heldout_15:
+    bbox: [-112.370125, 36.580573, -112.347749, 36.598539]
+    role: heldout
+    sensitivity: public
+  heldout_16:
+    bbox: [-112.148193, 35.962196, -112.125993, 35.980162]
+    role: heldout
+    sensitivity: public
+  heldout_17:
+    bbox: [-112.187829, 36.538339, -112.165465, 36.556305]
+    role: heldout
+    sensitivity: public
+  heldout_18:
+    bbox: [-112.150506, 36.356596, -112.128195, 36.374562]
+    role: heldout
+    sensitivity: public
+  heldout_19:
+    bbox: [-112.282997, 36.651851, -112.2606, 36.669817]
+    role: heldout
+    sensitivity: public
+  heldout_20:
+    bbox: [-112.230097, 36.737593, -112.207676, 36.755559]
+    role: heldout
+    sensitivity: public
+  heldout_21:
+    bbox: [-109.08449, 31.590803, -109.063396, 31.608769]
+    role: heldout
+    sensitivity: public
+  heldout_22:
+    bbox: [-112.326742, 33.367495, -112.305228, 33.385461]
+    role: heldout
+    sensitivity: public
+  heldout_23:
+    bbox: [-110.302407, 31.547084, -110.281323, 31.56505]
+    role: heldout
+    sensitivity: public
+  heldout_24:
+    bbox: [-112.034522, 33.474927, -112.012981, 33.492893]
+    role: heldout
+    sensitivity: public
+  heldout_25:
+    bbox: [-109.364309, 34.34324, -109.342547, 34.361206]
+    role: heldout
+    sensitivity: public
+test_sites: [circlestone, cane_spring_a, cane_spring_b, queen_valley, heldout_01, heldout_02, heldout_03, heldout_04, heldout_05, heldout_06, heldout_07, heldout_08, heldout_09, heldout_10, heldout_11, heldout_12, heldout_13, heldout_14, heldout_15, heldout_16, heldout_17, heldout_18, heldout_19, heldout_20, heldout_21, heldout_22, heldout_23, heldout_24, heldout_25]
 seed_coordinates:
   circlestone: [33.4775, -111.1343]
   cane_spring_a: [33.546686, -111.049225]
