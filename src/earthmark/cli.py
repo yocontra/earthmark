@@ -322,6 +322,34 @@ async def hires_chips(
     )
 
 
+@hires_app.command("pretrain")
+@async_command
+async def hires_pretrain(
+    region: Annotated[str, typer.Option()] = "az_hires",
+    epochs: Annotated[int, typer.Option()] = 1,
+    tiles: Annotated[int, typer.Option()] = 8,
+    out: Annotated[Path, typer.Option()] = Path("runs/hires/ssl"),
+) -> None:
+    """DINO-style SSL on unlabelled training-AOI tiles; sample/heldout excluded."""
+    from .config import load_train
+    from .hires_ssl import pretrain
+
+    cfg = await load_region(region)
+    ssl_cfg = (await load_train("train_az_hires")).ssl
+    report = await pretrain(
+        cfg,
+        ssl_cfg,
+        data_root=Path(cfg.data_root),
+        out_dir=out,
+        epochs=epochs,
+        tiles=tiles,
+    )
+    console.print(
+        f"[green]ssl[/green] {report.backbone} loss={report.final_loss:.4f} "
+        f"device={report.device}"
+    )
+
+
 @hires_app.command("train")
 @async_command
 async def hires_train(
