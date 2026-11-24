@@ -570,6 +570,8 @@ def score_sample(
     rows, cols = linear_sum_assignment(-iou)
     matches: dict[str, SampleMatch | None] = dict.fromkeys(names)
     for row, col in zip(rows, cols, strict=True):
+        if iou[row, col] <= 0.0:
+            continue
         candidate = candidates[col]
         matches[names[row]] = SampleMatch(
             feature=names[row],

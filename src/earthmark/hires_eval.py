@@ -155,7 +155,7 @@ def infer_aoi_candidates(
     data_root: Path,
     resolution: float,
     thresholds: Thresholds,
-    stride_m: float = 2.0,
+    stride_m: float = 128.0,
     device: str | None = None,
     unet_window_px: int = 1024,
 ) -> AoiCandidates:
@@ -278,7 +278,7 @@ def sample_evaluation(
     resolution: float = 1.0,
     label_gpkg: Path | None = None,
     artifact: str = "sample.json",
-    stride_m: float = 2.0,
+    stride_m: float = 128.0,
     device: str | None = None,
     unet_window_px: int = 1024,
 ) -> dict[str, object]:
@@ -362,6 +362,7 @@ def city_evaluation(
     *,
     data_root: Path,
     device: str | None = None,
+    unet_window_px: int = 1024,
 ) -> dict[str, object]:
     """Screen city test AOIs with authoritative known-site masking."""
     thresholds = read_thresholds(run_dir)
@@ -386,8 +387,9 @@ def city_evaluation(
             data_root=data_root,
             resolution=1.0,
             thresholds=thresholds,
-            stride_m=2.0,
+            stride_m=128.0,
             device=device,
+            unet_window_px=unet_window_px,
         )
         bbox = aoi_bbox(cfg, aoi)
         total_area = _aoi_area_km2(cfg, aoi)
@@ -503,7 +505,7 @@ def negative_evaluation(
             data_root=data_root,
             resolution=1.0,
             thresholds=thresholds,
-            stride_m=2.0,
+            stride_m=128.0,
             device=device,
         )
         total_candidates += len(entry.candidates)
@@ -588,7 +590,7 @@ def heldout_evaluation(  # noqa: PLR0912 - flat gate checklist
             data_root=data_root,
             resolution=1.0,
             thresholds=thresholds,
-            stride_m=2.0,
+            stride_m=128.0,
             device=device,
         )
         candidates.extend(entry.candidates)
@@ -717,7 +719,7 @@ async def cross_region_evaluation(
                 data_root=data_root,
                 resolution=cfg.resolution_m,
                 thresholds=thresholds,
-                stride_m=2.0,
+                stride_m=128.0,
             )
             candidates.extend(entry.candidates)
             area += entry.area_km2
