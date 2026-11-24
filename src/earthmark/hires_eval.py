@@ -439,9 +439,19 @@ def city_evaluation(
         plausible = sum(
             1 for row in review_rows if str(row["plausible_archaeological"]).lower() == "yes"
         )
+        review_complete = bool(
+            review_rows
+            and all(
+                str(row["plausible_archaeological"]).lower() in {"yes", "no"}
+                and str(row["reviewer_1"])
+                and str(row["reviewer_2"])
+                for row in review_rows
+            )
+        )
         passed = (
             density <= CITY_MAX_DENSITY_PER_KM2
             and analyzable_fraction >= MIN_ANALYZABLE_FRACTION
+            and review_complete
             and plausible <= CITY_TOP20_MAX_PLAUSIBLE
         )
         results[aoi] = {
@@ -452,6 +462,7 @@ def city_evaluation(
             "analyzable_fraction": analyzable_fraction,
             "top20": review_rows,
             "top20_plausible": plausible,
+            "top20_review_complete": review_complete,
             "review_csv": str(review_path),
             "passes": passed,
         }
