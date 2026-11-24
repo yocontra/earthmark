@@ -1,0 +1,6 @@
+match_min_m: 15
+match_diameter_factor: 0.5
+bootstrap: 1000
+bootstrap_seed: 42
+thresholds: [0.3, 0.5, 0.7]
+negative_aois: [neg_lava, neg_ag, neg_forest]

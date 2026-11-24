@@ -1,0 +1,24 @@
+seed: 42
+patch:
+  size: 112
+  positive_per_feature: 10
+  negative_per_feature: 25
+  batch_size: 64
+  epochs: 10
+  lr: 0.0001
+unet:
+  size: 512
+  batch_size: 8
+  epochs: 30
+  lr: 0.0001
+  weight_decay: 0.0001
+  patience: 8
+  pos_weight: 10
+  sigma_manual: 6
+  sigma_weak: 20
+gates:
+  recall: 0.6
+  precision: 0.3
+  fp_per_km2: 2.0
+  screening_ratio: 20.0
+  rank1_precision: 0.5

@@ -1,0 +1,22 @@
+canonical_types:
+  - circular_enclosure
+  - rectangular_compound
+  - platform_mound
+  - pueblo_room_block
+  - terrace_or_check_dam
+  - canal
+  - hilltop_fort_or_wall
+  - unknown_structure
+non_target:
+  - natural
+  - modern
+  - cliff_dwelling_not_lidar_visible
+  - petroglyph_not_lidar_visible
+aliases:
+  pueblo: pueblo_room_block
+  hohokam mound: platform_mound
+  sinagua: pueblo_room_block
+  pithouse: unknown_structure
+  compound: rectangular_compound
+  fort: hilltop_fort_or_wall
+  canal: canal
