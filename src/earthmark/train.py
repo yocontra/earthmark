@@ -18,7 +18,7 @@ import asyncio
 import json
 import logging
 import math
-from collections.abc import Mapping, Sized
+from collections.abc import Callable, Mapping, Sized
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, cast
@@ -64,6 +64,9 @@ HEATMAP_DIMS: Final = 2
 AP_THRESHOLD: Final = 0.5
 DICE_THRESHOLD: Final = 0.5
 LOSS_WEIGHT: Final = 0.5
+LOVASZ_BCE_WEIGHT: Final = 0.4
+LOVASZ_DICE_WEIGHT: Final = 0.4
+LOVASZ_LOSS_WEIGHT: Final = 0.2
 DICE_NUMERATOR: Final = 2.0
 CHANNEL_DROPOUT: Final = 0.1
 
@@ -655,11 +658,31 @@ def _dice_score(probabilities: np.ndarray, targets: np.ndarray) -> float:
     return DICE_NUMERATOR * intersection / denominator
 
 
+def _unet_criterion(
+    cfg: TrainConfig, bce: nn.Module, dice_loss: nn.Module
+) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    if cfg.unet.loss == "bce_dice_lovasz":
+        lovasz = smp.losses.LovaszLoss(mode="binary", from_logits=True)
+
+        def criterion(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+            return (
+                LOVASZ_BCE_WEIGHT * bce(logits, targets)
+                + LOVASZ_DICE_WEIGHT * dice_loss(logits, targets)
+                + LOVASZ_LOSS_WEIGHT * lovasz(logits, targets)
+            )
+
+        return criterion
+
+    def criterion(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        return LOSS_WEIGHT * bce(logits, targets) + LOSS_WEIGHT * dice_loss(logits, targets)
+
+    return criterion
+
+
 def _evaluate_unet(
     model: ContextUNet,
     loader: DataLoader[tuple[torch.Tensor, torch.Tensor]],
-    bce: nn.Module,
-    dice_loss: nn.Module,
+    criterion: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     device: torch.device,
 ) -> tuple[float, np.ndarray, np.ndarray, float, float]:
     model.eval()
@@ -674,9 +697,7 @@ def _evaluate_unet(
             features = batch_x.to(device)
             labels_tensor = batch_y.to(device)
             logits = model(features)
-            loss = LOSS_WEIGHT * bce(logits, labels_tensor) + LOSS_WEIGHT * dice_loss(
-                logits, labels_tensor
-            )
+            loss = criterion(logits, labels_tensor)
             total_loss += float(loss) * features.shape[0]
             total_samples += features.shape[0]
             probs = torch.sigmoid(logits).detach().cpu().numpy()
@@ -740,6 +761,7 @@ def _train_unet_model(
     pos_weight = torch.tensor([cfg.unet.pos_weight], dtype=torch.float32, device=device)
     bce = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
     dice_loss = smp.losses.DiceLoss(mode="binary", from_logits=True)
+    criterion = _unet_criterion(cfg, bce, dice_loss)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=cfg.unet.lr, weight_decay=cfg.unet.weight_decay
     )
@@ -767,9 +789,7 @@ def _train_unet_model(
             labels_tensor = batch_y.to(device)
             optimizer.zero_grad(set_to_none=True)
             logits = model(features)
-            loss = LOSS_WEIGHT * bce(logits, labels_tensor) + LOSS_WEIGHT * dice_loss(
-                logits, labels_tensor
-            )
+            loss = criterion(logits, labels_tensor)
             if not torch.isfinite(loss):
                 msg = f"non-finite U-Net loss at epoch {epoch}"
                 raise TrainingDivergenceError(msg)
@@ -781,7 +801,7 @@ def _train_unet_model(
         train_loss = running / max(seen, 1)
         scheduler.step()
         last_val_loss, probabilities, targets, last_dice, last_feature_iou = _evaluate_unet(
-            model, val_loader, bce, dice_loss, device
+            model, val_loader, criterion, device
         )
         last_ap, ap_defined = _average_precision(targets, probabilities)
         monitor = last_feature_iou
