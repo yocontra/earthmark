@@ -316,6 +316,7 @@ def sample_evaluation(
         candidates,
         metric_crs=metric_crs,
         aoi_area_km2=area,
+        center_max_m=10.0 if resolution >= 1.0 else 5.0,
     )
     payload: dict[str, object] = {
         "created_at": datetime.now(UTC).isoformat(),

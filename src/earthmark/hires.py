@@ -439,11 +439,12 @@ class SampleMatch:
     candidate_id: str
     metrics: BBoxMetrics
     ordinal_rank: int
+    center_max_m: float = SAMPLE_BBOX_CENTER_MAX_M
 
     @property
     def passes(self) -> bool:
         return (
-            self.metrics.center_error_m <= SAMPLE_BBOX_CENTER_MAX_M
+            self.metrics.center_error_m <= self.center_max_m
             and self.metrics.max_corner_error_m <= SAMPLE_BBOX_CORNER_MAX_M
             and self.metrics.bbox_iou >= SAMPLE_BBOX_IOU_MIN
             and self.metrics.polygon_iou >= SAMPLE_IOU_MIN
@@ -537,6 +538,7 @@ def score_sample(
     metric_crs: str,
     aoi_area_km2: float,
     src_crs: str = "EPSG:4326",
+    center_max_m: float = SAMPLE_BBOX_CENTER_MAX_M,
 ) -> SampleReport:
     """Assign candidates to reference features one-to-one, maximising IoU.
 
@@ -579,6 +581,7 @@ def score_sample(
                 src_crs=src_crs,
             ),
             ordinal_rank=int(getattr(candidate, "ordinal_rank", 0) or 0),
+            center_max_m=center_max_m,
         )
     density = 0.0 if aoi_area_km2 <= 0.0 else len(candidates) / aoi_area_km2
     failures: list[str] = []

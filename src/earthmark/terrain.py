@@ -1068,7 +1068,7 @@ async def build_dem_from_laz_with_report(
             dest,
             resolution_m,
             use_smrf=True,
-            classes=tuple(range(21)),
+            classes=(2,),
         )
         await asyncio.to_thread(_run_pdal, smrf)
         method = "smrf"
