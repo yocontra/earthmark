@@ -29,9 +29,9 @@ from affine import Affine
 from numpy.typing import NDArray
 from pyproj import Transformer
 from rasterio.features import rasterize
+from shapely import transform as shapely_transform_coords
 from shapely.geometry import Point, box
 from shapely.geometry.base import BaseGeometry
-from shapely.ops import transform as shapely_transform
 
 from .chips import (
     _crop,
@@ -162,7 +162,12 @@ def _stack_path(derived_dir: Path, aoi: str, azimuth: int) -> Path:
 
 def _project(geometry: BaseGeometry, crs: str) -> BaseGeometry:
     transformer = Transformer.from_crs("EPSG:4326", crs, always_xy=True)
-    return shapely_transform(transformer.transform, geometry)
+
+    def _fn(coords: np.ndarray) -> np.ndarray:
+        xs, ys = transformer.transform(coords[:, 0], coords[:, 1])
+        return np.column_stack([xs, ys])
+
+    return shapely_transform_coords(geometry, _fn)
 
 
 def _contains(geometry: BaseGeometry, lon: float, lat: float) -> bool:

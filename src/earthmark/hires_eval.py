@@ -157,6 +157,7 @@ def infer_aoi_candidates(
     thresholds: Thresholds,
     stride_m: float = 2.0,
     device: str | None = None,
+    unet_window_px: int = 1024,
 ) -> AoiCandidates:
     """Run U-Net-first segmentation and write one candidate GeoPackage."""
     patch_ckpt, unet_ckpt = _checkpoints(run_dir)
@@ -194,10 +195,13 @@ def infer_aoi_candidates(
         unet,
         stacks,
         device=device_obj,
+        window_px=unet_window_px,
         stride_m=stride_m,
         resolution_m=actual_resolution,
         flip=len(stacks) == 1,
     )
+    from .model import rank_candidates  # noqa: PLC0415 - ranking helper
+
     candidates = segment_components(
         probability,
         transform=_transform,
@@ -208,25 +212,36 @@ def infer_aoi_candidates(
         stack=stack,
         device=device_obj,
     )
+    ranked = rank_candidates(list(candidates))
+    candidates = [
+        candidate.model_copy(
+            update={"aoi": aoi, "candidate_id": f"{aoi}-{index:05d}"}
+        )
+        for index, candidate in enumerate(ranked)
+    ]
     out = run_dir / "candidates" / f"{aoi}.gpkg"
     write_candidates(candidates, out)
     prob_path = run_dir / "candidates" / f"{aoi}_unet_prob.tif"
-    from .infer import write_prob_grid  # noqa: PLC0415 - avoid a heavy import at module load
+    import rasterio  # noqa: PLC0415 - only needed when writing the grid
 
-    write_prob_grid(
-        probability,
+    prob_path.parent.mkdir(parents=True, exist_ok=True)
+    with rasterio.open(
         prob_path,
-        transform=_transform,
+        "w",
+        driver="GTiff",
+        height=probability.shape[0],
+        width=probability.shape[1],
+        count=1,
+        dtype="float32",
         crs=_crs,
-        resolution_m=actual_resolution,
-        stride=max(1, round(stride_m / actual_resolution)),
-        size=1,
-    )
+        transform=_transform,
+        nodata=-1.0,
+        compress="deflate",
+    ) as dataset:
+        dataset.write(probability.astype("float32"), 1)
     return AoiCandidates(
         aoi=aoi,
-        candidates=tuple(
-            candidate.model_copy(update={"aoi": aoi}) for candidate in candidates
-        ),
+        candidates=tuple(candidates),
         area_km2=_aoi_area_km2(cfg, aoi),
         probability_path=prob_path,
     )
@@ -265,6 +280,7 @@ def sample_evaluation(
     artifact: str = "sample.json",
     stride_m: float = 2.0,
     device: str | None = None,
+    unet_window_px: int = 1024,
 ) -> dict[str, object]:
     """Score the four sample features with one-to-one bbox assignment."""
     thresholds = read_thresholds(run_dir)
@@ -289,6 +305,7 @@ def sample_evaluation(
             thresholds=thresholds,
             stride_m=stride_m,
             device=device,
+            unet_window_px=unet_window_px,
         )
     candidates = [candidate for entry in per_aoi.values() for candidate in entry.candidates]
     centroid = next(iter(references.values())).centroid

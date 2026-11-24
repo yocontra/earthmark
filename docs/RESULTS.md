@@ -173,3 +173,10 @@ The same candidates appear as the top findings. High model confidence is not evi
 ## 10. Verdict
 
 The pilot supports one conclusion: the end-to-end scaffold works, and the model plus weak labels do not. The generalized run confirms the negative: AP 0.000, zero true positives, 5.25 false positives/km², and 12.14 FP/km² on negative controls. The next step is not a larger screen. It is manual annotation of 60-120 structure polygons, hard-negative mining on the observed false positives, and a re-run of the held-out evaluation. Until then, the detector should not be used on new terrain, and the 16 existing packets should remain unpublished.
+
+## Hi-res (0.5 m) stage
+
+See [HIRES.md](HIRES.md). The hi-res structure-boundary model is implemented but
+not proven: manual sample/training/held-out polygons, QL1 at Cane Spring, GPU SSL,
+and field review are outstanding. No 0.5 m accuracy, held-out, transfer, or
+discovery claim is made. `runs/hires/*/acceptance.json` is the authority.

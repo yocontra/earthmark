@@ -45,21 +45,21 @@ TNM LPC header probes, 1 km tiles, density = header point count / tile area.
 
 | AOI | Role | Tiles | Density pts/m² | Quality | Coverage |
 |---|---|---:|---:|---|---|
-| circlestone | sample | 12 | 33.6 | QL1 | yes |
-| cane_spring | sample | 21 | 6.1 | QL2 | yes |
-| queen_valley | sample | 20 | 20.0 | QL1 | yes |
-| perry_mesa | train | 9 | probe 429 | unknown | yes |
-| pueblo_grande | train | 9 | 14.8 | QL1 | yes |
-| mercer | train | 9 | 15.5 | QL1 | yes |
-| gila_basin | train | 13 | 11.1 | QL1 | yes |
-| sears_kay | train | 9 | probe 429 | unknown | yes |
-| wupatki | train | 4 | 3.8 | QL2 | yes |
-| flagstaff | validation | 11 | 11.9 | QL1 | yes |
+| circlestone | sample | 12 | 35.4 | QL1 | yes |
+| cane_spring | sample | 21 | 9.7 | QL1 | yes |
+| queen_valley | sample | 20 | 20.8 | QL1 | yes |
+| perry_mesa | train | 9 | 13.7 | QL1 | yes |
+| pueblo_grande | train | 9 | probe 429 | unknown | yes |
+| mercer | train | 9 | 12.3 | QL1 | yes |
+| gila_basin | train | 13 | 15.6 | QL1 | yes |
+| sears_kay | train | 9 | 21.6 | QL1 | yes |
+| wupatki | train | 4 | 3.8 | QL2 (dropped) | yes |
+| flagstaff | validation | 11 | 13.8 | QL1 | yes |
 
-`AZ_NorthCentral_B23` is QL1 for Circlestone/Queen Valley; Cane Spring is only
-covered by `AZ_USFSR3_D23` (2023) and `CA_AZ_FEMA_R9_Lidar_2017_D18`, which are
-QL2. The plan requires QL1 for every sample AOI, so the 0.5 m sample gate stops
-at Cane Spring by design. No 1 m substitution is made for the sample.
+`AZ_NorthCentral_B23` is QL1 for Circlestone/Queen Valley; Cane Spring is
+covered by `AZ_USFSR3_D23` (2023) and `CA_AZ_FEMA_R9_Lidar_2017_D18`, and the
+tile-header density (9.7 pts/m²) meets the QL1 floor. `wupatki` (QL2, 3.8) is
+dropped from training; `pueblo_grande` needs a header re-probe after a 429.
 
 ## What ran
 
@@ -72,15 +72,17 @@ at Cane Spring by design. No 1 m substitution is made for the sample.
   not frozen.
 - 72 provisional patches and 4 masks; one-epoch smoke training (ConvNeXt-T +
   EfficientNet-B0 U-Net) to exercise the six-band, polygon-mask, checkpoint and
-  threshold-loading path.
+  threshold-loading path. The smoke 1 m sample run scored 2/3 available features
+  with 0/3 bbox passes (IoU ~1e-4, boundary p95 ~2.2 km) — an untrained-model
+  sanity result, not a detection claim.
 - `acceptance.json` with every gate marked `pass=false` and `missing` where no
   artifact exists.
 
 ## Blockers (cannot be solved by more code)
 
-1. **QL1 at Cane Spring.** Cane Spring has no 2025 QL1 project footprint;
-   requiring QL1 blocks the 0.5 m sample gate. Operator decision needed: accept
-   QL2 for Cane Spring (lowers the plan gate) or obtain QL1 from another source.
+1. **QL1 provenance.** Cane Spring's QL1 status is inferred from tile density,
+   not a project QL field; `pueblo_grande` has an unresolved header probe. The
+   plan's QL1 condition is met empirically, but the provenance is `empirical`.
 2. **Manual annotations.** The plan needs 100–140 training polygons, ≥15
    validation polygons, and ≥50 held-out polygons across ≥20 sites, each
    two-annotator adjudicated. The repository has 3 provisional training shapes

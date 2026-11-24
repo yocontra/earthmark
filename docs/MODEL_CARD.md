@@ -153,3 +153,10 @@ Cite the repository via [`CITATION.cff`](../CITATION.cff). The pilot has no pape
 ## License
 
 Code and model weights: Apache-2.0. Documentation and figures: CC BY 4.0. Source data: per provider (USGS public domain, OSM ODbL, Wikipedia CC BY-SA, Instagram not redistributed).
+
+## Hi-res (0.5 m) stage
+
+See [HIRES.md](HIRES.md). The hi-res structure-boundary model is implemented but
+not proven: manual sample/training/held-out polygons, QL1 at Cane Spring, GPU SSL,
+and field review are outstanding. No 0.5 m accuracy, held-out, transfer, or
+discovery claim is made. `runs/hires/*/acceptance.json` is the authority.

@@ -219,6 +219,8 @@ async def preflight_region(
         "clip_m": clip_m,
         "aois": {},
         "passed": True,
+        "sample_blocked": [],
+        "train_dropped": [],
     }
     semaphore = asyncio.Semaphore(max_concurrent_probes)
     async with httpx.AsyncClient(
@@ -281,7 +283,9 @@ async def preflight_region(
             report["aois"][name] = entry.to_dict()  # type: ignore[index]
             if aoi.role == "sample" and not passed:
                 report["passed"] = False
+                report["sample_blocked"].append(name)  # type: ignore[union-attr]
             if aoi.role == "train" and not passed:
+                report["train_dropped"].append(name)  # type: ignore[union-attr]
                 LOGGER.warning("training AOI %s failed preflight: %s", name, entry.reasons)
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / "preflight.json"

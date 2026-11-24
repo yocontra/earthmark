@@ -244,9 +244,13 @@ async def hires_label_freeze(
         source, samples, names=SAMPLE_FEATURES, metadata=metadata, expected_role="sample"
     )
     console.print(f"[green]frozen[/green] {sample_path} n={sample_payload['features']}")
-    if heldout.exists() or source.exists():
+    if source.exists():
         frame = __import__("geopandas").read_file(source, layer="features")
-        names = frame["feature_id"].astype(str).tolist()
+        heldout_candidates = frame[
+            (frame["split"].astype(int) == 0)
+            & (~frame["feature_id"].astype(str).isin(SAMPLE_FEATURES))
+        ]
+        names = heldout_candidates["feature_id"].astype(str).tolist()
         if len(names) >= HELDOUT_MIN_FEATURES:
             held_path, held_payload = freeze_label_subset(
                 source,

@@ -22,10 +22,10 @@ from typing import Final
 import numpy as np
 from pyproj import Transformer
 from scipy.optimize import linear_sum_assignment
+from shapely import transform as shapely_transform_coords
 from shapely import wkt
 from shapely.geometry import MultiPolygon, Polygon, box
 from shapely.geometry.base import BaseGeometry
-from shapely.ops import transform as shapely_transform
 from shapely.ops import unary_union
 
 from .config import GateConfig, RegionConfig
@@ -243,7 +243,12 @@ def project_geometry(
     if src_crs == dst_crs:
         return geometry
     transformer = _transformer(src_crs, dst_crs)
-    return shapely_transform(transformer.transform, geometry)
+
+    def _fn(coords: np.ndarray) -> np.ndarray:
+        xs, ys = transformer.transform(coords[:, 0], coords[:, 1])
+        return np.column_stack([xs, ys])
+
+    return shapely_transform_coords(geometry, _fn)
 
 
 def load_geometry(value: str | BaseGeometry) -> BaseGeometry:

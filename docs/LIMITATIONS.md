@@ -138,3 +138,10 @@ Not a larger inference run. The minimal credible next step is:
 6. Resolve the public/private flags before any publication.
 
 Until those happen, the detector is a scaffold and the 16 packets are unreviewed candidates.
+
+## Hi-res (0.5 m) stage
+
+See [HIRES.md](HIRES.md). The hi-res structure-boundary model is implemented but
+not proven: manual sample/training/held-out polygons, QL1 at Cane Spring, GPU SSL,
+and field review are outstanding. No 0.5 m accuracy, held-out, transfer, or
+discovery claim is made. `runs/hires/*/acceptance.json` is the authority.
