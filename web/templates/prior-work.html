@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+{% block title %}Prior work — {{ site.name }}{% endblock %}
+{% block description %}Factual comparison with the Sakai et al. 2024 Nazca survey, ADAF, and Q2000: data, method, openness, and verification. Earthmark is desk-verified only; the Nazca survey's 303 geoglyphs were field-confirmed.{% endblock %}
+{% block content %}
+
+<div class="shell">
+  <header class="page-head">
+    <p class="kicker">Factual comparison</p>
+    <h1>Prior work</h1>
+    <p class="standfirst">
+      The closest published system is the 2024 PNAS Nazca survey. Its 303 geoglyphs were
+      confirmed on the ground; that is stronger evidence than anything a desk-only pipeline can
+      produce, and the comparison below should be read with that gap in view.
+    </p>
+  </header>
+
+  <section aria-labelledby="compare-title">
+    <h2 id="compare-title">Side by side</h2>
+    <div class="table-scroll">
+      <table class="data-table compare">
+        <caption>Data, method, openness, and verification level</caption>
+        <thead>
+          <tr>
+            <th scope="col">Work</th>
+            <th scope="col">Data / scale</th>
+            <th scope="col">Method</th>
+            <th scope="col">Openness</th>
+            <th scope="col">Verification</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in prior_work %}
+          <tr{% if 'This work' in row.work %} class="current"{% endif %}>
+            <th scope="row">{{ row.work }}</th>
+            <td>{{ row.data }}</td>
+            <td>{{ row.method }}</td>
+            <td>{{ row.openness }}</td>
+            <td>{{ row.verification }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="callout" aria-labelledby="sakai-title">
+    <h2 id="sakai-title">The Sakai et al. 2024 numbers</h2>
+    <dl class="fact-list">
+      <div><dt>Imagery</dt><dd>10 cm RGB aerial imagery over 629 km² at Nazca, Peru.</dd></div>
+      <div><dt>Method</dt><dd>112 × 112 pixel crops, ImageNet-pretrained CNN, 5 m probability map, 10 positive and 25 local-negative crops per known feature.</dd></div>
+      <div><dt>Screening</dt><dd>47,410 candidate boxes → 1,309 high-potential candidates → 303 field-confirmed geoglyphs, about 36 suggestions per promising candidate.</dd></div>
+      <div><dt>Effort</dt><dd>1,200 screening hours and 1,440 field hours.</dd></div>
+    </dl>
+    <p class="source-line">
+      <a href="https://doi.org/10.1073/pnas.2407652121">Sakai et al. 2024, PNAS</a> ·
+      <a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC11459208/">full text (PMC)</a>
+    </p>
+  </section>
+
+  <section aria-labelledby="changes-title">
+    <h2 id="changes-title">What this project changes — and what it does not</h2>
+    <p>
+      Five concrete differences: <strong>lidar terrain instead of RGB</strong>, so
+      microtopography under vegetation is visible; <strong>coarse-to-fine multi-scale
+      screening</strong>, so 295,000 km² of Arizona is tractable; <strong>held-out
+      precision/recall and FP/km² gates plus hard negatives</strong> rather than discovery counts
+      alone; <strong>open code, weights, evaluation harness, and side-by-side website</strong>
+      where the Nazca training data and software are restricted; and <strong>50-state region
+      adapters</strong>.
+    </p>
+    <p>
+      What does not change: our evidence is desk-only. Nazca's 303 geoglyphs were field-confirmed.
+      We report candidate-level metrics and screening efficiency; we do not claim field parity,
+      national accuracy, or discoveries.
+    </p>
+  </section>
+
+  <section aria-labelledby="other-title">
+    <h2 id="other-title">Other relevant systems</h2>
+    <ul class="link-list">
+      <li><a href="https://github.com/EarthObservation/adaf">ADAF</a> — open archaeological feature detector trained on Irish lidar relief (barrows, ringforts, enclosures); Apache-2.0 code and released weights, with no Arizona transfer demonstrated here.</li>
+      <li><a href="https://doi.org/10.7945/tbvg-8n31">Q2000</a> — ArcGIS deep-learning model for 1 m Maya lidar; approximately 0.91 precision on held-out regions, with no field confirmation.</li>
+      <li><a href="https://doi.org/10.1016/j.jas.2023.105777">Sakai et al. 2023, JAS</a> — earlier Nazca deep-learning detection; the small-crop lesson this project adopts.</li>
+      <li><a href="https://doi.org/10.1002/arp.376">Hesse 2010, Local Relief Models</a> — the local relief model visualization used in the terrain stack.</li>
+    </ul>
+  </section>
+</div>
+{% endblock %}

@@ -1,0 +1,118 @@
+{% extends "base.html" %}
+{% block title %}Transparency — {{ site.name }}{% endblock %}
+{% block description %}Earthmark limitations, failure modes, hard negatives, and the desk-only evidence standard. What the model gets wrong and what it cannot see.{% endblock %}
+{% block content %}
+
+<div class="shell">
+  <header class="page-head">
+    <p class="kicker">Failure modes · limits · evidence standard</p>
+    <h1>Transparency</h1>
+    <p class="standfirst">
+        A screening model is only as useful as its failure modes are legible. This page states
+        what the current release contains, what it gets wrong, and what it cannot see.
+    </p>
+  </header>
+
+  <section aria-labelledby="release-title">
+    <h2 id="release-title">What is in this release</h2>
+    <table class="record record--page">
+      <caption class="sr-only">Release contents and evidence status</caption>
+      <tbody>
+        <tr><th scope="row">Public records</th><td class="num">{{ record_count }}</td></tr>
+        <tr><th scope="row">Review status</th><td>{% if record_count %}{% set reviewed = views|selectattr('reviewed')|list|length %}{% if reviewed %}{{ reviewed }} reviewed / {{ record_count - reviewed }} pending{% else %}All {{ record_count }} pending — no record in this build has operator sign-off{% endif %}{% else %}Release held · no record cleared{% endif %}</td></tr>
+        <tr><th scope="row">Areas</th><td>{% if record_count %}{{ area_summary }}{% else %}Withheld{% endif %}</td></tr>
+        <tr><th scope="row">Verification levels</th><td>{% for value, label in level_options %}{{ label }} ({{ level_counts.get(value, 0) }}){% if not loop.last %}; {% endif %}{% else %}None public{% endfor %}</td></tr>
+        <tr><th scope="row">Candidate types</th><td>{% for value, label in type_options %}{{ label }} ({{ type_counts.get(value, 0) }}){% if not loop.last %}; {% endif %}{% else %}None public{% endfor %}</td></tr>
+        <tr><th scope="row">Model run</th><td>{% if model_runs %}<code>{{ model_runs }}</code>{% else %}See <a href="{{ root }}methods.html">Methods</a>{% endif %}</td></tr>
+        <tr><th scope="row">Field confirmation</th><td>None</td></tr>
+        <tr><th scope="row">Error gallery</th><td>{% if metrics.gallery %}Published below{% else %}Not included in this build{% endif %}</td></tr>
+      </tbody>
+    </table>
+    <p>
+      {% if record_count %}
+      Every record is a candidate. None has been field-checked, and a high model score is not
+      evidence that a feature is archaeological. Where a type is still
+      <em>unknown structure</em>, the pipeline has not classified it; the type is not inferred
+      from the score.
+      {% else %}
+      No candidate record is public in this build. The current Arizona packets are withheld
+      pending operator review, so there are no coordinates, thumbnails, or verification levels to
+      list here. The evaluation metrics below are from the model run and are not site evidence.
+      {% endif %}
+    </p>
+  </section>
+
+  <section aria-labelledby="not-title">
+    <h2 id="not-title">What this is not</h2>
+    <ul class="limits">
+      <li>Not a field survey. No candidate here has been visited or confirmed on the ground.</li>
+      <li>Not a discovery claim. “Potential earthwork” means a ranked review target.</li>
+      <li>Not a substitute for tribal consultation or SHPO review.</li>
+      <li>Not a complete inventory. 1 m terrain misses features below roughly 5 m, and vegetation, soil, and modern disturbance hide others.</li>
+      <li>Not nationally validated. The pilot is Arizona; transfer to other states is untested until measured.</li>
+    </ul>
+  </section>
+
+  <section aria-labelledby="negatives-title">
+    <h2 id="negatives-title">Hard negatives and false positives</h2>
+    <p>
+      After each training round the intended loop is to run the model on negative-control AOIs
+      (lava, agriculture, forest) plus random 10 km tiles, select the top false-positive chips,
+      label them <em>natural</em>, <em>modern</em>, or <em>archaeological</em>, and retrain.
+      Provenance is kept for every added chip. The goal is an explicit false-positive budget, not
+      a prettier gallery. This build does not include a hard-negative gallery or FP/km² result
+      unless the run file supplies one.
+    </p>
+  </section>
+
+  {% if metrics.gallery %}
+  <section aria-labelledby="gallery-title">
+    <h2 id="gallery-title">Error gallery</h2>
+    <p class="muted">Top false positives and false negatives from the latest evaluation run.</p>
+    <div class="evidence-grid">
+      {% for item in metrics.gallery %}
+      <figure>
+        <img src="{{ root }}{{ item.src }}" alt="Error gallery crop: {{ item.name|replace('_', ' ') }}" width="512" height="512" loading="lazy" decoding="async">
+        <figcaption>{{ item.name|replace('_', ' ') }}</figcaption>
+      </figure>
+      {% endfor %}
+    </div>
+  </section>
+  {% endif %}
+
+  <section aria-labelledby="failures-title">
+    <h2 id="failures-title">Known failure modes</h2>
+    <ul class="limits">
+      <li>Natural rings: lava margins, solution pits, and rock circles mimic enclosures.</li>
+      <li>Modern berms, stock tanks, fence lines, and graded pads produce strong rectangular responses.</li>
+      <li>Roads and two-tracks dominate linear-feature detections.</li>
+      <li>Low-relief or heavily disturbed terrain yields weak LRM signal and unstable scores.</li>
+      <li>Class imbalance: some canonical types have too few labels for a per-class decision.</li>
+      <li>Reference sites may look weak in the rendered plates. Where a candidate is not visually convincing at 600 m, that is visible in the packet rather than hidden.</li>
+    </ul>
+  </section>
+
+  <section aria-labelledby="standard-title">
+    <h2 id="standard-title">Evidence standard</h2>
+    <dl class="fact-list">
+      <div><dt>L0</dt><dd>Model output only.</dd></div>
+      <div><dt>L1</dt><dd>Geometry visible in at least two lidar renderings or resolutions, with natural and modern alternatives considered.</dd></div>
+      <div><dt>L2</dt><dd>L1 plus satellite or public-record corroboration where possible.</dd></div>
+      <div><dt>L3</dt><dd>User or expert review and a publication decision after SHPO and tribal consultation.</dd></div>
+    </dl>
+  </section>
+
+  <section aria-labelledby="field-title">
+    <h2 id="field-title">The field-confirmation gap</h2>
+    <p>
+      Sakai et al. 2024 reports 303 field-confirmed geoglyphs from 47,410 candidates screened.
+      This project reports desk-verified candidates and states the gap plainly: no candidate in
+      this release has been field-confirmed. Satellite absence is not disproof either; many
+      earthworks have no surface expression, and lidar remains the primary evidence.
+    </p>
+    <p>
+      Compare the numbers on <a href="{{ root }}prior-work.html">Prior work</a>.
+    </p>
+  </section>
+</div>
+{% endblock %}

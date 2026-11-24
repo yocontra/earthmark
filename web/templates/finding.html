@@ -1,0 +1,128 @@
+{% extends "base.html" %}
+{% from "_panels.html" import panel_grid %}
+{% block title %}{{ view.name }} — {{ site.name }}{% endblock %}
+{% block description %}{{ view.name }}: a {{ view.level_label }} candidate in {{ view.area_label }}, shown as satellite, lidar, and model plates at identical extent. Desk verification only; not a field-confirmed discovery.{% endblock %}
+{% block content %}
+
+<div class="shell">
+  <nav class="breadcrumb" aria-label="Breadcrumb">
+    <a href="{{ root }}index.html">Atlas</a> <span aria-hidden="true">/</span> <span>{{ view.finding_id }}</span>
+  </nav>
+  <header class="record-head">
+    <p class="kicker">{{ view.type_label }} · {{ view.area_label }}</p>
+    <h1>{{ view.name }}</h1>
+    <p class="standfirst">
+      Rank {{ view.rank }}, {{ view.level_label }}. Final score {{ "%.3f"|format(view.model_score) }}
+      (patch {{ "%.3f"|format(view.patch_score) }}, U-Net {{ "%.3f"|format(view.unet_score) }}).
+      <span class="review-flag">{{ view.review_status }}</span> ·
+      {% if private %}Exact coordinates shown in this private review build.{% else %}Location withheld pending review; only county and region are shown.{% endif %}
+      Desk verification only; no field inspection.
+    </p>
+  </header>
+</div>
+
+<section class="plate plate--detail" aria-label="Verification plates">
+  {{ panel_grid(view, root, eager=True) }}
+  <div class="plate-caption">
+    <div class="shell plate-caption-inner">
+      <div class="plate-caption-copy">
+      <p class="plate-caption-text">
+        Three renderings of the same {{ view.panel_extent_m|round|int }} m square, north up:
+        satellite orthoimagery, 1 m lidar hillshade at 315°, and the model probability overlay with
+        the detection box. Scale bar {{ view.scale_label }}.
+      </p>
+      {% if view.nearest_site and view.nearest_distance_m %}
+      <p class="plate-context">
+        Nearest recorded site: {{ view.nearest_site }},
+        {{ "%.2f"|format(view.nearest_distance_m / 1000) }} km away. Proximity is context, not
+        identification; this candidate is not that site.
+      </p>
+      {% endif %}
+      </div>
+      <p class="plate-link"><a href="{{ root }}index.html">← Atlas</a></p>
+    </div>
+  </div>
+</section>
+
+<div class="shell record-body">
+  <div class="record-main">
+
+    <section aria-labelledby="notes-title">
+      <h2 id="notes-title">Analyst notes</h2>
+      {% if view.notes_html %}
+      <div class="notes">{{ view.notes_html|safe }}</div>
+      {% else %}
+      <p class="muted">No analyst notes were recorded in this packet.</p>
+      {% endif %}
+      <p class="note-source">
+        Reproduced from the verification packet's <code>notes.md</code>. These are the analyst's
+        working observations, not a publication claim.
+      </p>
+    </section>
+
+    <section aria-labelledby="caveats-title">
+      <h2 id="caveats-title">Caveats</h2>
+      <ul class="caveats">
+        <li>Desk verification only: no field visit, landowner permission, tribal consultation, or SHPO review.</li>
+        <li>Lidar is the primary evidence. Satellite may show no surface expression; absence is not disproof.</li>
+        <li>The model score ranks review priority. It is not a probability that the feature is archaeological.</li>
+        <li>1 m terrain resolves features above roughly 5 m; smaller structures are out of scope.</li>
+        <li>This is a candidate, not a discovery. Do not describe it as confirmed.</li>
+      </ul>
+    </section>
+
+    {% if view.extra_images %}
+    <section aria-labelledby="evidence-title">
+      <h2 id="evidence-title">Additional renderings</h2>
+      <div class="evidence-grid">
+        {% for item in view.extra_images %}
+        <figure>
+          <img src="{{ root }}{{ item.src }}" alt="Additional verification rendering: {{ item.name|replace('_', ' ')|replace('.jpg', '')|replace('.png', '') }} for {{ view.name }}"
+               width="512" height="512" loading="lazy" decoding="async">
+          <figcaption>{{ item.name|replace('_', ' ')|replace('.jpg', '')|replace('.png', '') }}</figcaption>
+        </figure>
+        {% endfor %}
+      </div>
+    </section>
+    {% endif %}
+
+  </div>
+
+  <aside class="record-side" aria-labelledby="record-title">
+    <h2 id="record-title">Record</h2>
+    <table class="record">
+      <caption class="sr-only">Evidence metadata for {{ view.name }}</caption>
+      <tbody>
+        <tr><th scope="row">Record</th><td><code>{{ view.finding_id }}</code></td></tr>
+        <tr><th scope="row">Area</th><td>{{ view.area_label }}</td></tr>
+        {% if view.nearest_site and view.nearest_distance_m %}
+        <tr><th scope="row">Nearest recorded site</th><td>{{ view.nearest_site }} · {{ "%.2f"|format(view.nearest_distance_m / 1000) }} km</td></tr>
+        {% endif %}
+        <tr><th scope="row">Coordinates</th><td{% if view.withheld %} class="withheld"{% endif %}>{{ view.coordinate_label }}{% if private %} <span class="muted">(private build)</span>{% endif %}</td></tr>
+        <tr><th scope="row">Type</th><td>{{ view.type_label }}</td></tr>
+        <tr><th scope="row">Rank</th><td><span class="rank rank-{{ view.rank }}">{{ view.rank }}</span></td></tr>
+        <tr><th scope="row">Final score</th><td class="num">{{ "%.3f"|format(view.model_score) }}</td></tr>
+        <tr><th scope="row">Patch score</th><td class="num">{{ "%.3f"|format(view.patch_score) }}</td></tr>
+        <tr><th scope="row">U-Net score</th><td class="num">{{ "%.3f"|format(view.unet_score) }}</td></tr>
+        <tr><th scope="row">Screening minutes</th><td>{% if view.screening_minutes %}{{ "%.0f"|format(view.screening_minutes) }}{% else %}<span class="muted">not recorded</span>{% endif %}</td></tr>
+        <tr><th scope="row">Verification</th><td>{{ view.level_label }}</td></tr>
+        <tr><th scope="row">Review status</th><td>{{ view.review_status }}</td></tr>
+        <tr><th scope="row">Packet extent</th><td>{{ view.panel_extent_m|round|int }} m square</td></tr>
+        <tr><th scope="row">Model run</th><td><code>{{ view.model_run_id or "unknown" }}</code></td></tr>
+        <tr><th scope="row">Packet date</th><td>{{ view.date or "—" }}</td></tr>
+        <tr><th scope="row">Reviewer</th><td>{{ view.reviewer or "unassigned" }}</td></tr>
+      </tbody>
+    </table>
+
+    <section class="sources" aria-labelledby="sources-title">
+      <h2 id="sources-title">Sources</h2>
+      <ul>
+        <li>Terrain: USGS 3D Elevation Program, 1 m DEM (public domain).</li>
+        {% if view.images.get('satellite') %}<li>Imagery: {{ site.attribution }} (public domain).</li>{% endif %}
+        <li>Detection: model run <code>{{ view.model_run_id }}</code>.</li>
+        <li>Evidence levels and sensitivity policy: <a href="{{ root }}about.html">About</a> · <a href="{{ root }}transparency.html">Transparency</a>.</li>
+      </ul>
+    </section>
+  </aside>
+</div>
+{% endblock %}

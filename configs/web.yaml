@@ -1,4 +1,4 @@
-site_name: "LiDAR Archaeology"
+site_name: "Earthmark"
 public_url: ""
 image_size: 1024
 satellite_service: "https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/export"

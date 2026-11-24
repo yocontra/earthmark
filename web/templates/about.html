@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}About — {{ site.name }}{% endblock %}
+{% block description %}About Earthmark: data sources, sensitivity policy, licenses, and citation for the open lidar candidate atlas.{% endblock %}
+{% block content %}
+
+<div class="shell">
+  <header class="page-head">
+    <p class="kicker">Sources · sensitivity · citation</p>
+    <h1>About</h1>
+    <p class="standfirst">
+      Earthmark is an open candidate detector for ancestral earthworks in public lidar terrain.
+      Arizona is the first region; the same path is intended for New Mexico, Utah, Colorado, and
+      all 50 states.
+    </p>
+  </header>
+
+  <section aria-labelledby="sources-title">
+    <h2 id="sources-title">Data sources</h2>
+    <ul class="link-list">
+      <li><a href="https://www.usgs.gov/3d-elevation-program">USGS 3D Elevation Program</a> — 1 m DEM and QL1 lidar point clouds (public domain).</li>
+      <li><a href="https://registry.opendata.aws/usgs-lidar/">USGS 3DEP lidar on AWS</a> — EPT and LAZ access for older projects.</li>
+      <li><a href="https://basemap.nationalmap.gov/">USGS The National Map Orthoimagery</a> — satellite comparison panels (public domain).</li>
+      <li><a href="https://portal.opentopography.org/lidarDataset?opentopoID=OTLAS.012013.26912.1">OpenTopography Perry Mesa, AZ</a> — 2008 NCALM archaeology lidar (CC BY 4.0).</li>
+    </ul>
+    <p class="muted">
+      Imagery attribution: {{ site.attribution }}. Instagram reference posts were used for
+      feature-type inspiration only and are not redistributed. AZSITE records are never scraped.
+    </p>
+  </section>
+
+  <section aria-labelledby="sensitivity-title">
+    <h2 id="sensitivity-title">Sensitivity policy</h2>
+    <p>
+      Default private. New-site coordinates stay in <code>data/private</code> and in the private
+      review registry. The public build withholds candidate coordinates for every unreviewed
+      record, showing only county and region; a <em>public</em> or <em>sensitive</em> flag in the
+      registry is not an approval. Exact locations appear only in the private review build.
+      Publication of a new site requires explicit review plus SHPO and tribal consultation. Do not
+      infer coordinates from withheld packets.
+    </p>
+  </section>
+
+  <section aria-labelledby="licenses-title">
+    <h2 id="licenses-title">Licenses</h2>
+    <ul class="limits">
+      <li>Code and model weights: Apache-2.0.</li>
+      <li>Documentation and figures: CC BY 4.0.</li>
+      <li>Source data: per provider (USGS public domain; OpenTopography CC BY 4.0).</li>
+    </ul>
+  </section>
+
+  <section aria-labelledby="citation-title">
+    <h2 id="citation-title">Citation</h2>
+    <p class="citation">
+      Earthmark contributors. <em>Earthmark: an open lidar candidate atlas for ancestral
+      earthworks in Arizona.</em> Version 0.1.0. Code and evaluation harness, 2026.
+    </p>
+    <p>
+      Prior method: Sakai et al. 2024, PNAS,
+      <a href="https://doi.org/10.1073/pnas.2407652121">doi:10.1073/pnas.2407652121</a>.
+    </p>
+  </section>
+
+  <section aria-labelledby="contact-title">
+    <h2 id="contact-title">Corrections</h2>
+    <p>
+      Findings are reviewed before public release. Corrections from tribal historic preservation
+      offices, SHPO staff, and archaeologists are welcome and take precedence over model output.
+    </p>
+  </section>
+</div>
+{% endblock %}

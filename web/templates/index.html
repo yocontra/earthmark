@@ -1,0 +1,288 @@
+{% extends "base.html" %}
+{% from "_panels.html" import panel_grid %}
+{% block title %}{{ site.name }} — lidar candidate atlas{% endblock %}
+{% block description %}Earthmark screens public 1 m lidar terrain for ancestral earthworks and publishes desk-verified candidate packets: satellite, lidar, and model plates at identical extent. Arizona pilot; not field-confirmed.{% endblock %}
+{% block content %}
+
+{% if hero %}
+<section class="plate" aria-labelledby="plate-title">
+  {{ panel_grid(hero, root, eager=True) }}
+  <div class="plate-caption">
+    <div class="shell plate-caption-inner">
+      <div class="plate-caption-copy">
+        <h1 class="plate-title" id="plate-title">{{ hero.name }}</h1>
+        <p class="plate-caption-text">
+          Satellite orthoimagery, 1 m lidar hillshade, and model probability overlay at the same
+          {{ hero.panel_extent_m|round|int }} m extent, north up. Lidar is the primary evidence;
+          satellite absence is not disproof.
+        </p>
+        {% if hero.nearest_site and hero.nearest_distance_m %}
+        <p class="plate-context">
+          Nearest recorded site: {{ hero.nearest_site }},
+          {{ "%.2f"|format(hero.nearest_distance_m / 1000) }} km away. Proximity is context, not
+          identification; this candidate is not that site.
+        </p>
+        {% endif %}
+        <p class="plate-meta">
+          <span>{{ hero.area_label }}</span>
+          <span{% if hero.withheld %} class="withheld"{% endif %}>{{ hero.coordinate_label }}</span>
+          <span>Rank {{ hero.rank }}</span>
+          <span>{{ hero.level_label }}</span>
+          <span class="review-flag">{{ hero.review_status }}</span>
+          <span>final {{ "%.3f"|format(hero.model_score) }}</span>
+          <span>patch {{ "%.3f"|format(hero.patch_score) }}</span>
+          <span>U-Net {{ "%.3f"|format(hero.unet_score) }}</span>
+          <span>{{ hero.date }}</span>
+        </p>
+      </div>
+      <p class="plate-link"><a href="{{ root }}{{ hero.page }}">Record {{ hero.finding_id }} →</a></p>
+    </div>
+  </div>
+</section>
+{% else %}
+<section class="front-empty" aria-labelledby="front-empty-title">
+  <div class="shell front-empty-inner">
+    <div>
+      <p class="kicker">Arizona pilot · public release held</p>
+      <h1 id="front-empty-title">No candidate records are public.</h1>
+    </div>
+    <div class="front-empty-copy">
+      <p>
+        The detector has produced candidate packets for the Arizona pilot, but they are
+        <strong>unreviewed new-site candidates</strong>. Their coordinates and evidence packets are
+        withheld from the public build until operator review; nothing has been field-confirmed or
+        cleared for publication.
+      </p>
+      <p>
+        The atlas will populate only after review. For any new site, publication also requires
+        SHPO and tribal consultation. The full packet set and exact coordinates remain available
+        in the private <code>--include-restricted</code> review build, which is never deployed.
+      </p>
+      <p class="front-empty-links">
+        <a href="{{ root }}methods.html">How the detector works</a> ·
+        <a href="{{ root }}transparency.html">Release and sensitivity policy</a>
+      </p>
+    </div>
+  </div>
+</section>
+{% endif %}
+
+<div class="shell">
+
+  <section class="atlas" id="atlas" aria-labelledby="atlas-title">
+    <div class="section-head">
+      <h2 id="atlas-title">Atlas</h2>
+      <p class="section-note">{% if record_count %}{{ record_count }} unreviewed candidate{% if record_count != 1 %}s{% endif %} · {{ area_summary }} · {{ date_span }}{% else %}No public records · review pending{% endif %}</p>
+    </div>
+    <p class="standfirst">
+      {% if record_count %}
+      Each row is a shortlisted detector candidate with a rendered verification packet. These are
+      <strong>unreviewed desk packages</strong> unless a row states otherwise; nothing here is
+      field-confirmed or cleared for publication as a discovery. Rank is
+      review priority, not confidence that a feature is archaeological. Scores are the patch
+      classifier, the context U-Net, and their weighted final value (0.7 patch + 0.3 U-Net).
+      {% else %}
+      The index is empty by policy, not by accident. Reviewed candidates will be listed here with
+      rank, type, scores, and verification level; locations of new sites remain withheld until
+      review and consultation.
+      {% endif %}
+    </p>
+
+    {% if views %}
+    <div class="filters" role="group" aria-label="Filter records">
+      <div class="filter">
+        <label for="filter-rank">Rank</label>
+        <select id="filter-rank" data-filter="rank">
+          <option value="">All</option>
+          <option value="I">I</option>
+          <option value="II">II</option>
+          <option value="III">III</option>
+        </select>
+      </div>
+      <div class="filter">
+        <label for="filter-type">Type</label>
+        <select id="filter-type" data-filter="type">
+          <option value="">All</option>
+          {% for value, label in type_options %}
+          <option value="{{ value }}">{{ label }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="filter">
+        <label for="filter-level">Verification</label>
+        <select id="filter-level" data-filter="level">
+          <option value="">All</option>
+          {% for value, label in level_options %}
+          <option value="{{ value }}">{{ label }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <p class="filter-count" id="filter-count" aria-live="polite">Showing {{ views|length }} of {{ views|length }}</p>
+    </div>
+
+    <div class="table-scroll">
+      <table class="atlas-table">
+        <caption class="sr-only">Public candidate records with rank, type, scores, verification level, and location</caption>
+        <thead>
+          <tr>
+            <th scope="col" class="col-no">No.</th>
+            <th scope="col" class="col-thumb">Plate</th>
+            <th scope="col">Record</th>
+            <th scope="col" class="col-type">Type</th>
+            <th scope="col" class="col-rank">Rank</th>
+            <th scope="col" class="col-score">Score <span class="th-sub">final / patch / U-Net</span></th>
+            <th scope="col" class="col-level">Verification</th>
+            <th scope="col" class="col-place">Location</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for view in views %}
+          <tr data-finding data-rank="{{ view.rank }}" data-type="{{ view.type }}" data-level="{{ view.verification_level }}">
+            <td class="col-no num">{{ "%02d"|format(loop.index) }}</td>
+            <td class="col-thumb">
+              <a href="{{ root }}{{ view.page }}" tabindex="-1" aria-hidden="true">
+                {% if view.thumbnail %}
+                <img class="atlas-thumb" src="{{ root }}{{ view.thumbnail }}" alt="" width="72" height="72" loading="lazy" decoding="async">
+                {% else %}
+                <span class="atlas-thumb atlas-thumb--missing"></span>
+                {% endif %}
+              </a>
+            </td>
+            <td class="col-record">
+              <a class="record-name" href="{{ root }}{{ view.page }}">{{ view.name }}</a>
+              <span class="record-id">{{ view.finding_id }}{% if view.site_id %} · {{ view.site_id }}{% endif %}</span>
+              <span class="review-flag">{{ view.review_status }}</span>
+            </td>
+            <td class="col-type">{{ view.type_label }}</td>
+            <td class="col-rank"><span class="rank rank-{{ view.rank }}">{{ view.rank }}</span></td>
+            <td class="col-score num">
+              <span class="score-final">{{ "%.3f"|format(view.model_score) }}</span>
+              <span class="score-parts">{{ "%.3f"|format(view.patch_score) }} / {{ "%.3f"|format(view.unet_score) }}</span>
+            </td>
+            <td class="col-level">{{ view.level_label }}</td>
+            <td class="col-place">
+              <span{% if view.withheld %} class="withheld"{% endif %}>{{ view.coordinate_label }}</span>
+              <span class="record-id">{{ view.area_label }}</span>
+            </td>
+          </tr>
+          {% endfor %}
+          <tr id="no-results" hidden>
+            <td colspan="8" class="no-results">No records match these filters.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="table-foot">
+      Scores rank review priority; they are not probabilities of archaeological origin.
+      Candidate coordinates are withheld from the public build pending review; only county and
+      region are shown. The private review build renders exact locations.
+    </p>
+    {% else %}
+    <p class="notice">
+      No candidate record has cleared review, so the atlas is intentionally empty. Records appear
+      here only after operator review; coordinates stay withheld for new sites until SHPO and
+      tribal consultation. The private review build contains the full packet set.
+    </p>
+    {% endif %}
+  </section>
+
+  <section class="reading" aria-labelledby="reading-title">
+    <div class="reading-main">
+      <h2 id="reading-title">{% if record_count %}Reading a plate{% else %}How records are published{% endif %}</h2>
+      <p>
+        {% if record_count %}All three panels show{% else %}When a record is published, three panels show{% endif %}
+        the same ground at the same extent and orientation. The satellite
+        panel is surface imagery; the lidar panel removes vegetation to expose microtopography;
+        the model panel overlays the patch classifier's 5 m probability grid and the detection box.
+        A candidate that is clear in lidar and invisible from orbit is expected, not suspicious.
+      </p>
+      <p>
+        Verification runs from L0 (model only) through L1 (visible in more than one lidar
+        rendering), L2 (satellite or public-record corroboration), and L3 (reviewed and cleared).
+        {% if level_options %}
+        This build contains
+        {% for value, label in level_options %}{{ level_counts.get(value, 0) }} {{ label }}{% if not loop.last %} and {% endif %}{% endfor %}
+        record{% if record_count != 1 %}s{% endif %}.
+        {% else %}
+        No record in this build has reached publication, so no verification level is listed.
+        {% endif %}
+        Field confirmation is out of scope; none of these records has been visited.
+      </p>
+      <p>
+        Methods, gates, and model parameters are on <a href="{{ root }}methods.html">Methods</a>.
+        Failure modes and the desk-only evidence standard are on
+        <a href="{{ root }}transparency.html">Transparency</a>.
+      </p>
+    </div>
+
+    <aside class="ledger" aria-labelledby="ledger-title">
+      <h2 class="ledger-title" id="ledger-title">Pilot ledger</h2>
+      <table class="record">
+        <caption class="sr-only">Release and evaluation summary for this build</caption>
+        <tbody>
+          <tr><th scope="row">Public records</th><td class="num">{{ record_count }}</td></tr>
+          {% if record_count %}
+          <tr><th scope="row">Review status</th><td>{% set reviewed = views|selectattr('reviewed')|list|length %}{% if reviewed %}{{ reviewed }} reviewed / {{ record_count - reviewed }} pending{% else %}All {{ record_count }} pending{% endif %}</td></tr>
+          <tr><th scope="row">Areas</th><td>{{ area_summary }}</td></tr>
+          <tr><th scope="row">Rank I / II / III</th><td class="num">{{ rank_counts.get('I', 0) }} / {{ rank_counts.get('II', 0) }} / {{ rank_counts.get('III', 0) }}</td></tr>
+          <tr><th scope="row">Verification</th><td>{% for value, label in level_options %}{{ label }} ({{ level_counts.get(value, 0) }}){% if not loop.last %}; {% endif %}{% endfor %}</td></tr>
+          <tr><th scope="row">Model run</th><td><code>{{ model_runs }}</code></td></tr>
+          {% else %}
+          <tr><th scope="row">Review status</th><td>Review pending · no record cleared</td></tr>
+          <tr><th scope="row">Candidate packets</th><td>Withheld from the public build</td></tr>
+          {% endif %}
+          {% if metrics.available %}
+          {% for label, value in metrics.headline %}
+          <tr><th scope="row">{{ label }}</th><td class="num">{{ value }}</td></tr>
+          {% endfor %}
+          {% endif %}
+          <tr><th scope="row">Field confirmation</th><td>None</td></tr>
+        </tbody>
+      </table>
+      <p class="ledger-note">
+        {% if metrics.available %}<a href="{{ root }}methods.html">Evaluation detail</a> · {% endif %}
+        <a href="{{ root }}transparency.html">Limitations</a>
+      </p>
+    </aside>
+  </section>
+
+  <section class="limits-strip" aria-labelledby="limits-title">
+    <h2 id="limits-title">What this is not</h2>
+    <ul>
+      <li>Not a field survey. No candidate here has been visited, confirmed on the ground, or cleared by a tribal historic preservation office or SHPO.</li>
+      <li>Not a discovery claim. “Potential earthwork” means a ranked review target, and most records in this pilot are still typed <em>unknown structure</em>.</li>
+      <li>Not a complete inventory. 1 m terrain misses features below roughly 5 m and can be blind to vegetation, soil, and modern disturbance.</li>
+    </ul>
+  </section>
+
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function () {
+  var rows = Array.prototype.slice.call(document.querySelectorAll('[data-finding]'));
+  var filters = Array.prototype.slice.call(document.querySelectorAll('[data-filter]'));
+  var counter = document.getElementById('filter-count');
+  var empty = document.getElementById('no-results');
+  function apply() {
+    var active = {};
+    filters.forEach(function (select) {
+      if (select.value) { active[select.dataset.filter] = select.value; }
+    });
+    var shown = 0;
+    rows.forEach(function (row) {
+      var visible = Object.keys(active).every(function (key) {
+        return row.dataset[key] === active[key];
+      });
+      row.hidden = !visible;
+      if (visible) { shown += 1; }
+    });
+    if (counter) { counter.textContent = 'Showing ' + shown + ' of ' + rows.length; }
+    if (empty) { empty.hidden = shown !== 0; }
+  }
+  filters.forEach(function (select) { select.addEventListener('change', apply); });
+  apply();
+})();
+</script>
+{% endblock %}

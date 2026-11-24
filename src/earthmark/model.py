@@ -1,0 +1,522 @@
+"""Terrain candidate models and windowed inference primitives.
+
+Two stages make up the detector:
+
+* :class:`PatchClassifier` scores 112 m terrain crops for "structure present".
+* :class:`ContextUNet` localises structures on 512 m context chips and gives the
+  website/verification mask.
+
+The inference helpers here are deliberately chunked: a 3 km AOI at 5 m stride is
+hundreds of thousands of crops, so windows are batched and written straight into
+an accumulator grid instead of being materialised. Every function works on CPU,
+CUDA, or Apple MPS; ``resolve_device`` prefers MPS but never requires it.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from pathlib import Path
+from typing import TYPE_CHECKING, Final, cast
+
+import numpy as np
+import segmentation_models_pytorch as smp
+import timm
+import torch
+from pyproj import Transformer
+from scipy import ndimage
+from torch import nn
+
+from .types import Candidate, Rank
+
+if TYPE_CHECKING:
+    from affine import Affine
+
+LOGGER = logging.getLogger(__name__)
+
+PATCH_SIZE: Final = 112
+UNET_SIZE: Final = 512
+UNET_SIZE_MULTIPLE: Final = 32
+PATCH_THRESHOLD: Final = 0.55
+UNET_LOW_THRESHOLD: Final = 0.2
+NODATA_VALUE: Final = -9999.0
+MIN_WINDOW_VALID_FRACTION: Final = 0.95
+MIN_COMPONENT_CELLS: Final = 2
+RANK_I_FRACTION: Final = 0.1
+RANK_II_FRACTION: Final = 0.4
+MAX_BAND_VALUE: Final = 1.0
+BANDS: Final = 3
+STACK_DIMS: Final = 3
+SENTINEL_TOLERANCE: Final = 0.5
+PROB_BATCH_SIZE: Final = 128
+
+_NPZ_STATE_KEYS: Final = ("model", "state_dict", "model_state_dict")
+
+
+def resolve_device(prefer: str | torch.device | None = None) -> torch.device:
+    """Return an explicit device, or MPS > CUDA > CPU when none is given."""
+    if prefer is not None:
+        return torch.device(prefer)
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
+class PatchClassifier(nn.Module):
+    """ImageNet ResNet-18 with one logit over 3x112x112 terrain crops."""
+
+    def __init__(self, *, pretrained: bool = True) -> None:
+        super().__init__()
+        self.net = timm.create_model("resnet18", pretrained=pretrained, num_classes=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Return one logit per crop, shape ``(batch,)``."""
+        return self.net(x).reshape(x.shape[0])
+
+
+class ContextUNet(nn.Module):
+    """EfficientNet-B0 U-Net predicting a structure heatmap for context chips."""
+
+    def __init__(self, *, pretrained: bool = True) -> None:
+        super().__init__()
+        encoder_weights = "imagenet" if pretrained else None
+        self.net = smp.Unet(
+            encoder_name="efficientnet-b0",
+            encoder_weights=encoder_weights,
+            in_channels=3,
+            classes=1,
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Return logits, shape ``(batch, 1, height, width)``."""
+        return self.net(x)
+
+
+def _move(model: nn.Module, device: torch.device | str | None) -> nn.Module:
+    if device is None:
+        return model
+    return model.to(resolve_device(device))
+
+
+def build_patch(
+    *, pretrained: bool = True, device: torch.device | str | None = None
+) -> PatchClassifier:
+    """Build the patch classifier; ``pretrained`` downloads ImageNet weights."""
+    model = PatchClassifier(pretrained=pretrained)
+    if device is not None:
+        model = cast("PatchClassifier", _move(model, device))
+    return model.eval()
+
+
+def build_unet(*, pretrained: bool = True, device: torch.device | str | None = None) -> ContextUNet:
+    """Build the context U-Net; ``pretrained`` downloads ImageNet encoder weights."""
+    model = ContextUNet(pretrained=pretrained)
+    if device is not None:
+        model = cast("ContextUNet", _move(model, device))
+    return model.eval()
+
+
+def _extract_state_dict(blob: object) -> dict[str, torch.Tensor]:
+    """Pull a model state dict out of our checkpoint envelope (or a bare dict)."""
+    if not isinstance(blob, dict):
+        msg = "checkpoint must be a mapping"
+        raise TypeError(msg)
+    mapping = cast("dict[str, object]", blob)
+    for key in _NPZ_STATE_KEYS:
+        nested = mapping.get(key)
+        if isinstance(nested, dict):
+            nested_mapping = cast("dict[str, object]", nested)
+            tensor_values = {
+                str(name): value
+                for name, value in nested_mapping.items()
+                if isinstance(value, torch.Tensor)
+            }
+            if tensor_values:
+                return tensor_values
+    if mapping and all(isinstance(value, torch.Tensor) for value in mapping.values()):
+        return {str(name): cast("torch.Tensor", value) for name, value in mapping.items()}
+    msg = "checkpoint does not contain model weights"
+    raise ValueError(msg)
+
+
+def _strip_module_prefix(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    prefix = "module."
+    if state and all(key.startswith(prefix) for key in state):
+        return {key[len(prefix) :]: value for key, value in state.items()}
+    return state
+
+
+def _load_state(path: Path) -> dict[str, torch.Tensor]:
+    blob = torch.load(path, map_location="cpu", weights_only=True)
+    return _strip_module_prefix(_extract_state_dict(blob))
+
+
+def load_patch(path: Path, device: torch.device | str | None = None) -> PatchClassifier:
+    """Load a patch checkpoint; never downloads weights."""
+    model = PatchClassifier(pretrained=False)
+    model.load_state_dict(_load_state(path))
+    model.eval()
+    return cast("PatchClassifier", _move(model, device))
+
+
+def load_unet(path: Path, device: torch.device | str | None = None) -> ContextUNet:
+    """Load a U-Net checkpoint; never downloads weights."""
+    model = ContextUNet(pretrained=False)
+    model.load_state_dict(_load_state(path))
+    model.eval()
+    return cast("ContextUNet", _move(model, device))
+
+
+def _prepare_stack(stack: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Clamp a 3-band stack to [0, 1] and return an all-band validity mask."""
+    arr = np.asarray(stack, dtype=np.float32)
+    if arr.ndim != STACK_DIMS or arr.shape[0] != BANDS:
+        msg = f"stack must be (3, H, W); got {arr.shape}"
+        raise ValueError(msg)
+    finite = np.isfinite(arr)
+    sentinel = np.abs(arr - NODATA_VALUE) < SENTINEL_TOLERANCE
+    valid = finite.all(axis=0) & ~sentinel.any(axis=0)
+    clean = np.where(finite, arr, 0.0)
+    clean = np.clip(clean, 0.0, MAX_BAND_VALUE)
+    clean[:, ~valid] = 0.0
+    return clean.astype(np.float32, copy=False), valid
+
+
+def _window_positions(length: int, size: int, stride: int) -> np.ndarray:
+    """Top-left offsets covering ``length``; the final window hugs the edge."""
+    if length <= size:
+        return np.zeros(1, dtype=np.int64)
+    positions = np.arange(0, length - size + 1, stride, dtype=np.int64)
+    last = length - size
+    if positions[-1] != last:
+        positions = np.append(positions, np.int64(last))
+    return positions
+
+
+def _cell_centers(positions: np.ndarray, size: int, length: int) -> np.ndarray:
+    centers = np.minimum(positions + size // 2, max(length - 1, 0))
+    return centers.astype(np.float64, copy=False)
+
+
+def _crs_transformer(crs: str) -> Transformer | None:
+    normalised = crs.upper().replace(" ", "")
+    if normalised in {"EPSG:4326", "OGC:CRS84", "WGS84"}:
+        return None
+    return Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
+
+
+def _to_lonlat(transformer: Transformer | None, x: float, y: float) -> tuple[float, float]:
+    if transformer is None:
+        return x, y
+    lon, lat = transformer.transform(x, y)
+    return float(lon), float(lat)
+
+
+def _grid_bbox(
+    transform: Affine,
+    transformer: Transformer | None,
+    *,
+    col_min: float,
+    col_max: float,
+    row_min: float,
+    row_max: float,
+    half_cell: float,
+) -> tuple[float, float, float, float]:
+    corners = [
+        (col_min - half_cell, row_min - half_cell),
+        (col_min - half_cell, row_max + half_cell),
+        (col_max + half_cell, row_min - half_cell),
+        (col_max + half_cell, row_max + half_cell),
+    ]
+    lonlats = []
+    for col, row in corners:
+        x, y = transform @ (col, row)
+        lonlats.append(_to_lonlat(transformer, float(x), float(y)))
+    lons = [pair[0] for pair in lonlats]
+    lats = [pair[1] for pair in lonlats]
+    return (min(lons), min(lats), max(lons), max(lats))
+
+
+def rank_candidates(candidates: list[Candidate]) -> list[Candidate]:
+    ordered = sorted(candidates, key=lambda cand: cand.score, reverse=True)
+    total = len(ordered)
+    if total == 0:
+        return ordered
+    cut_one = max(1, math.ceil(total * RANK_I_FRACTION))
+    cut_two = max(cut_one, math.ceil(total * RANK_II_FRACTION))
+    ranked: list[Candidate] = []
+    for index, cand in enumerate(ordered):
+        if index < cut_one:
+            rank: Rank = "I"
+        elif index < cut_two:
+            rank = "II"
+        else:
+            rank = "III"
+        ranked.append(cand.model_copy(update={"rank": rank}))
+    return ranked
+
+
+def _candidates_from_grid(
+    grid: np.ndarray,
+    *,
+    row_centers: np.ndarray,
+    col_centers: np.ndarray,
+    threshold: float,
+    stride: int,
+    resolution_m: float,
+    transform: Affine | None,
+    crs: str,
+    aoi: str,
+    model_run_id: str,
+) -> list[Candidate]:
+    mask = grid >= threshold
+    if not mask.any():
+        return []
+    labels, count = ndimage.label(mask, structure=np.ones((3, 3), dtype=bool))
+    transformer: Transformer | None = None
+    if transform is not None:
+        transformer = _crs_transformer(crs)
+    cell_area_m2 = (stride * resolution_m) ** 2
+    found: list[Candidate] = []
+    for label in range(1, count + 1):
+        cells = np.argwhere(labels == label)
+        if cells.shape[0] < MIN_COMPONENT_CELLS:
+            continue
+        probs = grid[labels == label]
+        rows = row_centers[cells[:, 0]]
+        cols = col_centers[cells[:, 1]]
+        center_row = float(rows.mean())
+        center_col = float(cols.mean())
+        area_m2 = float(cells.shape[0]) * cell_area_m2
+        score = float(probs.mean()) * math.sqrt(area_m2)
+        if transform is None:
+            lon, lat = center_col, center_row
+            bbox = (
+                float(cols.min()),
+                float(rows.min()),
+                float(cols.max()),
+                float(rows.max()),
+            )
+            source = "patch_grid:pixel"
+        else:
+            x, y = transform @ (center_col + 0.5, center_row + 0.5)
+            lon, lat = _to_lonlat(transformer, float(x), float(y))
+            bbox = _grid_bbox(
+                transform,
+                transformer,
+                col_min=float(cols.min()),
+                col_max=float(cols.max()),
+                row_min=float(rows.min()),
+                row_max=float(rows.max()),
+                half_cell=stride / 2.0,
+            )
+            source = "patch_grid"
+        found.append(
+            Candidate(
+                candidate_id="pending",
+                aoi=aoi,
+                lon=lon,
+                lat=lat,
+                score=score,
+                patch_score=float(probs.mean()),
+                unet_score=0.0,
+                area_m2=area_m2,
+                bbox=bbox,
+                source=source,
+                model_run_id=model_run_id,
+            )
+        )
+    ranked = rank_candidates(found)
+    return [
+        cand.model_copy(update={"candidate_id": f"{aoi or 'grid'}-{index:05d}"})
+        for index, cand in enumerate(ranked)
+    ]
+
+
+@torch.inference_mode()
+def predict_patch_grid(
+    model: PatchClassifier,
+    stack: np.ndarray,
+    *,
+    size: int = PATCH_SIZE,
+    stride: int = 5,
+    threshold: float = PATCH_THRESHOLD,
+    device: torch.device | str | None = None,
+    batch_size: int = PROB_BATCH_SIZE,
+    resolution_m: float = 1.0,
+    transform: Affine | None = None,
+    crs: str = "EPSG:4326",
+    aoi: str = "",
+    model_run_id: str = "",
+) -> tuple[np.ndarray, list[Candidate]]:
+    """Slide ``size`` windows at ``stride``, average overlaps, and extract candidates.
+
+    ``stack`` must be ``(3, H, W)`` with bands already normalised to ``[0, 1]``
+    (the terrain ``stack.tif`` contract) and ``-9999``/NaN for nodata. Returns a
+    float32 probability grid on the ``stride`` lattice plus ranked candidates.
+    Without ``transform`` candidates carry pixel coordinates and source
+    ``patch_grid:pixel``; with it they are geographic.
+    """
+    if size < 1 or stride < 1:
+        msg = "size and stride must be positive"
+        raise ValueError(msg)
+    if aoi == "":
+        aoi = "tile"
+    arr, valid = _prepare_stack(stack)
+    height, width = valid.shape
+    pad_rows = max(0, size - height)
+    pad_cols = max(0, size - width)
+    if pad_rows or pad_cols:
+        arr = np.pad(arr, ((0, 0), (0, pad_rows), (0, pad_cols)), mode="edge")
+        valid = np.pad(valid, ((0, pad_rows), (0, pad_cols)), mode="constant")
+    height, width = arr.shape[1], arr.shape[2]
+    row_positions = _window_positions(height, size, stride)
+    col_positions = _window_positions(width, size, stride)
+    grid = np.zeros((row_positions.size, col_positions.size), dtype=np.float32)
+    counts = np.zeros_like(grid, dtype=np.int32)
+
+    device_obj = resolve_device(device)
+    model = model.to(device_obj)
+    model.eval()
+
+    crop_buffer: list[np.ndarray] = []
+    cell_buffer: list[tuple[int, int]] = []
+
+    def flush() -> None:
+        if not crop_buffer:
+            return
+        batch = np.stack(crop_buffer).astype(np.float32, copy=False)
+        tensor = torch.from_numpy(batch).to(device_obj)
+        probs = torch.sigmoid(model(tensor)).detach().cpu().numpy().reshape(-1)
+        for probability, (row_idx, col_idx) in zip(probs, cell_buffer, strict=True):
+            grid[row_idx, col_idx] += float(probability)
+            counts[row_idx, col_idx] += 1
+        crop_buffer.clear()
+        cell_buffer.clear()
+
+    for row_idx, row in enumerate(row_positions):
+        for col_idx, col in enumerate(col_positions):
+            window_valid = valid[row : row + size, col : col + size]
+            if window_valid.size == 0:
+                continue
+            if float(window_valid.mean()) < MIN_WINDOW_VALID_FRACTION:
+                continue
+            crop_buffer.append(arr[:, row : row + size, col : col + size])
+            cell_buffer.append((row_idx, col_idx))
+            if len(crop_buffer) >= batch_size:
+                flush()
+    flush()
+
+    covered = counts > 0
+    np.divide(grid, counts, out=grid, where=covered)
+    grid[~covered] = 0.0
+    np.clip(grid, 0.0, 1.0, out=grid)
+
+    row_centers = _cell_centers(row_positions, size, height)
+    col_centers = _cell_centers(col_positions, size, width)
+    candidates = _candidates_from_grid(
+        grid,
+        row_centers=row_centers,
+        col_centers=col_centers,
+        threshold=threshold,
+        stride=stride,
+        resolution_m=resolution_m,
+        transform=transform,
+        crs=crs,
+        aoi=aoi,
+        model_run_id=model_run_id,
+    )
+    LOGGER.debug(
+        "patch grid %dx%d, %d windows, %d candidates",
+        grid.shape[0],
+        grid.shape[1],
+        int(covered.sum()),
+        len(candidates),
+    )
+    return grid, candidates
+
+
+@torch.inference_mode()
+def predict_unet(
+    model: ContextUNet,
+    chip: np.ndarray,
+    device: torch.device | str | None = None,
+) -> np.ndarray:
+    """Run the U-Net on one ``(3, H, W)`` chip and return a same-size heatmap."""
+    arr = np.asarray(chip, dtype=np.float32)
+    if arr.ndim == STACK_DIMS and arr.shape[0] != BANDS and arr.shape[-1] == BANDS:
+        arr = np.moveaxis(arr, -1, 0)
+    if arr.ndim != STACK_DIMS or arr.shape[0] != BANDS:
+        msg = f"chip must be (3, H, W); got {arr.shape}"
+        raise ValueError(msg)
+    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+    np.clip(arr, 0.0, MAX_BAND_VALUE, out=arr)
+    height, width = arr.shape[1], arr.shape[2]
+    pad_rows = (-height) % UNET_SIZE_MULTIPLE
+    pad_cols = (-width) % UNET_SIZE_MULTIPLE
+    if pad_rows or pad_cols:
+        arr = np.pad(arr, ((0, 0), (0, pad_rows), (0, pad_cols)), mode="edge")
+    device_obj = resolve_device(device)
+    model = model.to(device_obj)
+    model.eval()
+    tensor = torch.from_numpy(np.ascontiguousarray(arr)).unsqueeze(0).to(device_obj)
+    probability = torch.sigmoid(model(tensor))[0, 0, :height, :width]
+    return probability.detach().cpu().numpy().astype(np.float32, copy=False)
+
+
+def extract_chip(
+    stack: np.ndarray,
+    *,
+    row: int,
+    col: int,
+    size: int = UNET_SIZE,
+) -> tuple[np.ndarray, int, int]:
+    """Return a ``size`` chip centred on ``(row, col)``, edge-padded if needed.
+
+    Returns ``(chip, top, left)`` where ``top``/``left`` are the chip's origin in
+    the original array (negative if padding was needed).
+    """
+    arr = np.asarray(stack, dtype=np.float32)
+    if arr.ndim != STACK_DIMS or arr.shape[0] != BANDS:
+        msg = f"stack must be (3, H, W); got {arr.shape}"
+        raise ValueError(msg)
+    half = size // 2
+    top = row - half
+    left = col - half
+    bottom = top + size
+    right = left + size
+    pad_top = max(0, -top)
+    pad_left = max(0, -left)
+    pad_bottom = max(0, bottom - arr.shape[1])
+    pad_right = max(0, right - arr.shape[2])
+    if pad_top or pad_left or pad_bottom or pad_right:
+        arr = np.pad(
+            arr,
+            ((0, 0), (pad_top, pad_bottom), (pad_left, pad_right)),
+            mode="edge",
+        )
+        top += pad_top
+        left += pad_left
+        bottom += pad_top
+        right += pad_left
+    return np.ascontiguousarray(arr[:, top:bottom, left:right]), top, left
+
+
+def peak_probability(probability: np.ndarray, *, row: int, col: int, radius_px: int) -> float:
+    """Maximum heatmap value within a square window around ``(row, col)``."""
+    height, width = probability.shape
+    row_start = max(0, row - radius_px)
+    row_stop = min(height, row + radius_px + 1)
+    col_start = max(0, col - radius_px)
+    col_stop = min(width, col + radius_px + 1)
+    window = probability[row_start:row_stop, col_start:col_stop]
+    if window.size == 0:
+        return 0.0
+    return float(np.max(window))
+
+
+def combine_scores(patch_score: float, unet_score: float) -> float:
+    """Final candidate score used by inference and screening (0.7 / 0.3)."""
+    return 0.7 * patch_score + 0.3 * unet_score

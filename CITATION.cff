@@ -1,0 +1,33 @@
+cff-version: 1.2.0
+message: "If you use this software or its evaluation harness, cite it as below."
+title: "Earthmark: open LiDAR candidate detector for ancestral earthworks in the US Southwest"
+abstract: >-
+  Earthmark is an open, reproducible pipeline that converts public 1 m USGS 3DEP
+  terrain into bare-earth derivatives, screens them with a label-efficient patch
+  classifier and context U-Net, and packages candidate locations for desk review.
+  The Arizona pilot is a negative result: held-out detection AP is 0.00287 on four
+  weak labels, with 157 false positives and no field confirmation. It is a candidate
+  detector, not an archaeological authority.
+type: software
+authors:
+  - name: "Earthmark contributors"
+version: "0.1.0"
+date-released: "2026-11-24"
+license: "Apache-2.0"
+keywords:
+  - lidar
+  - archaeology
+  - remote sensing
+  - earthworks
+  - Arizona
+  - machine learning
+  - open science
+references:
+  - type: article
+    title: "AI-assisted discovery of Nazca geoglyphs"
+    authors:
+      - family-names: "Sakai"
+        given-names: "Masato"
+    year: 2024
+    doi: "10.1073/pnas.2407652121"
+    notes: "Closest prior work; 303 field-confirmed geoglyphs. No parity is claimed."

@@ -1,0 +1,175 @@
+{% extends "base.html" %}
+{% block title %}Methods — {{ site.name }}{% endblock %}
+{% block description %}Earthmark pipeline: USGS 3DEP terrain derivatives, a patch classifier and context U-Net, coarse-to-fine screening, and desk verification. Evaluation metrics, pre-registered gates, and model-card limits.{% endblock %}
+{% block content %}
+
+<div class="shell">
+  <header class="page-head">
+    <p class="kicker">Pipeline · model · gates</p>
+    <h1>Methods</h1>
+    <p class="standfirst">
+      One code path serves every region: public 1 m DEM tiles, terrain derivatives, a
+      label-efficient patch classifier, a context U-Net, coarse-to-fine screening, and ranked
+      desk review. This page reports what the current run actually contains, including what it
+      does not.
+    </p>
+  </header>
+
+  <section aria-labelledby="pipeline-title">
+    <h2 id="pipeline-title">Pipeline</h2>
+    <ol class="flowline" aria-label="Pipeline stages in order">
+      <li>3DEP DEM</li>
+      <li>Terrain stack</li>
+      <li>Patch classifier</li>
+      <li>Context U-Net</li>
+      <li>Ranked candidates</li>
+      <li>Desk verification</li>
+      <li>Review gate</li>
+    </ol>
+
+    <div class="table-scroll">
+      <table class="data-table pipeline-table">
+        <caption>Stage-by-stage operations and fixed parameters</caption>
+        <thead>
+          <tr>
+            <th scope="col" class="col-stage">Stage</th>
+            <th scope="col">Operation</th>
+            <th scope="col">Parameters and output</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row" class="col-stage">01</th>
+            <td>Ingest</td>
+            <td>Clip the USGS 3DEP 1 m DEM COG per AOI with a 200 m buffer. Record project, CRS, resolution, nodata, and valid-data percent in the manifest.</td>
+          </tr>
+          <tr>
+            <th scope="row" class="col-stage">02</th>
+            <td>Terrain stack</td>
+            <td>Local relief model (10 m Gaussian difference, clipped to ±3 m), hillshade at 315° and 45°, and slope in degrees. The model stack is <code>[LRM, hillshade, slope]</code> normalized per AOI; nodata is −9999.</td>
+          </tr>
+          <tr>
+            <th scope="row" class="col-stage">03</th>
+            <td>Patch classifier</td>
+            <td>112 × 112 px crops at 1 m, three channels. Ten random positive crops per annotated feature and 25 local negatives from a 50–300 m ring. ImageNet-pretrained ResNet-18, BCE loss, 10 epochs.</td>
+          </tr>
+          <tr>
+            <th scope="row" class="col-stage">04</th>
+            <td>Context U-Net</td>
+            <td>512 m chips at 1 m with a Gaussian heatmap target. EfficientNet-B0 encoder; <code>0.5 × BCE + 0.5 × Dice</code>; early stopping on validation AP.</td>
+          </tr>
+          <tr>
+            <th scope="row" class="col-stage">05</th>
+            <td>Fusion and ranking</td>
+            <td>Final score is <code>0.7 × patch + 0.3 × U-Net</code>; both must clear low thresholds. Connected components of at least two cells on the 5 m probability grid become candidates. Rank I is the top 10% by score, II the next 30%, III the rest.</td>
+          </tr>
+          <tr>
+            <th scope="row" class="col-stage">06</th>
+            <td>Screening</td>
+            <td>Coarse-to-fine: 50 m stride first, 5 m only within a 250 m buffer of coarse candidates. NMS at 20 m deduplicates across tile boundaries. A 5 m stride is never run statewide.</td>
+          </tr>
+          <tr>
+            <th scope="row" class="col-stage">07</th>
+            <td>Desk verification</td>
+            <td>Render satellite, hillshade 315° and 45°, LRM, slope, model overlay, patch probability, and U-Net mask at one extent. Store context JSON, scores, rank, data sources, and analyst notes.</td>
+          </tr>
+          <tr>
+            <th scope="row" class="col-stage">08</th>
+            <td>Release</td>
+            <td>Generate the public build with restricted coordinates redacted. New-site publication requires L3 review plus SHPO and tribal consultation; field verification is out of scope.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section aria-labelledby="evaluation-title">
+    <h2 id="evaluation-title">Evaluation</h2>
+    {% if metrics.available %}
+    <p class="source-line">Run file: <code>{{ metrics.source_label }}</code></p>
+    <table class="data-table">
+      <caption>Metrics present in this run file</caption>
+      <thead><tr><th scope="col">Metric</th><th scope="col">Value</th></tr></thead>
+      <tbody>
+        {% for label, value in metrics.rows %}
+        <tr><th scope="row">{{ label }}</th><td class="num">{{ value }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+
+    {% if metrics.per_fold %}
+    <table class="data-table">
+      <caption>Per-fold summary</caption>
+      <thead><tr><th scope="col">Fold</th><th scope="col">Metrics</th></tr></thead>
+      <tbody>
+        {% for fold, summary in metrics.per_fold %}
+        <tr><th scope="row">{{ fold }}</th><td>{{ summary }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+
+    {% if metrics.pr_curve %}
+    <figure class="plot">
+      <img src="{{ root }}{{ metrics.pr_curve }}" alt="Precision-recall curve for the held-out evaluation fold" width="800" height="600" loading="lazy" decoding="async">
+      <figcaption>Precision-recall curve, held-out fold.</figcaption>
+    </figure>
+    {% endif %}
+
+    <div class="note-block">
+      <h3>What this run does not report</h3>
+      <ul>
+        {% for note in metrics.notes %}<li>{{ note }}</li>{% endfor %}
+      </ul>
+    </div>
+    {% else %}
+    <p class="notice">{{ metrics.source_label }}</p>
+    {% endif %}
+  </section>
+
+  <section aria-labelledby="gates-title">
+    <h2 id="gates-title">Pilot gates</h2>
+    <p>
+      Gates are fixed before evaluation, selected on the validation fold, and evaluated once on
+      the test fold. If a gate fails, the response is hard-negative mining and retraining, not a
+      lower threshold. The final column reports only what is present in this run file.
+    </p>
+    <table class="data-table gates-table">
+      <caption>Pre-registered gates, targets, and values present in this run</caption>
+      <thead>
+        <tr><th scope="col">Gate</th><th scope="col">Target</th><th scope="col">This run</th></tr>
+      </thead>
+      <tbody>
+        {% for gate, target, result in metrics.gates %}
+        <tr>
+          <th scope="row">{{ gate }}</th>
+          <td>{{ target }}</td>
+          <td class="num{% if result == 'not reported' %} pending{% endif %}">{{ result }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <p class="table-foot">
+      Screening efficiency is reported as candidates per desk-verified finding, directly
+      comparable with the Nazca survey's approximately 36:1 ratio. A low ratio is better.
+    </p>
+  </section>
+
+  <section aria-labelledby="model-card-title">
+    <h2 id="model-card-title">Model card summary</h2>
+    <table class="record record--page">
+      <caption class="sr-only">Model card summary</caption>
+      <tbody>
+        <tr><th scope="row">Task</th><td>Binary candidate detection on 1 m terrain derivatives</td></tr>
+        <tr><th scope="row">Input</th><td>LRM (10 m), hillshade 315°, slope; 112 px patches and 512 m context chips</td></tr>
+        <tr><th scope="row">Data</th><td>USGS 3DEP 1 m DEM; 0.5 m QL1 lidar where available</td></tr>
+        <tr><th scope="row">Labels</th><td>Manual structure points where available; weak site centres otherwise</td></tr>
+        <tr><th scope="row">Intended use</th><td>Ranking candidates for human desk review; never autonomous identification</td></tr>
+        <tr><th scope="row">Known limits</th><td>1 m resolution; structures below roughly 5 m out of scope; transfer outside Arizona untested</td></tr>
+        <tr><th scope="row">Sensitive data</th><td>Exact locations of restricted candidates withheld until review</td></tr>
+        <tr><th scope="row">Field evidence</th><td>None. Desk verification only; no field-confirmed feature in this release</td></tr>
+      </tbody>
+    </table>
+  </section>
+</div>
+{% endblock %}

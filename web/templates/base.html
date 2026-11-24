@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {% if private %}<meta name="robots" content="noindex,nofollow">{% endif %}
+  <title>{% block title %}{{ site.name }}{% endblock %}</title>
+  <meta name="description" content="{% block description %}{{ site.description }}{% endblock %}">
+  <link rel="stylesheet" href="{{ root }}static/style.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="masthead">
+  <div class="shell masthead-inner">
+    <div class="masthead-brand">
+      <a class="wordmark" href="{{ root }}index.html">{{ site.name }}</a>
+      <p class="tagline">{{ site.description }}</p>
+    </div>
+    <nav aria-label="Main">
+      {% for page in pages %}
+      <a href="{{ root }}{{ page.href }}"{% if page.href == current %} aria-current="page"{% endif %}>{{ page.title }}</a>
+      {% endfor %}
+    </nav>
+  </div>
+</header>
+
+{% if private %}
+<div class="private-banner" role="alert">
+  PRIVATE REVIEW BUILD — restricted coordinates and reviewer notes. Never deploy.
+</div>
+{% endif %}
+
+<main id="main">
+{% block content %}{% endblock %}
+</main>
+
+<footer class="colophon">
+  <div class="shell">
+    <p class="colophon-line">
+      <strong>{{ site.name }}</strong> — candidate atlas for public lidar terrain.
+      Generated {{ generated }}. Desk verification only; no field confirmation.
+    </p>
+    <p>Imagery: {{ site.attribution }} (public domain). No trackers, external fonts, or third-party scripts.</p>
+  </div>
+</footer>
+
+{% block scripts %}{% endblock %}
+</body>
+</html>
