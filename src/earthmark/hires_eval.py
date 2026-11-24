@@ -363,6 +363,7 @@ def city_evaluation(
     data_root: Path,
     device: str | None = None,
     unet_window_px: int = 1024,
+    stride_m: float = 128.0,
 ) -> dict[str, object]:
     """Screen city test AOIs with authoritative known-site masking."""
     thresholds = read_thresholds(run_dir)
@@ -387,7 +388,7 @@ def city_evaluation(
             data_root=data_root,
             resolution=1.0,
             thresholds=thresholds,
-            stride_m=128.0,
+            stride_m=stride_m,
             device=device,
             unet_window_px=unet_window_px,
         )

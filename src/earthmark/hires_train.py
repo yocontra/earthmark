@@ -106,7 +106,7 @@ async def train_hires(
         data_root=Path(cfg.data_root),
         labels_gpkg=labels_gpkg,
         device=device,
-        stride_m=2.0,
+        stride_m=128.0,
     )
     manifest = {
         "created_at": datetime.now(UTC).isoformat(),
@@ -185,7 +185,7 @@ async def select_thresholds(
     data_root: Path,
     labels_gpkg: Path,
     device: str | None = None,
-    stride_m: float = 2.0,
+    stride_m: float = 128.0,
 ) -> Thresholds:
     """Grid-search mask/score thresholds on fold 1; density <= 1/km2."""
     references = _validation_references(labels_gpkg)
