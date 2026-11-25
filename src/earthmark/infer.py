@@ -897,7 +897,7 @@ def segment_components(
     device: torch.device | str | None = None,
 ) -> list[Candidate]:
     """Threshold, morphologically merge, vectorize, and score mask components."""
-    from .hires import Thresholds  # noqa: PLC0415 - avoid a module-level cycle
+    from .hires import COMPONENT_MAX_AREA_M2, Thresholds  # noqa: PLC0415 - avoid a module-level cycle
 
     if not isinstance(thresholds, Thresholds):
         msg = "thresholds must be a Thresholds instance"
@@ -910,12 +910,13 @@ def segment_components(
     merged = ndimage.binary_closing(binary, structure=structure)
     labels, count = ndimage.label(merged, structure=np.ones((3, 3), dtype=bool))
     min_cells = max(1, round(COMPONENT_MIN_AREA_M2 / (resolution_m * resolution_m)))
+    max_cells = max(min_cells + 1, round(COMPONENT_MAX_AREA_M2 / (resolution_m * resolution_m)))
     transformer = Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
     rated: list[tuple[float, Candidate]] = []
     for label_id in range(1, count + 1):
         component = labels == label_id
         cells = int(component.sum())
-        if cells < min_cells:
+        if cells < min_cells or cells > max_cells:
             continue
         unet_score = float(probability[component].mean())
         shapes = list(

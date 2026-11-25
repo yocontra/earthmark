@@ -208,10 +208,33 @@ async def select_thresholds(
     device_obj = resolve_device(device)
     from .infer import _checkpoint_config  # noqa: PLC0415
 
+    patch_config = _checkpoint_config(patch_ckpt).get("patch", {})
     unet_section = _checkpoint_config(unet_ckpt).get("unet", {})
     unet_size = int(unet_section.get("size", 1024)) if isinstance(unet_section, dict) else 1024
-    patch_model = load_patch(patch_ckpt, device_obj)
-    unet_model = load_unet(unet_ckpt, device_obj)
+    from .infer import _checkpoint_channels  # noqa: PLC0415
+
+    patch_encoder = (
+        str(patch_config.get("encoder", "resnet18"))
+        if isinstance(patch_config, dict)
+        else "resnet18"
+    )
+    unet_encoder = (
+        str(unet_section.get("encoder", "efficientnet-b0"))
+        if isinstance(unet_section, dict)
+        else "efficientnet-b0"
+    )
+    patch_model = load_patch(
+        patch_ckpt,
+        device_obj,
+        encoder=patch_encoder,
+        in_channels=_checkpoint_channels(patch_ckpt, fallback=6),
+    )
+    unet_model = load_unet(
+        unet_ckpt,
+        device_obj,
+        encoder=unet_encoder,
+        in_channels=_checkpoint_channels(unet_ckpt, fallback=6),
+    )
     validation_aois = [name for name, aoi in cfg.aois.items() if aoi.role == "validation"]
     if not validation_aois:
         msg = "no validation AOIs configured"

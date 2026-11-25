@@ -365,7 +365,7 @@ def city_evaluation(
     data_root: Path,
     device: str | None = None,
     unet_window_px: int = 1024,
-    stride_m: float = 128.0,
+    stride_m: float = 512.0,
 ) -> dict[str, object]:
     """Screen city test AOIs with authoritative known-site masking."""
     thresholds = read_thresholds(run_dir)
@@ -508,7 +508,7 @@ def negative_evaluation(
             data_root=data_root,
             resolution=1.0,
             thresholds=thresholds,
-            stride_m=128.0,
+            stride_m=512.0,
             device=device,
         )
         total_candidates += len(entry.candidates)

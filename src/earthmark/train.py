@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Final, cast
 
 import albumentations
-import cv2
 import numpy as np
 import segmentation_models_pytorch as smp
 import torch
@@ -250,26 +249,11 @@ def _patch_transform(*, size: int, augment: bool, seed: int) -> albumentations.C
 def _chip_transform(*, size: int, augment: bool, seed: int) -> albumentations.Compose:
     crop: albumentations.BasicTransform
     if augment:
-        crop = albumentations.RandomCrop(
-            height=size,
-            width=size,
-            pad_if_needed=True,
-            pad_position="random",
-            border_mode=cv2.BORDER_REFLECT_101,
-            fill=0.0,
-            fill_mask=0.0,
-            p=1.0,
+        crop = albumentations.RandomResizedCrop(
+            size=(size, size), scale=(0.7, 1.0), ratio=(0.9, 1.1), p=1.0
         )
     else:
-        crop = albumentations.CenterCrop(
-            height=size,
-            width=size,
-            pad_if_needed=True,
-            border_mode=cv2.BORDER_REFLECT_101,
-            fill=0.0,
-            fill_mask=0.0,
-            p=1.0,
-        )
+        crop = albumentations.Resize(height=size, width=size, p=1.0)
     transforms: list[albumentations.BasicTransform | albumentations.BaseCompose] = [crop]
     if augment:
         transforms.extend(
@@ -661,6 +645,13 @@ def _dice_score(probabilities: np.ndarray, targets: np.ndarray) -> float:
 def _unet_criterion(
     cfg: TrainConfig, bce: nn.Module, dice_loss: nn.Module
 ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    if cfg.unet.loss == "dice":
+
+        def dice_criterion(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+            return dice_loss(logits, targets)
+
+        return dice_criterion
+
     if cfg.unet.loss == "bce_dice_lovasz":
         lovasz = smp.losses.LovaszLoss(mode="binary", from_logits=True)
 

@@ -15,10 +15,10 @@ unet:
   encoder: efficientnet-b0
   batch_size: 4
   epochs: 20
-  lr: 0.0001
+  lr: 0.0005
   weight_decay: 0.0001
   patience: 5
-  pos_weight: 10
+  pos_weight: 1000
   loss: bce_dice_lovasz
   sigma_manual: 3.0
   sigma_weak: 10.0

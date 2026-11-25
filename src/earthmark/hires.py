@@ -85,6 +85,7 @@ CHIP_STRIDE_PX: Final[int] = 256
 CHIP_FOLD_BUFFER_M: Final[float] = 520.0
 COMPONENT_MIN_AREA_M2: Final[float] = 5.0
 COMPONENT_MERGE_M: Final[float] = 5.0
+COMPONENT_MAX_AREA_M2: Final[float] = 5000.0
 PATCH_WEIGHT: Final[float] = 0.6
 UNET_WEIGHT: Final[float] = 0.4
 BOUNDARY_DENSIFY_M: Final[float] = 0.5
