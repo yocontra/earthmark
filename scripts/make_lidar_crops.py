@@ -42,7 +42,7 @@ def _dem(meta: dict[str, object], size: int) -> tuple[np.ndarray, str]:
             "f": "image",
         }
     )
-    request = urllib.request.Request(
+    request = urllib.request.Request(  # noqa: S310
         f"{SERVICE}?{query}", headers={"User-Agent": USER_AGENT}
     )
     data = urllib.request.urlopen(request, timeout=180).read()  # noqa: S310

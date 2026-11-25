@@ -123,7 +123,8 @@ def ingest(  # noqa: PLR0912 - flat filter list
             )
             if vertex_count > MAX_VERTICES:
                 continue
-            props = feature.get("properties", {}) if isinstance(feature.get("properties"), dict) else {}
+            raw_props = feature.get("properties", {})
+            props = raw_props if isinstance(raw_props, dict) else {}
             rows.append(
                 {
                     "feature_id": f"{stem}-{feature.get('id', index)}",
