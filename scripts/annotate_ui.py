@@ -493,7 +493,8 @@ function closeDrawing(){const pts=drawing.filter((p,i)=>i===0||Math.hypot(p[0]-d
 let saveTimer=null;function scheduleSave(){clearTimeout(saveTimer);saveTimer=setTimeout(save,350);}
 async function save(){if(!task)return;const r=await fetch(`/api/labels/${encodeURIComponent(task.crop)}`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({polygons:human,notes:document.getElementById('notes').value,suppress_ai:suppressAI,suppressed_ai:suppressedAI})});if(r.ok){task.human.polygons=JSON.parse(JSON.stringify(human));task.human.suppress_ai=suppressAI;task.human.suppressed_ai=suppressedAI.slice();task.labeled=human.length>0;document.getElementById('progress').textContent=`${tasks.filter(t=>t.labeled).length}/${tasks.length}`;}}
 async function go(d){await save();loadTask(idx+d);}
-document.getElementById('tool-polygon').onclick=()=>setTool('polygon');document.getElementById('tool-select').onclick=()=>setTool('select');document.getElementById('tool-delete').onclick=()=>setTool('delete');
+function deleteSelection(){if(selected<0)return;snapshot();if(selectedVertex>=0){human[selected].splice(selectedVertex,1);if(human[selected].length<MIN_POINTS)human.splice(selected,1);}else{const removed=human[selected];human.splice(selected,1);suppressOverlapping(removed);}selected=-1;selectedVertex=-1;draw();renderLists();save();}
+document.getElementById('tool-polygon').onclick=()=>setTool('polygon');document.getElementById('tool-select').onclick=()=>setTool('select');document.getElementById('trash').onclick=deleteSelection;
 document.getElementById('undo').onclick=undo;document.getElementById('redo').onclick=redo;
 document.getElementById('accept-all').onclick=acceptAllAI;document.getElementById('save').onclick=save;
 document.getElementById('next').onclick=()=>go(1);document.getElementById('prev').onclick=()=>go(-1);
@@ -522,7 +523,7 @@ window.addEventListener('keydown',ev=>{if(ev.target.tagName==='TEXTAREA'||ev.tar
  if(ev.key==='Enter'&&tool==='polygon')closeDrawing();
  if(ev.key==='Escape'){drawing=[];selected=-1;selectedVertex=-1;setTool('select');}
  if(ev.key==='Backspace'&&tool==='polygon'){drawing.pop();draw();}
- if(ev.key==='Delete'||ev.key==='Backspace'){if(selected>=0){snapshot();if(selectedVertex>=0){human[selected].splice(selectedVertex,1);if(human[selected].length<MIN_POINTS)human.splice(selected,1);}else{const removed=human[selected];human.splice(selected,1);suppressOverlapping(removed);}selected=-1;selectedVertex=-1;draw();renderLists();save();}}
+ if(ev.key==='Delete'||ev.key==='Backspace'){deleteSelection();}
  if(ev.key==='c'||ev.key==='C'){if(ai.length){const pts=ai.flatMap(p=>p.points);centerOn(centroid(pts));}}
  if(ev.key==='A'&&ev.shiftKey)acceptAllAI();if((ev.ctrlKey||ev.metaKey)&&(ev.key==='s'||ev.key==='S')){ev.preventDefault();save();}if(ev.key==='n'||ev.key==='N')go(1);if(ev.key==='p'||ev.key==='P')go(-1);});
 window.addEventListener('resize',size);size();
