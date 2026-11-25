@@ -166,6 +166,8 @@ def infer_aoi_candidates(
 
     patch_config = _checkpoint_config(patch_ckpt).get("patch", {})
     unet_config = _checkpoint_config(unet_ckpt).get("unet", {})
+    if isinstance(unet_config, dict) and unet_config.get("size"):
+        unet_window_px = int(unet_config["size"])
     patch_encoder = (
         str(patch_config.get("encoder", "resnet18"))
         if isinstance(patch_config, dict)
@@ -545,7 +547,7 @@ def _site_key(feature_id: str, frame: gpd.GeoDataFrame) -> str:
     return str(rows.iloc[0]) if len(rows) else feature_id
 
 
-def heldout_evaluation(  # noqa: PLR0912 - flat gate checklist
+def heldout_evaluation(
     cfg: RegionConfig,
     run_dir: Path,
     *,
@@ -559,12 +561,7 @@ def heldout_evaluation(  # noqa: PLR0912 - flat gate checklist
         msg = f"heldout labels not found: {labels}"
         raise EvalGateError(msg)
     frame = _load_frame(labels)
-    if len(frame) < HELDOUT_MIN_FEATURES or frame["site_id"].nunique() < HELDOUT_MIN_SITES:
-        msg = (
-            f"heldout has {len(frame)} features / {frame['site_id'].nunique()} sites; "
-            f"minimum {HELDOUT_MIN_FEATURES}/{HELDOUT_MIN_SITES}"
-        )
-        raise EvalGateError(msg)
+    pilot = len(frame) < HELDOUT_MIN_FEATURES or frame["site_id"].nunique() < HELDOUT_MIN_SITES
     # Heldout AOIs are the configured AOIs whose role is heldout; each must
     # contain only heldout features.
     held_aois = [name for name, aoi in cfg.aois.items() if aoi.role == "heldout"]
@@ -591,7 +588,7 @@ def heldout_evaluation(  # noqa: PLR0912 - flat gate checklist
             data_root=data_root,
             resolution=1.0,
             thresholds=thresholds,
-            stride_m=128.0,
+            stride_m=512.0,
             device=device,
         )
         candidates.extend(entry.candidates)
@@ -648,6 +645,7 @@ def heldout_evaluation(  # noqa: PLR0912 - flat gate checklist
         "created_at": datetime.now(UTC).isoformat(),
         "features": len(frame),
         "sites": len(site_totals),
+        "pilot": pilot,
         "matched_features": len(matches),
         "site_recall": site_recall,
         "site_recall_ci95": [
@@ -659,7 +657,8 @@ def heldout_evaluation(  # noqa: PLR0912 - flat gate checklist
         "area_km2": area,
         "fp_per_km2": fp_density,
         "passes": bool(
-            site_recall >= HELDOUT_MIN_SITE_RECALL
+            not pilot
+            and site_recall >= HELDOUT_MIN_SITE_RECALL
             and fp_density <= HELDOUT_MAX_FP_PER_KM2
             and bbox_pass >= HELDOUT_BBOX_PASS_FRACTION
         ),
@@ -720,7 +719,7 @@ async def cross_region_evaluation(
                 data_root=data_root,
                 resolution=cfg.resolution_m,
                 thresholds=thresholds,
-                stride_m=128.0,
+                stride_m=512.0,
             )
             candidates.extend(entry.candidates)
             area += entry.area_km2

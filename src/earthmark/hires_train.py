@@ -26,6 +26,7 @@ from .config import RegionConfig, TrainConfig
 from .hires import (
     Thresholds,
     aoi_area_km2,
+    aoi_bbox,
     bbox_metrics,
     metric_crs_for,
     read_thresholds,
@@ -205,39 +206,42 @@ async def select_thresholds(
         return thresholds
     patch_ckpt, unet_ckpt = _checkpoints(run_dir)
     device_obj = resolve_device(device)
+    from .infer import _checkpoint_config  # noqa: PLC0415
+
+    unet_section = _checkpoint_config(unet_ckpt).get("unet", {})
+    unet_size = int(unet_section.get("size", 1024)) if isinstance(unet_section, dict) else 1024
     patch_model = load_patch(patch_ckpt, device_obj)
     unet_model = load_unet(unet_ckpt, device_obj)
     validation_aois = [name for name, aoi in cfg.aois.items() if aoi.role == "validation"]
     if not validation_aois:
         msg = "no validation AOIs configured"
         raise TrainGateError(msg)
-    stacks = []
-    probability = None
-    transform = None
-    crs = None
-    resolution = 1.0
-    for aoi in validation_aois:
-        path = data_root / "derived" / aoi / "stack_az315.tif"
-        if not path.exists():
-            path = data_root / "derived" / aoi / "stack.tif"
-        stack, aoi_transform, aoi_crs, resolution = read_stack(path)
-        if probability is None:
-            probability = predict_unet_aoi(
-                unet_model,
-                [stack],
-                device=device_obj,
-                stride_m=stride_m,
-                resolution_m=resolution,
-                flip=True,
-            )
-            transform = aoi_transform
-            crs = aoi_crs
-            stacks.append(stack)
-    assert probability is not None
-    assert transform is not None
-    assert crs is not None
+    aoi = validation_aois[0]
+    path = data_root / "derived" / aoi / "stack_az315.tif"
+    if not path.exists():
+        path = data_root / "derived" / aoi / "stack.tif"
+    stack, transform, crs, resolution = read_stack(path)
+    probability = predict_unet_aoi(
+        unet_model,
+        [stack],
+        device=device_obj,
+        window_px=unet_size,
+        stride_m=stride_m,
+        resolution_m=resolution,
+        flip=True,
+    )
+    bbox = aoi_bbox(cfg, aoi)
+    references = {
+        name: geometry
+        for name, geometry in references.items()
+        if bbox[0] <= geometry.representative_point().x <= bbox[2]
+        and bbox[1] <= geometry.representative_point().y <= bbox[3]
+    }
+    if not references:
+        msg = f"no validation polygons inside {aoi}"
+        raise TrainGateError(msg)
     best: tuple[float, Thresholds] | None = None
-    area = sum(aoi_area_km2(cfg, aoi) for aoi in validation_aois)
+    area = aoi_area_km2(cfg, aoi)
     metric_crs = metric_crs_for(cfg, -111.0, 34.0)
     for mask in MASK_THRESHOLDS:
         for score in SCORE_THRESHOLDS:
@@ -257,7 +261,7 @@ async def select_thresholds(
                 resolution_m=resolution,
                 thresholds=thresholds,
                 patch_model=patch_model,
-                stack=stacks[0],
+                stack=stack,
                 device=device_obj,
             )
             density = len(candidates) / area if area > 0 else float("inf")

@@ -276,6 +276,7 @@ async def hires_patches(
     negative_per_feature: Annotated[int, typer.Option()] = 40,
     out: Annotated[Path, typer.Option()] = Path("data_hires/patches"),
     labels: Annotated[Path, typer.Option()] = Path("data_hires/labels/az_hires.gpkg"),
+    roles: Annotated[str, typer.Option(help="Comma-separated AOI roles")] = "",
 ) -> None:
     """Build azimuth-aware 112 m polygon patches."""
     from .hires_chips import build_hires_patches
@@ -289,6 +290,7 @@ async def hires_patches(
         size=size,
         positive_per_feature=positive_per_feature,
         negative_per_feature=negative_per_feature,
+        roles=tuple(role.strip() for role in roles.split(",") if role.strip()),
     )
     console.print(
         f"[green]patches[/green] +{stats.positive_patches} -{stats.negative_patches} "
@@ -304,6 +306,7 @@ async def hires_chips(
     stride: Annotated[int, typer.Option()] = 256,
     out: Annotated[Path, typer.Option()] = Path("data_hires/chips"),
     labels: Annotated[Path, typer.Option()] = Path("data_hires/labels/az_hires.gpkg"),
+    roles: Annotated[str, typer.Option(help="Comma-separated AOI roles")] = "",
 ) -> None:
     """Build 512 m chips with binary polygon masks and 520 m fold isolation."""
     from .hires_chips import build_hires_chips
@@ -316,6 +319,7 @@ async def hires_chips(
         out_dir=out,
         size=size,
         stride=stride,
+        roles=tuple(role.strip() for role in roles.split(",") if role.strip()),
     )
     console.print(
         f"[green]chips[/green] +{stats.positive_chips} -{stats.negative_chips}"

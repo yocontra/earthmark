@@ -1,229 +1,568 @@
 region: az_hires
 name: Arizona hi-res
 state: ARIZONA
-bounds: [-114.82, 31.33, -109.04, 37.00]
+bounds:
+- -114.82
+- 31.33
+- -109.04
+- 37.0
 resolution_m: 0.5
 data_root: data_hires
 metric_crs: EPSG:32612
 source: 3dep
 aois:
   circlestone:
-    center: [33.4775, -111.1343]
+    center:
+    - 33.4775
+    - -111.1343
     buffer_m: 1200
     role: sample
     sensitivity: public
     project: AZ_NorthCentral_B23
   cane_spring:
-    center: [33.546686, -111.049225]
+    center:
+    - 33.546686
+    - -111.049225
     buffer_m: 1200
     role: sample
     sensitivity: public
     project: AZ_NorthCentral_B23
   queen_valley:
-    center: [33.3065353, -111.2730014]
+    center:
+    - 33.3065353
+    - -111.2730014
     buffer_m: 1200
     role: sample
     sensitivity: restricted
     project: AZ_MaricopaPinal_2020_B20
   perry_mesa:
-    bbox: [-112.035861, 34.191017, -112.014139, 34.208983]
+    bbox:
+    - -112.035861
+    - 34.191017
+    - -112.014139
+    - 34.208983
     role: train
     sensitivity: public
   wupatki:
-    bbox: [-111.496041, 35.541017, -111.473959, 35.558983]
+    bbox:
+    - -111.496041
+    - 35.541017
+    - -111.473959
+    - 35.558983
     role: train
     sensitivity: public
   pueblo_grande:
-    bbox: [-111.990766, 33.441017, -111.969234, 33.458983]
+    bbox:
+    - -111.990766
+    - 33.441017
+    - -111.969234
+    - 33.458983
     role: train
     sensitivity: public
   sears_kay:
-    bbox: [-111.860823, 33.891017, -111.839177, 33.908983]
+    bbox:
+    - -111.860823
+    - 33.891017
+    - -111.839177
+    - 33.908983
     role: train
     sensitivity: public
   mercer:
-    bbox: [-111.710836, 33.991017, -111.689164, 34.008983]
+    bbox:
+    - -111.710836
+    - 33.991017
+    - -111.689164
+    - 34.008983
     role: train
     sensitivity: public
   gila_basin:
-    bbox: [-110.83076, 33.391017, -110.80924, 33.408983]
+    bbox:
+    - -110.83076
+    - 33.391017
+    - -110.80924
+    - 33.408983
     role: train
     sensitivity: public
   flagstaff:
-    bbox: [-111.515993, 35.191017, -111.494007, 35.208983]
+    bbox:
+    - -111.515993
+    - 35.191017
+    - -111.494007
+    - 35.208983
     role: validation
     sensitivity: public
   phx_downtown:
-    bbox: [-112.09, 33.43, -112.05, 33.46]
+    bbox:
+    - -112.09
+    - 33.43
+    - -112.05
+    - 33.46
     role: city_test
     sensitivity: public
   tucson_downtown:
-    bbox: [-110.99, 32.21, -110.95, 32.24]
+    bbox:
+    - -110.99
+    - 32.21
+    - -110.95
+    - 32.24
     role: city_test
     sensitivity: public
   mesa_urban:
-    bbox: [-111.85, 33.40, -111.80, 33.44]
+    bbox:
+    - -111.85
+    - 33.4
+    - -111.8
+    - 33.44
     role: city_test
     sensitivity: public
   flag_urban:
-    bbox: [-111.66, 35.19, -111.63, 35.22]
+    bbox:
+    - -111.66
+    - 35.19
+    - -111.63
+    - 35.22
     role: city_test
     sensitivity: public
   neg_lava_west:
-    bbox: [-111.70, 35.55, -111.625, 35.65]
+    bbox:
+    - -111.7
+    - 35.55
+    - -111.625
+    - 35.65
     role: train_negative
     sensitivity: public
   neg_lava_east:
-    bbox: [-111.625, 35.55, -111.55, 35.65]
+    bbox:
+    - -111.598548
+    - 35.591017
+    - -111.576452
+    - 35.608983
     role: negative_control
     sensitivity: public
   neg_ag_west:
-    bbox: [-114.70, 32.65, -114.60, 32.80]
+    bbox:
+    - -114.7
+    - 32.65
+    - -114.6
+    - 32.8
     role: train_negative
     sensitivity: public
   neg_ag_east:
-    bbox: [-114.60, 32.65, -114.50, 32.80]
+    bbox:
+    - -114.560678
+    - 32.716017
+    - -114.539322
+    - 32.733983
     role: negative_control
     sensitivity: public
   neg_forest_west:
-    bbox: [-112.30, 36.40, -112.20, 36.60]
+    bbox:
+    - -112.3
+    - 36.4
+    - -112.2
+    - 36.6
     role: train_negative
     sensitivity: public
   neg_forest_east:
-    bbox: [-112.20, 36.40, -112.10, 36.60]
+    bbox:
+    - -112.161175
+    - 36.491017
+    - -112.138825
+    - 36.508983
     role: negative_control
     sensitivity: public
   neg_mining:
-    bbox: [-109.78, 33.03, -109.68, 33.13]
+    bbox:
+    - -109.740721
+    - 33.071017
+    - -109.719279
+    - 33.088983
     role: negative_control
     sensitivity: public
   neg_golf_reservoir:
-    bbox: [-112.32, 33.83, -112.24, 33.91]
+    bbox:
+    - -112.290819
+    - 33.861017
+    - -112.269181
+    - 33.878983
     role: negative_control
     sensitivity: public
   neg_modern_earthworks:
-    bbox: [-112.40, 33.30, -112.32, 33.38]
+    bbox:
+    - -112.370753
+    - 33.331017
+    - -112.349247
+    - 33.348983
     role: negative_control
     sensitivity: public
   neg_military:
-    bbox: [-112.50, 32.50, -112.40, 32.60]
+    bbox:
+    - -112.460657
+    - 32.541017
+    - -112.439343
+    - 32.558983
     role: negative_control
     sensitivity: public
   neg_grassland:
-    bbox: [-110.75, 31.60, -110.65, 31.70]
+    bbox:
+    - -110.710553
+    - 31.641017
+    - -110.689447
+    - 31.658983
     role: negative_control
     sensitivity: public
   phx_train_neg:
-    bbox: [-112.15, 33.35, -112.10, 33.40]
+    bbox:
+    - -112.15
+    - 33.35
+    - -112.1
+    - 33.4
     role: train_negative
     sensitivity: public
   tucson_train_neg:
-    bbox: [-111.05, 32.16, -111.00, 32.20]
+    bbox:
+    - -111.05
+    - 32.16
+    - -111.0
+    - 32.2
     role: train_negative
     sensitivity: public
   heldout_01:
-    bbox: [-114.59805, 35.111835, -114.576085, 35.129802]
+    bbox:
+    - -114.59805
+    - 35.111835
+    - -114.576085
+    - 35.129802
     role: heldout
     sensitivity: public
   heldout_02:
-    bbox: [-112.080271, 35.417815, -112.058222, 35.435781]
+    bbox:
+    - -112.080271
+    - 35.417815
+    - -112.058222
+    - 35.435781
     role: heldout
     sensitivity: public
   heldout_03:
-    bbox: [-112.84762, 31.920533, -112.826451, 31.938499]
+    bbox:
+    - -112.84762
+    - 31.920533
+    - -112.826451
+    - 31.938499
     role: heldout
     sensitivity: public
   heldout_04:
-    bbox: [-110.988769, 32.205786, -110.967533, 32.223752]
+    bbox:
+    - -110.988769
+    - 32.205786
+    - -110.967533
+    - 32.223752
     role: heldout
     sensitivity: public
   heldout_05:
-    bbox: [-109.486226, 32.884392, -109.464829, 32.902358]
+    bbox:
+    - -109.486226
+    - 32.884392
+    - -109.464829
+    - 32.902358
     role: heldout
     sensitivity: public
   heldout_06:
-    bbox: [-111.056, 31.602928, -111.034904, 31.620895]
+    bbox:
+    - -111.056
+    - 31.602928
+    - -111.034904
+    - 31.620895
     role: heldout
     sensitivity: public
   heldout_07:
-    bbox: [-110.180212, 35.803331, -110.158057, 35.821297]
+    bbox:
+    - -110.180212
+    - 35.803331
+    - -110.158057
+    - 35.821297
     role: heldout
     sensitivity: public
   heldout_08:
-    bbox: [-110.888535, 32.252415, -110.867289, 32.270381]
+    bbox:
+    - -110.888535
+    - 32.252415
+    - -110.867289
+    - 32.270381
     role: heldout
     sensitivity: public
   heldout_09:
-    bbox: [-112.242628, 34.503091, -112.220824, 34.521057]
+    bbox:
+    - -112.242628
+    - 34.503091
+    - -112.220824
+    - 34.521057
     role: heldout
     sensitivity: public
   heldout_10:
-    bbox: [-109.872713, 34.796041, -109.850832, 34.814007]
+    bbox:
+    - -109.872713
+    - 34.796041
+    - -109.850832
+    - 34.814007
     role: heldout
     sensitivity: public
   heldout_11:
-    bbox: [-113.060132, 33.014421, -113.038704, 33.032387]
+    bbox:
+    - -113.060132
+    - 33.014421
+    - -113.038704
+    - 33.032387
     role: heldout
     sensitivity: public
   heldout_12:
-    bbox: [-110.913858, 31.401021, -110.892807, 31.418987]
+    bbox:
+    - -110.913858
+    - 31.401021
+    - -110.892807
+    - 31.418987
     role: heldout
     sensitivity: public
   heldout_13:
-    bbox: [-111.990665, 35.923691, -111.968477, 35.941658]
+    bbox:
+    - -111.990665
+    - 35.923691
+    - -111.968477
+    - 35.941658
     role: heldout
     sensitivity: public
   heldout_14:
-    bbox: [-112.143851, 35.121949, -112.121883, 35.139915]
+    bbox:
+    - -112.143851
+    - 35.121949
+    - -112.121883
+    - 35.139915
     role: heldout
     sensitivity: public
   heldout_15:
-    bbox: [-112.370125, 36.580573, -112.347749, 36.598539]
+    bbox:
+    - -112.370125
+    - 36.580573
+    - -112.347749
+    - 36.598539
     role: heldout
     sensitivity: public
   heldout_16:
-    bbox: [-112.148193, 35.962196, -112.125993, 35.980162]
+    bbox:
+    - -112.148193
+    - 35.962196
+    - -112.125993
+    - 35.980162
     role: heldout
     sensitivity: public
   heldout_17:
-    bbox: [-112.187829, 36.538339, -112.165465, 36.556305]
+    bbox:
+    - -112.187829
+    - 36.538339
+    - -112.165465
+    - 36.556305
     role: heldout
     sensitivity: public
   heldout_18:
-    bbox: [-112.150506, 36.356596, -112.128195, 36.374562]
+    bbox:
+    - -112.150506
+    - 36.356596
+    - -112.128195
+    - 36.374562
     role: heldout
     sensitivity: public
   heldout_19:
-    bbox: [-112.282997, 36.651851, -112.2606, 36.669817]
+    bbox:
+    - -112.282997
+    - 36.651851
+    - -112.2606
+    - 36.669817
     role: heldout
     sensitivity: public
   heldout_20:
-    bbox: [-112.230097, 36.737593, -112.207676, 36.755559]
+    bbox:
+    - -112.230097
+    - 36.737593
+    - -112.207676
+    - 36.755559
     role: heldout
     sensitivity: public
   heldout_21:
-    bbox: [-109.08449, 31.590803, -109.063396, 31.608769]
+    bbox:
+    - -109.08449
+    - 31.590803
+    - -109.063396
+    - 31.608769
     role: heldout
     sensitivity: public
   heldout_22:
-    bbox: [-112.326742, 33.367495, -112.305228, 33.385461]
+    bbox:
+    - -112.326742
+    - 33.367495
+    - -112.305228
+    - 33.385461
     role: heldout
     sensitivity: public
   heldout_23:
-    bbox: [-110.302407, 31.547084, -110.281323, 31.56505]
+    bbox:
+    - -110.302407
+    - 31.547084
+    - -110.281323
+    - 31.56505
     role: heldout
     sensitivity: public
   heldout_24:
-    bbox: [-112.034522, 33.474927, -112.012981, 33.492893]
+    bbox:
+    - -112.034522
+    - 33.474927
+    - -112.012981
+    - 33.492893
     role: heldout
     sensitivity: public
   heldout_25:
-    bbox: [-109.364309, 34.34324, -109.342547, 34.361206]
+    bbox:
+    - -109.364309
+    - 34.34324
+    - -109.342547
+    - 34.361206
     role: heldout
     sensitivity: public
-test_sites: [circlestone, cane_spring_a, cane_spring_b, queen_valley, heldout_01, heldout_02, heldout_03, heldout_04, heldout_05, heldout_06, heldout_07, heldout_08, heldout_09, heldout_10, heldout_11, heldout_12, heldout_13, heldout_14, heldout_15, heldout_16, heldout_17, heldout_18, heldout_19, heldout_20, heldout_21, heldout_22, heldout_23, heldout_24, heldout_25]
+  wupatki_pueblo:
+    bbox:
+    - -111.477621
+    - 35.553908
+    - -111.466579
+    - 35.562892
+    role: train
+    sensitivity: public
+  casa_grande:
+    bbox:
+    - -111.537955
+    - 32.991708
+    - -111.527245
+    - 33.000692
+    role: validation
+    sensitivity: public
+  besh_ba_gowah:
+    bbox:
+    - -110.751377
+    - 33.350508
+    - -110.740623
+    - 33.359492
+    role: train
+    sensitivity: public
+  kinishba:
+    bbox:
+    - -110.059406
+    - 33.809508
+    - -110.048594
+    - 33.818492
+    role: train
+    sensitivity: public
+  pueblo_grande_museum:
+    bbox:
+    - -111.988283
+    - 33.442408
+    - -111.977517
+    - 33.451392
+    role: train
+    sensitivity: public
+  wukoki:
+    bbox:
+    - -111.47692
+    - 35.535208
+    - -111.46588
+    - 35.544192
+    role: train
+    sensitivity: public
+  lomaki:
+    bbox:
+    - -111.472223
+    - 35.578808
+    - -111.461177
+    - 35.587792
+    role: train
+    sensitivity: public
+  citadel:
+    bbox:
+    - -111.472222
+    - 35.562208
+    - -111.461178
+    - 35.571192
+    role: train
+    sensitivity: public
+  tuzigoot:
+    bbox:
+    - -112.031868
+    - 34.766108
+    - -112.020932
+    - 34.775092
+    role: train
+    sensitivity: public
+  montezuma_well:
+    bbox:
+    - -111.75766
+    - 34.644708
+    - -111.74674
+    - 34.653692
+    role: train
+    sensitivity: public
+  elden_pueblo:
+    bbox:
+    - -111.568299
+    - 35.223108
+    - -111.557301
+    - 35.232092
+    role: train
+    sensitivity: public
+  homolovi:
+    bbox:
+    - -110.655485
+    - 35.027208
+    - -110.644515
+    - 35.036192
+    role: train
+    sensitivity: public
+test_sites:
+- circlestone
+- cane_spring_a
+- cane_spring_b
+- queen_valley
+- heldout_01
+- heldout_02
+- heldout_03
+- heldout_04
+- heldout_05
+- heldout_06
+- heldout_07
+- heldout_08
+- heldout_09
+- heldout_10
+- heldout_11
+- heldout_12
+- heldout_13
+- heldout_14
+- heldout_15
+- heldout_16
+- heldout_17
+- heldout_18
+- heldout_19
+- heldout_20
+- heldout_21
+- heldout_22
+- heldout_23
+- heldout_24
+- heldout_25
 seed_coordinates:
-  circlestone: [33.4775, -111.1343]
-  cane_spring_a: [33.546686, -111.049225]
-  cane_spring_b: [33.5469, -111.0488]
-  queen_valley: [33.3065353, -111.2730014]
+  circlestone:
+  - 33.4775
+  - -111.1343
+  cane_spring_a:
+  - 33.546686
+  - -111.049225
+  cane_spring_b:
+  - 33.5469
+  - -111.0488
+  queen_valley:
+  - 33.3065353
+  - -111.2730014

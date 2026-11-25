@@ -1083,10 +1083,9 @@ def freeze_label_subset(
     frame = frame.to_crs("EPSG:4326")
     selected: list[pd.Series] = []
     for name in names:
-        matches = frame[
-            frame["feature_id"].astype(str).str.equal(name)
-            | frame["site_id"].astype(str).str.equal(name)
-        ]
+        matches = frame[frame["feature_id"].astype(str) == name]
+        if len(matches) == 0:
+            matches = frame[frame["site_id"].astype(str) == name]
         if len(matches) == 0:
             msg = f"frozen subset is missing required feature {name!r}"
             raise ValueError(msg)
@@ -1094,11 +1093,16 @@ def freeze_label_subset(
             msg = f"frozen subset name {name!r} matches {len(matches)} features"
             raise ValueError(msg)
         selected.append(matches.iloc[0])
+    records = [
+        {column: row[column] for column in frame.columns if column != "geometry"}
+        for row in selected
+    ]
+    geometries = [row.geometry for row in selected]
     frozen = cast(
         "gpd.GeoDataFrame",
         gpd.GeoDataFrame(
-            pd.DataFrame(selected),
-            geometry="geometry",
+            pd.DataFrame(records),
+            geometry=geometries,
             crs="EPSG:4326",
         ).reset_index(drop=True),
     )

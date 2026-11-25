@@ -19,6 +19,7 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass
+from itertools import count
 from pathlib import Path
 from typing import Final
 
@@ -96,7 +97,7 @@ MIN_PATCHES_PER_FEATURE: Final[int] = 4
 MASK_DIMS: Final[int] = 2
 MIN_CROP_PIXELS: Final[int] = 2
 NEGATIVE_SAMPLE_ATTEMPTS: Final[int] = 40
-NEGATIVE_DENSITY: Final[float] = 0.02
+NEGATIVE_DENSITY: Final[float] = 0.25
 HARD_NEGATIVE_LOG_EVERY: Final[int] = 100
 
 
@@ -351,6 +352,7 @@ def _build_patches_sync(  # noqa: PLR0912 - flat builder checklist
     negative_per_feature: int,
     seed: int,
     hard_negatives: Path | None,
+    allowed_roles: set[str] | None,
 ) -> HiResDatasetStats:
     labels = read_polygon_labels(labels_path)
     by_aoi: dict[str, list[HiResLabel]] = {}
@@ -377,13 +379,20 @@ def _build_patches_sync(  # noqa: PLR0912 - flat builder checklist
     dropped: list[str] = []
     positive_count = 0
     negative_count = 0
+    shard_counter = count()
     for aoi_name, aoi_labels in by_aoi.items():
+        if allowed_roles is not None and cfg.aois[aoi_name].role not in allowed_roles:
+            continue
         azimuth = int(rng.choice(np.asarray(AZIMUTHS)))
         stack_file = _stack_path(derived_dir, aoi_name, azimuth)
         if not stack_file.exists():
             dropped.extend(label.feature_id for label in aoi_labels)
             continue
         stack = _open_stack(aoi_name, stack_file)
+        projected_labels = [(_project(label.geometry, stack.crs), label.split) for label in labels]
+        eval_geometries = [
+            geometry for geometry, split in projected_labels if split in (0, 1)
+        ]
         fov = min(PATCH_FOV_M, PATCH_INPUT_PX * abs(stack.transform.a))
         for label in aoi_labels:
             points = _sample_points_in_polygon(
@@ -419,12 +428,10 @@ def _build_patches_sync(  # noqa: PLR0912 - flat builder checklist
                     size=round(fov / abs(stack.transform.a)),
                 ):
                     continue
+                shard_name = f"shard_{next(shard_counter):05d}.npz"
                 rows.append(
                     {
-                        "path": (
-                            f"{_split_dir(label.split)}/"
-                            f"shard_{positive_count // SHARD_SIZE:05d}.npz"
-                        ),
+                        "path": f"{_split_dir(label.split)}/{shard_name}",
                         "kind": "patch",
                         "y": 1,
                         "feature_id": label.feature_id,
@@ -435,12 +442,10 @@ def _build_patches_sync(  # noqa: PLR0912 - flat builder checklist
                         "col": col,
                         "azimuth": azimuth,
                         "fov_m": fov,
-                        "shard": f"shard_{positive_count // SHARD_SIZE:05d}.npz",
+                        "shard": shard_name,
                     }
                 )
-                payload_path = out_dir / _split_dir(label.split) / (
-                    f"shard_{positive_count // SHARD_SIZE:05d}.npz"
-                )
+                payload_path = out_dir / _split_dir(label.split) / shard_name
                 _append_shard(
                     payload_path,
                     crop,
@@ -467,16 +472,16 @@ def _build_patches_sync(  # noqa: PLR0912 - flat builder checklist
                     rng,
                     fov_m=fov,
                     size=size,
+                    projected=projected_labels,
+                    eval_geometries=eval_geometries,
                 )
                 if found is None:
                     continue
                 crop, valid, transform, row, col = found
+                shard_name = f"shard_{next(shard_counter):05d}.npz"
                 rows.append(
                     {
-                        "path": (
-                            f"{_split_dir(label.split)}/"
-                            f"shard_{positive_count // SHARD_SIZE:05d}.npz"
-                        ),
+                        "path": f"{_split_dir(label.split)}/{shard_name}",
                         "kind": "patch",
                         "y": 0,
                         "feature_id": "",
@@ -487,13 +492,11 @@ def _build_patches_sync(  # noqa: PLR0912 - flat builder checklist
                         "col": col,
                         "azimuth": azimuth,
                         "fov_m": fov,
-                        "shard": f"shard_{positive_count // SHARD_SIZE:05d}.npz",
+                        "shard": shard_name,
                     }
                 )
                 _append_shard(
-                    out_dir / _split_dir(label.split) / (
-                        f"shard_{positive_count // SHARD_SIZE:05d}.npz"
-                    ),
+                    out_dir / _split_dir(label.split) / shard_name,
                     crop,
                     0,
                     "",
@@ -538,10 +541,6 @@ def _append_shard(  # noqa: PLR0917 - shard payload is a flat array of columns
     fov_m: float,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    existing: dict[str, NDArray[np.generic]] = {}
-    if path.exists():
-        with np.load(path) as archive:
-            existing = {key: archive[key] for key in archive.files}
     arrays = {
         "x": np.asarray([crop], dtype=np.float16),
         "y": np.asarray([target], dtype=np.int64),
@@ -554,10 +553,6 @@ def _append_shard(  # noqa: PLR0917 - shard payload is a flat array of columns
         "azimuth": np.asarray([azimuth], dtype=np.int64),
         "fov_m": np.asarray([fov_m], dtype=np.float32),
     }
-    if existing:
-        for key, value in arrays.items():
-            if key in existing:
-                arrays[key] = np.concatenate([existing[key], value], axis=0)
     _write_shard(path, arrays)
 
 
@@ -568,21 +563,28 @@ def _negative_crop(
     *,
     fov_m: float,
     size: int,
+    projected: list[tuple[BaseGeometry, int]] | None = None,
+    eval_geometries: list[BaseGeometry] | None = None,
 ) -> tuple[NDArray[np.float16], NDArray[np.float16], Affine, int, int] | None:
     pixels = max(MIN_CROP_PIXELS, round(fov_m / abs(stack.transform.a)))
     if pixels >= stack.width or pixels >= stack.height:
         return None
+    projected = projected or [
+        (_project(label.geometry, stack.crs), label.split) for label in labels
+    ]
+    eval_geometries = eval_geometries or [
+        geometry for geometry, split in projected if split in (0, 1)
+    ]
     for _ in range(NEGATIVE_SAMPLE_ATTEMPTS):
         col = int(rng.integers(0, stack.width - pixels))
         row = int(rng.integers(0, stack.height - pixels))
         window = _window_polygon(stack, row, col, pixels)
-        buffered = [(_project(label.geometry, stack.crs), label.split) for label in labels]
         if any(
             window.intersects(geometry.buffer(NEGATIVE_FEATURE_BUFFER_M))
-            for geometry, _ in buffered
+            for geometry, _ in projected
         ):
             continue
-        if _near_eval_fold(window, labels, stack):
+        if any(window.distance(geometry) < CHIP_FOLD_BUFFER_M for geometry in eval_geometries):
             continue
         valid = stack.valid[row : row + pixels, col : col + pixels]
         if float((~valid).mean()) > MAX_NODATA_FRACTION:
@@ -667,14 +669,18 @@ def _build_chips_sync(  # noqa: PLR0912 - flat window loop
     size: int,
     stride: int,
     seed: int,
+    allowed_roles: set[str] | None,
 ) -> HiResDatasetStats:
     labels = read_polygon_labels(labels_path)
     rng = np.random.default_rng(seed)
     rows: list[dict[str, object]] = []
     positives = 0
     negatives = 0
+    shard_counter = count()
     for aoi_name, aoi in cfg.aois.items():
         if aoi.role in {"city_test", "negative_control"}:
+            continue
+        if allowed_roles is not None and aoi.role not in allowed_roles:
             continue
         stack_path = _stack_path(derived_dir, aoi_name, AZIMUTHS[-1])
         if not stack_path.exists():
@@ -737,8 +743,7 @@ def _build_chips_sync(  # noqa: PLR0912 - flat window loop
                     crop = _resize_float(crop, size)
                     target = _resize_mask(target, size)
                     valid = _resize_float(valid, size)
-                shard_index = (positives + negatives) // SHARD_SIZE
-                shard = f"shard_{shard_index:05d}.npz"
+                shard = f"shard_{next(shard_counter):05d}.npz"
                 target_dir = _split_dir(split)
                 created = out_dir / target_dir / shard
                 _append_chip(
@@ -803,19 +808,11 @@ def _append_chip(
     meta: dict[str, object],
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    existing: dict[str, NDArray[np.generic]] = {}
-    if path.exists():
-        with np.load(path) as archive:
-            existing = {key: archive[key] for key in archive.files}
     arrays = {
         "x": np.asarray([crop], dtype=np.float16),
         "y": np.asarray([target], dtype=np.float16),
         "meta": np.asarray([json.dumps(meta, sort_keys=True)], dtype="U1024"),
     }
-    if existing:
-        for key, value in arrays.items():
-            if key in existing:
-                arrays[key] = np.concatenate([existing[key], value], axis=0)
     _write_shard(path, arrays)
 
 
@@ -830,6 +827,7 @@ async def build_hires_patches(
     negative_per_feature: int = 40,
     seed: int = 42,
     hard_negatives: Path | None = None,
+    roles: tuple[str, ...] = (),
 ) -> HiResDatasetStats:
     """Build azimuth-aware 112 m patch crops from filled polygons."""
     return await asyncio.to_thread(
@@ -843,6 +841,7 @@ async def build_hires_patches(
         negative_per_feature=negative_per_feature,
         seed=seed,
         hard_negatives=hard_negatives,
+        allowed_roles=set(roles) if roles else None,
     )
 
 
@@ -855,6 +854,7 @@ async def build_hires_chips(
     size: int = UNET_INPUT_PX,
     stride: int = 256,
     seed: int = 42,
+    roles: tuple[str, ...] = (),
 ) -> HiResDatasetStats:
     """Build 512 m chips with binary polygon masks and fold isolation."""
     return await asyncio.to_thread(
@@ -866,6 +866,7 @@ async def build_hires_chips(
         size=size,
         stride=stride,
         seed=seed,
+        allowed_roles=set(roles) if roles else None,
     )
 
 

@@ -63,6 +63,29 @@ covered by `AZ_USFSR3_D23` (2023) and `CA_AZ_FEMA_R9_Lidar_2017_D18`, and the
 tile-header density (9.7 pts/m²) meets the QL1 floor. `wupatki` (QL2, 3.8) is
 dropped from training; `pueblo_grande` needs a header re-probe after a 429.
 
+## AI-provisional annotation (operator-authorized)
+
+The operator authorized provisional AI labels for a desk-only run. The pipeline
+is generic and never tells the model what is present:
+
+1. Proposal: a ChatGPT vision model sees a NAIP crop plus a matched 1 m lidar
+   local-relief crop. It is asked to outline every archaeological feature and to
+   label each room/wall/enclosure/platform separately. No site, count, or type
+   is supplied.
+2. Review: an independent pass sees the same images and classifies every
+   proposal as `archaeological_structure`, `natural_feature`, `modern_feature`,
+   or `uncertain`. Natural/modern proposals are dropped; uncertain proposals are
+   kept as low confidence.
+3. Vectorization: pixel polygons are converted to lon/lat, filtered to
+   1.5-3000 m², simplified at 0.25 m, and written to a GeoPackage with the
+   exact prompt/review text preserved in `notes`.
+
+Current labels: 209 polygons (189 train/sample, 4 validation, 16 held-out
+pilot). Sample reference: 4 frozen polygons, including three measured Queen
+Valley circles and a southeast wall. Held-out pilot: 16 features / 3 sites, so
+it is reported as a pilot, not proof. The 0.5 m gate and field gate remain
+unverified by operator decision.
+
 ## What ran
 
 - 1 m six-band terrain for `circlestone`, `cane_spring`, `queen_valley`,

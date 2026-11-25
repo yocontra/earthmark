@@ -6,18 +6,18 @@ patch:
   encoder: convnext_tiny
   positive_per_feature: 20
   negative_per_feature: 40
-  batch_size: 32
-  epochs: 20
+  batch_size: 8
+  epochs: 12
   lr: 0.0001
 unet:
-  size: 1024
+  size: 512
   in_channels: 6
-  encoder: tu-hrnet_w18
-  batch_size: 2
-  epochs: 40
+  encoder: efficientnet-b0
+  batch_size: 4
+  epochs: 20
   lr: 0.0001
   weight_decay: 0.0001
-  patience: 8
+  patience: 5
   pos_weight: 10
   loss: bce_dice_lovasz
   sigma_manual: 3.0
