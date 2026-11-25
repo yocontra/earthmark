@@ -1,3 +1,4 @@
+# ruff: noqa: E501
 #!/usr/bin/env python3
 """Ask ChatGPT/Codex to fill each archaeological footprint red, then export GeoJSON."""
 
@@ -12,7 +13,7 @@ from pathlib import Path
 PROMPT = """Annotate the attached aerial image. Paint every archaeological structure
 solid red, filling the entire structure footprint (not just its outline). Treat
 each room, wall segment, enclosure, and platform as a separate filled region.
-Do not assume how many exist or what type they are. Save the painted image to
+Avoid labelling modern buildings, roads, parking lots, fences, vehicles, and other modern infrastructure; we are looking for ancient structures. Do not assume how many exist or what type they are. Save the painted image to
 {out}/filled.png, a pixel-coordinate GeoJSON of the filled regions to
 {out}/structures.geojson, and a short description of each region to
 {out}/descriptions.txt. Work only from the image; do not use external databases

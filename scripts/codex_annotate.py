@@ -1,3 +1,4 @@
+# ruff: noqa: E501
 #!/usr/bin/env python3
 """Two-pass generic archaeology annotation with Codex.
 
@@ -18,7 +19,7 @@ from typing import Any
 
 PROPOSAL_PROMPT = """You are an archaeologist annotating an aerial image.
 Identify every archaeological feature visible in the image. Exclude natural
-geology, vegetation, shadows, modern roads, fences, and buildings. Do not assume
+geology, vegetation, Avoid labelling modern buildings, roads, parking lots, fences, vehicles, and other modern infrastructure; we are looking for ancient structures. shadows, modern roads, fences, and buildings. Do not assume
 how many features exist or what type they are. Return one JSON object only, with
 pixel coordinates (origin top left):
 {{"features":[{{"id":"A","name":"short name","reason":"visible evidence",

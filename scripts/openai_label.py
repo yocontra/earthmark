@@ -1,3 +1,4 @@
+# ruff: noqa: E501
 #!/usr/bin/env python3
 """Ask an OpenAI image model to outline structures, then vectorize its red lines.
 
@@ -23,7 +24,7 @@ DEFAULT_PROMPT = (
     "This is a 120 m x 120 m aerial image of Arizona desert. Draw a thin solid "
     "bright-red outline around every prehistoric stone structure: circular stone "
     "enclosures, room blocks, and low stone walls. Do not outline bushes, shrubs, "
-    "individual rocks, roads, tracks, shadows, or modern fences. Preserve every "
+    "Avoid labelling modern buildings, roads, parking lots, fences, vehicles, and other modern infrastructure; we are looking for ancient structures. individual rocks, roads, tracks, shadows, or modern fences. Preserve every "
     "other pixel unchanged. Return the edited image at the same framing."
 )
 MODEL = "gpt-image-1"
