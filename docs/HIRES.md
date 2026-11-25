@@ -80,11 +80,16 @@ is generic and never tells the model what is present:
    1.5-3000 m², simplified at 0.25 m, and written to a GeoPackage with the
    exact prompt/review text preserved in `notes`.
 
-Current labels: 209 polygons (189 train/sample, 4 validation, 16 held-out
+Current labels: 213 polygons (193 train/sample, 4 validation, 16 held-out
 pilot). Sample reference: 4 frozen polygons, including three measured Queen
 Valley circles and a southeast wall. Held-out pilot: 16 features / 3 sites, so
 it is reported as a pilot, not proof. The 0.5 m gate and field gate remain
 unverified by operator decision.
+
+Model result (iter1): patch AP 0.787, U-Net validation AP 0.0003, sample 1 m
+0/4 hits, held-out pilot site recall 0.0 (0/16 features, CI 0-0), negative
+controls 0.25 FP/km² (upper 95% 0.45). The U-Net does not localize the sparse
+AI labels; the model is not usable and no gate beyond negative controls passes.
 
 ## What ran
 
