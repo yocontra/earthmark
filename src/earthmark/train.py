@@ -645,6 +645,14 @@ def _dice_score(probabilities: np.ndarray, targets: np.ndarray) -> float:
 def _unet_criterion(
     cfg: TrainConfig, bce: nn.Module, dice_loss: nn.Module
 ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    if cfg.unet.loss == "focal":
+        focal = smp.losses.FocalLoss(mode="binary", gamma=2.0, alpha=0.75)
+
+        def focal_criterion(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+            return focal(logits, targets)
+
+        return focal_criterion
+
     if cfg.unet.loss == "dice":
 
         def dice_criterion(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:

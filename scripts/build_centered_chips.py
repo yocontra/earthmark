@@ -42,6 +42,8 @@ def main() -> int:  # noqa: PLR0912 - flat builder
     parser.add_argument("--out", type=Path, default=Path("data_hires/chips_centered"))
     parser.add_argument("--region", default="az_hires")
     parser.add_argument("--size", type=int, default=SIZE)
+    parser.add_argument("--positives", type=int, default=POSITIVES)
+    parser.add_argument("--negatives", type=int, default=NEGATIVES)
     args = parser.parse_args()
     from earthmark.config import load_region  # noqa: PLC0415
 
@@ -81,7 +83,7 @@ def main() -> int:  # noqa: PLR0912 - flat builder
         for label in aoi_labels:
             projected = _project(label.geometry, stack.crs)
             minx, miny, maxx, maxy = projected.bounds
-            for _ in range(POSITIVES):
+            for _ in range(args.positives):
                 px = float(rng.uniform(minx, maxx))
                 py = float(rng.uniform(miny, maxy))
                 if not projected.covers(Point(px, py)):
@@ -139,7 +141,7 @@ def main() -> int:  # noqa: PLR0912 - flat builder
                 )
                 counter += 1
                 # local negatives at random offsets in the same AOI
-                for _ in range(NEGATIVES):
+                for _ in range(args.negatives):
                     nr = int(rng.integers(0, max(1, stack.height - native)))
                     nc = int(rng.integers(0, max(1, stack.width - native)))
                     window_geom = _window_polygon(stack, nr, nc, native)

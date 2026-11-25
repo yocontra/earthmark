@@ -36,6 +36,9 @@ dependencies = [
   "torchvision>=0.20",
   "typer>=0.12",
   "openai>=3.59.0",
+  "segment-anything>=1.0",
+  "fastapi>=0.165.0",
+  "uvicorn>=0.54.0",
 ]
 
 [project.optional-dependencies]
