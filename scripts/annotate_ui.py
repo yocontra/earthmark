@@ -522,7 +522,7 @@ canvas{display:block;width:100%;height:100%;cursor:crosshair}
 #toolbar button:hover{background:#2a2f35;border-color:var(--line)} #toolbar button.active{background:var(--accent);color:#001}
 #toolbar .sep{width:1px;background:var(--line);margin:4px 3px}
 header .nav{display:flex;align-items:center;gap:4px}
-header select{appearance:none;-webkit-appearance:none;min-width:210px;max-width:320px;background-color:#24282d;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 26px 4px 8px;font:inherit;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='%239aa0a6'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 8px center}
+header select{appearance:none;-webkit-appearance:none;min-width:300px;max-width:340px;background-color:#24282d;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 26px 4px 8px;font:inherit;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='%239aa0a6'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 8px center}
 header .nav button{padding:2px 8px}
 #save-state{font-size:12px;color:var(--muted);min-width:58px}
 #save-state.dirty{color:var(--warn)} #save-state.ok{color:var(--ok)} #save-state.err{color:var(--bad)}
