@@ -21,6 +21,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 from shapely.geometry import LineString, Polygon
+from shapely.ops import unary_union
 
 ROOT = Path(__file__).resolve().parents[1]
 CROPS = ROOT / "data_hires" / "annotation_crops"
@@ -36,6 +37,8 @@ AI_DIRS = (
 CONFIG = ROOT / "configs" / "regions" / "az_hires.yaml"
 MIN_POLYGON_POINTS = 3
 MIN_LINE_POINTS = 2
+MIN_AI_AREA_M2 = 5.0
+MAX_AI_ASPECT = 6.0
 DEDUPE_DISTANCE_PX = 8.0
 DEDUPE_IOU = 0.45
 MAX_AI = 250
@@ -132,7 +135,45 @@ def _ai_polygons(crop: str) -> list[dict[str, Any]]:  # noqa: PLR0912 - parser
                         for points in polygons
                         if len(points) >= MIN_POLYGON_POINTS
                     )    # Prefer filled masks; then dedupe by centroid distance / IoU.
+    meta = _meta(crop)
+    px_per_m = 1024.0 / (2.0 * float(meta["half_m"]))
+    min_area_px = MIN_AI_AREA_M2 * px_per_m * px_per_m
     raw.sort(key=lambda item: 0 if item["source"] == "codex_fill" else 1)
+    if len(raw) > 1 and all(item["source"] == "codex_fill" for item in raw):
+        merged: list[Polygon] = []
+        for item in raw:
+            try:
+                poly = Polygon(item["points"])
+            except (ValueError, TypeError):
+                continue
+            if poly.is_empty or poly.area <= 0:
+                continue
+            merged.append(poly)
+        if merged:
+            union = unary_union([poly.buffer(1.0) for poly in merged]).buffer(-1.0)
+            parts = [union] if union.geom_type == "Polygon" else list(union.geoms)
+            raw = []
+            for part in parts:
+                if not isinstance(part, Polygon) or part.area < min_area_px:
+                    continue
+                rect = part.minimum_rotated_rectangle
+                corners = list(rect.exterior.coords)[:4]
+                sides = [
+                    ((corners[(i + 1) % 4][0] - corners[i][0]) ** 2 + (corners[(i + 1) % 4][1] - corners[i][1]) ** 2) ** 0.5
+                    for i in range(4)
+                ]
+                if max(sides) / max(min(sides), 1e-9) > MAX_AI_ASPECT:
+                    continue
+                points = [
+                    [float(x), float(y)]
+                    for x, y in part.simplify(0.6, preserve_topology=True).exterior.coords[:-1]
+                ]
+                if len(points) >= MIN_POLYGON_POINTS:
+                    raw.append({"source": "codex_fill", "name": "compound", "points": points})
+            raw.sort(
+                key=lambda item: Polygon(item["points"]).area,
+                reverse=True,
+            )
     unique: list[dict[str, Any]] = []
     unique_polys: list[Polygon] = []
     for item in raw:
@@ -533,7 +574,7 @@ function renderLists(){
  lines.forEach((p,i)=>{const d=document.createElement('div');d.className=i===selectedLine?'sel':'';
   const t=document.createElement('span');t.textContent=`L${i+1}. line · ${p.length} pts`;t.onclick=()=>{selectedLine=i;selected=-1;selectedVertex=-1;setTool('select');draw();renderLists();};d.appendChild(t);
   const b=document.createElement('button');b.className='small';b.textContent='x';b.onclick=ev=>{ev.stopPropagation();snapshot();lines.splice(i,1);selectedLine=-1;draw();renderLists();save();};d.appendChild(b);el.appendChild(d);});
- const al=document.getElementById('ailist');al.innerHTML='';ai.forEach((p,i)=>{const d=document.createElement('div');const t=document.createElement('span');t.textContent=`${i+1}. ${p.source||'AI'} ${p.name||''}`.trim();d.appendChild(t);
+ const al=document.getElementById('ailist');al.innerHTML='';ai.forEach((p,i)=>{const d=document.createElement('div');const t=document.createElement('span');t.textContent=`${i+1}. ${p.source||'AI'} ${p.name||''} · ${Math.round(Math.abs(p.points.reduce((s,[x,y],j)=>s+x*p.points[(j+1)%p.points.length][1]-p.points[(j+1)%p.points.length][0]*y,0))/2)} px²`.trim();d.appendChild(t);
   const b=document.createElement('button');b.className='small';b.textContent='Use';b.onclick=()=>acceptAI(i);d.appendChild(b);
   const x=document.createElement('button');x.className='small';x.textContent='x';x.title='Hide this AI proposal';x.onclick=ev=>{ev.stopPropagation();suppressedAI.push(p.idx);ai=allAI.filter(q=>!suppressedAI.includes(q.idx));draw();renderLists();save();};d.appendChild(x);al.appendChild(d);});
 }
