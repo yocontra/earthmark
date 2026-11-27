@@ -642,7 +642,7 @@ function renderAIList() {
     main.title = 'Accept proposal ' + (index + 1);
     main.append(
       el('span', 'item-name', item.name || ('proposal ' + (index + 1))),
-      el('span', 'item-sub', 'score ' + fmtScore(item.score) + ' · ' + fmtArea(item.area_px))
+      el('span', 'item-sub', Number(item.score) > 0 ? 'score ' + fmtScore(item.score) + ' · ' + fmtArea(item.area_px) : fmtArea(item.area_px))
     );
     main.addEventListener('click', () => adoptAI(item));
     const use = el('button', 'tiny', 'Use');

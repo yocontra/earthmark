@@ -369,6 +369,9 @@ class LabelStore:
 
     def _lidar_path(self, crop: str) -> Path | None:
         self._validate_crop(crop)
+        legacy = self.lidar_hi_dir / crop / "lrm_legacy.png"
+        if legacy.is_file():
+            return legacy
         preview = self.lidar_hi_dir / crop / "lrm_0p25m_preview.png"
         if preview.is_file():
             return preview
@@ -524,7 +527,7 @@ class LabelStore:
             source = hi_meta.get("source", {}) if isinstance(hi_meta, Mapping) else {}
             quality = str(source.get("quality_level", "")).replace(" ", "") or "QL?"
             detail = str(hi_meta.get("detail", "native"))
-            preview = lidar_path.name.startswith("lrm_0p25m")
+            preview = (hi_meta_path.parent / "lrm_0p25m_preview.png").is_file()
             if preview:
                 lidar_label = f"Lidar {quality} · 0.25 m preview"
             elif detail != "native":
@@ -539,7 +542,11 @@ class LabelStore:
             "image": f"/images/{crop}.png",
             "lidar": f"/lidar/{crop}.png" if lidar_path is not None else "",
             "lidar_label": lidar_label,
-            "satellite_label": "Satellite NAIP",
+            "satellite_label": (
+                "Satellite NAIP · 0.3 m"
+                if (self.root / "data_hires" / "sat_hi" / "naip" / crop / "native.tif").is_file()
+                else "Satellite NAIP"
+            ),
             "ai": ai,
             "human": human,
             "labeled": status != STATUS_UNREVIEWED,
