@@ -807,10 +807,15 @@ def cmd_fetch(crops: list[Crop], force: bool, keep_raw: bool, workers: int = 1) 
     # Delete raw point clouds for projects whose crops all have terrain QA recorded.
     terrain = read_json(AUDIT_DIR / "terrain.json", {}) or {}
     raw_index = read_json(raw_index_path, {}) or {}
+    project_crops: dict[str, set[str]] = {}
+    for name, record in raw_index.items():
+        project = record.get("project")
+        if project:
+            project_crops.setdefault(project, set()).add(name)
     done_projects = {
-        raw_index.get(name, {}).get("project")
-        for name, qa in terrain.items()
-        if qa.get("status") == "ok"
+        project
+        for project, names in project_crops.items()
+        if all(terrain.get(name, {}).get("status") == "ok" for name in names)
     }
     removed = 0
     for project_dir in RAW_DIR.glob("*"):
