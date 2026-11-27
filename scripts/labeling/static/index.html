@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>Earthmark · Labeling</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="appbar">
+  <div class="brand">Earthmark<span class="brand-sub">labels</span></div>
+
+  <div class="picker">
+    <button class="picker-btn" id="pickerBtn" aria-haspopup="listbox" aria-expanded="false" type="button">
+      <span class="glyph" id="pickerGlyph" aria-hidden="true">•</span>
+      <span class="picker-name" id="pickerName">Loading…</span>
+      <span class="chev" aria-hidden="true">▾</span>
+    </button>
+    <div class="popover" id="pickerPop" hidden>
+      <input class="search" type="search" id="cropSearch" placeholder="Search crops" autocomplete="off" spellcheck="false" aria-label="Search crops">
+      <div class="chips" id="cropFilters" role="tablist" aria-label="Crop filter">
+        <button class="chip is-on" data-filter="all" role="tab" aria-selected="true" type="button">All</button>
+        <button class="chip" data-filter="open" role="tab" aria-selected="false" type="button">Unreviewed</button>
+        <button class="chip" data-filter="done" role="tab" aria-selected="false" type="button">Done</button>
+      </div>
+      <div class="picker-list" id="pickerList" role="listbox" aria-label="Crops"></div>
+    </div>
+  </div>
+
+  <div class="nav-btns">
+    <button class="icon-btn" id="prevBtn" type="button" title="Previous crop ( [ )" aria-label="Previous crop">‹</button>
+    <button class="icon-btn" id="nextBtn" type="button" title="Next crop ( ] )" aria-label="Next crop">›</button>
+  </div>
+
+  <div class="progress" id="progress" title="Reviewed crops">—</div>
+  <div class="flex-fill"></div>
+  <div class="save-state" id="saveState" data-state="saved" title="All changes saved">
+    <span class="dot" aria-hidden="true"></span><span id="saveText">Saved</span>
+  </div>
+</header>
+
+<main class="layout">
+  <section class="stage" aria-label="Annotation canvas">
+    <div class="stage-toolbar">
+      <div class="seg" role="group" aria-label="Tools">
+        <button class="tool" type="button" data-tool="polygon">Polygon<kbd>P</kbd></button>
+        <button class="tool" type="button" data-tool="line">Line<kbd>L</kbd></button>
+        <button class="tool" type="button" data-tool="select">Select<kbd>V</kbd></button>
+      </div>
+      <button class="tool danger" type="button" id="deleteBtn">Delete<kbd>Del</kbd></button>
+      <div class="icons">
+        <button class="icon-btn" type="button" id="undoBtn" title="Undo (Ctrl/Cmd+Z)" aria-label="Undo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg></button>
+        <button class="icon-btn" type="button" id="redoBtn" title="Redo (Shift+Ctrl/Cmd+Z)" aria-label="Redo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg></button>
+      </div>
+      <div class="flex-fill"></div>
+    </div>
+    <div class="canvas-host" id="canvasHost">
+      <canvas id="view" aria-label="Crop with annotation overlays"></canvas>
+      <div class="zoom-overlay" id="zoomOverlay">
+        <button class="icon-btn" type="button" id="zoomOut" aria-label="Zoom out" title="Zoom out (−)">−</button>
+        <span class="zoom-label" id="zoomLabel">100%</span>
+        <button class="icon-btn" type="button" id="zoomIn" aria-label="Zoom in" title="Zoom in (+)">+</button>
+      </div>
+      <div class="stage-hint" id="stageHint" hidden></div>
+      <div class="stage-empty" id="stageEmpty" hidden>No crop selected</div>
+      <div class="stage-loading" id="stageLoading">Loading…</div>
+    </div>
+  </section>
+
+  <aside class="sidebar" aria-label="Labeling controls">
+    <section class="panel">
+      <h2>View</h2>
+      <div class="seg full" id="viewToggle" role="group" aria-label="Base layer">
+        <button type="button" class="is-on" data-view="satellite">Satellite</button>
+        <button type="button" data-view="lidar">Lidar</button>
+      </div>
+      <p class="provenance" id="provenance" hidden></p>
+      <label class="switch-row">
+        <span>Show AI proposals</span>
+        <input type="checkbox" id="showAI" checked>
+        <span class="switch" aria-hidden="true"></span>
+      </label>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>AI proposals <span class="count" id="aiCount">0</span></h2>
+        <div class="mini-actions">
+          <button class="mini" type="button" id="aiAcceptAll">Accept all</button>
+          <button class="mini" type="button" id="aiHideAll">Hide all</button>
+        </div>
+      </div>
+      <p class="hint" id="aiHint">Click a proposal to accept it · Shift-click to hide it.</p>
+      <div class="list" id="aiList"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><h2>Labels <span class="count" id="labelCount">0</span></h2></div>
+      <div class="list" id="labelList"></div>
+      <button class="btn wide" type="button" id="reviewBtn">No structures — mark reviewed</button>
+    </section>
+
+    <section class="panel">
+      <details class="disclosure" id="notesDetails">
+        <summary>Notes <span class="count" id="notesCount"></span></summary>
+        <textarea id="notes" rows="4" placeholder="Context, uncertainty, access notes…"></textarea>
+      </details>
+    </section>
+
+    <section class="panel footer-panel">
+      <a class="btn wide" id="exportBtn" href="/api/export.geojson" download="earthmark-labels.geojson">Download GeoJSON</a>
+      <details class="disclosure">
+        <summary>Shortcuts</summary>
+        <dl class="keys">
+          <dt>P / L / V</dt><dd>Polygon / Line / Select</dd>
+          <dt>Enter</dt><dd>Finish shape</dd>
+          <dt>Esc</dt><dd>Cancel / deselect</dd>
+          <dt>Del</dt><dd>Delete selection</dd>
+          <dt>Ctrl Z</dt><dd>Undo</dd>
+          <dt>Shift Ctrl Z</dt><dd>Redo</dd>
+          <dt>[ / ]</dt><dd>Previous / next crop</dd>
+          <dt>Wheel</dt><dd>Zoom at cursor</dd>
+          <dt>Space-drag</dt><dd>Pan</dd>
+          <dt>Ctrl S</dt><dd>Save now</dd>
+        </dl>
+      </details>
+    </section>
+  </aside>
+</main>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

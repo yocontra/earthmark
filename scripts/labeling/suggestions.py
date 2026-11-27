@@ -1,0 +1,503 @@
+"""Turn Codex ``filled.png`` polygons into stable, compound-level UI suggestions.
+
+The raw AI output is deliberately verbose: Wupatki s4 arrives as 37 wall/room
+fragments, Kinishba as 346.  A reviewer wants compounds, not a wall of walls.
+This module merges touching fragments, drops slivers and road/wall artifacts,
+and emits polygon suggestions in crop pixel coordinates (origin top-left,
+``0..size``) with deterministic ids.
+
+Persistence and HTTP live elsewhere; this module is pure geometry + JSON I/O.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+from PIL import Image
+from shapely.errors import GEOSException
+from shapely.geometry import Polygon, box
+from shapely.ops import unary_union
+from shapely.validation import make_valid
+
+# --- Tuning constants (development diagnostic; see tests + metric table) -----------------
+MERGE_BUFFER_PX = 1.0
+MIN_AREA_M2 = 5.0
+MAX_ASPECT = 6.0
+L_SHAPED_ASPECT = 3.5
+L_SHAPED_MIN_FILL = 0.45
+SIMPLIFY_PX = 0.6
+DEDUPE_IOU = 0.55
+MAX_SUGGESTIONS = 200
+MIN_RING_POINTS = 3
+QUAD_SIDES = 4
+MIN_SIDE_LENGTH = 1e-9
+MAX_DESCRIPTION_CHARS = 500
+MIN_POINT_COORDS = 2
+
+# Pure-red paint detection for ``filled.png`` (the raster render of the AI polygons).
+RED_MIN = 200
+RED_MAX_OFF = 80
+RED_RATIO = 1.8
+RED_MAX_FRACTION = 0.25
+RED_CLOSE_PX = 3
+
+SOURCE = "codex_fill"
+
+
+@dataclass(frozen=True, slots=True)
+class _Fragment:
+    """One parsed AI polygon plus enough provenance to keep descriptions."""
+
+    polygon: Polygon
+    name: str = ""
+    description: str = ""
+    source: str = SOURCE
+
+
+# --- Public API --------------------------------------------------------------------------
+
+
+def load_suggestions(crop: str, meta: dict[str, Any], root: Path) -> list[dict[str, Any]]:
+    """Return compound suggestions for ``crop`` in crop pixel coordinates.
+
+    Vector polygons in ``data_hires/codex_fill/<crop>/structures.geojson`` are
+    authoritative.  If that file has no usable geometry, the pure-red raster
+    ``filled.png`` is used as a fallback only when it yields plausible regions.
+
+    Args:
+        crop: Crop/site stem, e.g. ``"kinishba"``.
+        meta: Crop metadata containing ``half_m`` and optionally ``size``.
+        root: Repository root containing ``data_hires/``.
+
+    Returns:
+        Largest-first list of ``{id, source, name, points, score, area_px,
+        description}`` dictionaries.  Points are ``[x, y]`` floats within the
+        image bounds; ids are deterministic for the same geometry.
+    """
+    fragments = _load_vector_fragments(crop, root)
+    suggestions = _suggestions_from_fragments(
+        crop, fragments, meta, merge_px=MERGE_BUFFER_PX, filters=True
+    )
+    if suggestions:
+        return suggestions
+
+    # Only fall back when the vector artifact produced no usable shape at all.
+    if not fragments:
+        red = _load_red_fragments(crop, root, meta)
+        return _suggestions_from_fragments(
+            crop, red, meta, merge_px=MERGE_BUFFER_PX, filters=True
+        )
+    return []
+
+
+def _suggestions_from_fragments(
+    crop: str,
+    fragments: list[_Fragment],
+    meta: dict[str, Any],
+    *,
+    merge_px: float | None,
+    filters: bool,
+) -> list[dict[str, Any]]:
+    """Post-process fragments.  ``merge_px=None`` keeps raw components (diagnostic)."""
+    if not fragments:
+        return []
+
+    size, px_per_m = _scale(meta)
+    parts, owners = _merge_fragments(fragments, merge_px)
+
+    kept: list[tuple[Polygon, list[_Fragment]]] = []
+    for part, group in zip(parts, owners, strict=True):
+        cleaned = _clean_part(part, size)
+        if cleaned is None:
+            continue
+        if filters and not _passes_filters(cleaned, px_per_m):
+            continue
+        kept.append((cleaned, group))
+
+    kept = _dedupe(kept)
+    kept.sort(key=lambda item: (-item[0].area, _geometry_key(item[0])))
+    kept = kept[:MAX_SUGGESTIONS]
+
+    suggestions: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for part, group in kept:
+        identifier = _stable_id(crop, part, seen_ids)
+        seen_ids.add(identifier)
+        name, description = _describe(group)
+        suggestions.append(
+            {
+                "id": identifier,
+                "source": SOURCE,
+                "name": name,
+                "points": _points(part),
+                "score": 0.0,
+                "area_px": round(float(part.area), 2),
+                "description": description,
+            }
+        )
+    return suggestions
+
+
+# --- Geometry pipeline -------------------------------------------------------------------
+
+
+def _scale(meta: dict[str, Any]) -> tuple[float, float]:
+    raw_size = meta.get("size", [1024, 1024])
+    size = float(raw_size[0]) if isinstance(raw_size, (list, tuple)) else float(raw_size)
+    half_m = float(meta["half_m"])
+    if size <= 0 or half_m <= 0:
+        msg = f"invalid crop scale: size={size}, half_m={half_m}"
+        raise ValueError(msg)
+    return size, size / (2.0 * half_m)
+
+
+def _merge_fragments(
+    fragments: list[_Fragment], merge_px: float | None
+) -> tuple[list[Polygon], list[list[_Fragment]]]:
+    if merge_px is None:
+        parts = [frag.polygon for frag in fragments]
+        return parts, [[frag] for frag in fragments]
+
+    buffered = [frag.polygon.buffer(merge_px) for frag in fragments]
+    merged = unary_union(buffered)
+    if merge_px > 0:
+        merged = merged.buffer(-merge_px)
+    parts = _explode_polygons(merged)
+    if not parts:
+        return [], []
+
+    owners: list[list[_Fragment]] = []
+    for part in parts:
+        group = [
+            frag
+            for frag in fragments
+            if part.intersects(frag.polygon)
+            or part.distance(frag.polygon) <= merge_px + 1.0
+            or part.contains(frag.polygon.representative_point())
+        ]
+        owners.append(group)
+    return parts, owners
+
+
+def _explode_polygons(geometry: Any) -> list[Polygon]:
+    """Flatten a (possibly nested) geometry into valid, non-empty polygons."""
+    if geometry is None or geometry.is_empty:
+        return []
+    if geometry.geom_type == "Polygon":
+        return [geometry]
+    if geometry.geom_type in {"MultiPolygon", "GeometryCollection"}:
+        out: list[Polygon] = []
+        for geom in geometry.geoms:
+            out.extend(_explode_polygons(geom))
+        return out
+    return []
+
+
+def _largest_polygon(geometry: Any) -> Polygon | None:
+    polygons = _explode_polygons(geometry)
+    if not polygons:
+        return None
+    return max(polygons, key=lambda item: item.area)
+
+
+def _clean_part(part: Polygon, size: float) -> Polygon | None:
+    if part.is_empty:
+        return None
+    clipped = _clip(part, size)
+    if clipped is None:
+        return None
+    if not clipped.is_valid:
+        clipped = _repair(clipped)
+    if clipped is None:
+        return None
+    simplified = clipped.simplify(SIMPLIFY_PX, preserve_topology=True)
+    if simplified.is_empty:
+        return None
+    clamped = _clamp_polygon(simplified, size)
+    if clamped is None or len(_unique_points(clamped)) < MIN_RING_POINTS:
+        return None
+    return clamped
+
+
+def _clip(part: Polygon, size: float) -> Polygon | None:
+    try:
+        clipped = part.intersection(box(0.0, 0.0, size, size))
+    except GEOSException:
+        return None
+    return _largest_polygon(clipped)
+
+
+def _repair(part: Polygon) -> Polygon | None:
+    try:
+        fixed = make_valid(part)
+    except GEOSException:
+        try:
+            fixed = part.buffer(0)
+        except GEOSException:
+            return None
+    return _largest_polygon(fixed)
+
+
+def _clamp_polygon(part: Polygon, size: float) -> Polygon | None:
+    coords = [
+        (min(max(float(x), 0.0), size), min(max(float(y), 0.0), size))
+        for x, y in part.exterior.coords
+    ]
+    coords = _dedupe_consecutive(coords)
+    if len(coords) < MIN_RING_POINTS:
+        return None
+    if coords[0] == coords[-1]:
+        coords = coords[:-1]
+    if len(coords) < MIN_RING_POINTS:
+        return None
+    candidate = Polygon(coords)
+    if candidate.is_empty or candidate.area <= 0:
+        return None
+    if not candidate.is_valid:
+        candidate = _repair(candidate)
+    if candidate is None or candidate.is_empty or candidate.area <= 0:
+        return None
+    return candidate
+
+
+def _passes_filters(part: Polygon, px_per_m: float) -> bool:
+    """Sliver + road/wall + L-shape rejection, measured against human labels."""
+    area_px = part.area
+    if area_px < MIN_AREA_M2 * px_per_m * px_per_m:
+        return False
+    aspect, fill = _aspect_and_fill(part)
+    if aspect > MAX_ASPECT:
+        return False
+    return not (aspect > L_SHAPED_ASPECT and fill < L_SHAPED_MIN_FILL)
+
+
+def _aspect_and_fill(part: Polygon) -> tuple[float, float]:
+    if part.is_empty or part.area <= 0:
+        return math.inf, 0.0
+    rect = part.minimum_rotated_rectangle
+    corners = list(rect.exterior.coords)[:QUAD_SIDES]
+    if len(corners) < QUAD_SIDES:
+        return math.inf, 0.0
+    sides = [
+        math.dist(corners[index], corners[(index + 1) % QUAD_SIDES])
+        for index in range(QUAD_SIDES)
+    ]
+    longest = max(sides)
+    shortest = min(sides)
+    if shortest <= MIN_SIDE_LENGTH:
+        return math.inf, 0.0
+    return longest / shortest, part.area / rect.area
+
+
+def _dedupe(parts: list[tuple[Polygon, list[_Fragment]]]) -> list[tuple[Polygon, list[_Fragment]]]:
+    ordered = sorted(parts, key=lambda item: -item[0].area)
+    unique: list[tuple[Polygon, list[_Fragment]]] = []
+    for part, group in ordered:
+        duplicate = False
+        for existing, _ in unique:
+            if existing.covers(part) and existing.area > part.area * 1.05:
+                duplicate = True
+                break
+            overlap = part.intersection(existing).area
+            smaller = min(part.area, existing.area)
+            if smaller > 0 and overlap / smaller > DEDUPE_IOU:
+                duplicate = True
+                break
+        if not duplicate:
+            unique.append((part, group))
+    return unique
+
+
+def _points(part: Polygon) -> list[list[float]]:
+    return [
+        [round(float(x), 3), round(float(y), 3)]
+        for x, y in part.exterior.coords[:-1]
+    ]
+
+
+def _unique_points(part: Polygon) -> list[tuple[float, float]]:
+    return _dedupe_consecutive([(float(x), float(y)) for x, y in part.exterior.coords])
+
+
+def _dedupe_consecutive(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    out: list[tuple[float, float]] = []
+    for point in points:
+        if not out or point != out[-1]:
+            out.append(point)
+    return out
+
+
+def _geometry_key(part: Polygon) -> tuple[float, float, float]:
+    centroid = part.centroid
+    return (round(centroid.x, 3), round(centroid.y, 3), round(part.area, 3))
+
+
+def _stable_id(crop: str, part: Polygon, seen: set[str]) -> str:
+    ring = [[round(float(x), 3), round(float(y), 3)] for x, y in part.exterior.coords]
+    payload = json.dumps(ring, separators=(",", ":"))
+    digest = hashlib.sha256(f"{crop}|{SOURCE}|{payload}".encode()).hexdigest()[:12]
+    identifier = f"{SOURCE}-{digest}"
+    if identifier not in seen:
+        return identifier
+    suffix = 2
+    while f"{identifier}-{suffix}" in seen:
+        suffix += 1
+    return f"{identifier}-{suffix}"
+
+
+def _describe(group: list[_Fragment]) -> tuple[str, str]:
+    names = [frag.name for frag in group if frag.name]
+    name = names[0] if len(group) == 1 and names else "compound"
+    seen: set[str] = set()
+    descriptions: list[str] = []
+    for frag in group:
+        text = frag.description.strip()
+        if text and text not in seen:
+            seen.add(text)
+            descriptions.append(text)
+    description = " | ".join(descriptions)
+    if len(description) > MAX_DESCRIPTION_CHARS:
+        description = description[: MAX_DESCRIPTION_CHARS - 3].rstrip() + "..."
+    return name, description
+
+
+# --- Input readers -----------------------------------------------------------------------
+
+
+def _load_vector_fragments(crop: str, root: Path) -> list[_Fragment]:
+    path = Path(root) / "data_hires" / "codex_fill" / crop / "structures.geojson"
+    if not path.exists():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(payload, dict):
+        return []
+    features = payload.get("features")
+    if not isinstance(features, list):
+        return []
+
+    fragments: list[_Fragment] = []
+    for feature in features:
+        if not isinstance(feature, dict):
+            continue
+        properties = feature.get("properties")
+        props = properties if isinstance(properties, dict) else {}
+        name = str(props.get("name") or props.get("kind") or "").strip()
+        description = str(props.get("description") or "").strip()
+        fragments.extend(
+            _Fragment(polygon=polygon, name=name, description=description, source=SOURCE)
+            for polygon in _geometry_polygons(feature.get("geometry"))
+        )
+    return fragments
+
+
+def _geometry_polygons(geometry: Any) -> list[Polygon]:
+    if not isinstance(geometry, dict):
+        return []
+    kind = geometry.get("type")
+    coordinates = geometry.get("coordinates")
+    if not isinstance(coordinates, list):
+        return []
+
+    rings_list: list[list[Any]] = []
+    if kind == "Polygon":
+        rings_list = [coordinates]
+    elif kind == "MultiPolygon":
+        rings_list = [item for item in coordinates if isinstance(item, list)]
+
+    out: list[Polygon] = []
+    for rings in rings_list:
+        if not rings or not isinstance(rings[0], list):
+            continue
+        shell = _ring(rings[0])
+        if len(shell) < MIN_RING_POINTS:
+            continue
+        try:
+            # Filled outer footprint: ignore interior holes, matching the
+            # annotation reference semantics for enclosures.
+            candidate = Polygon(shell)
+        except (TypeError, ValueError, GEOSException):
+            continue
+        if candidate.is_empty:
+            continue
+        if not candidate.is_valid:
+            candidate = _repair(candidate)
+        if candidate is None or candidate.is_empty or candidate.area <= 0:
+            continue
+        out.append(candidate)
+    return out
+
+
+def _ring(ring: Any) -> list[tuple[float, float]]:
+    if not isinstance(ring, list):
+        return []
+    out: list[tuple[float, float]] = []
+    for point in ring:
+        if not isinstance(point, (list, tuple)) or len(point) < MIN_POINT_COORDS:
+            continue
+        try:
+            out.append((float(point[0]), float(point[1])))
+        except (TypeError, ValueError):
+            continue
+    return _dedupe_consecutive(out)
+
+
+def _load_red_fragments(crop: str, root: Path, meta: dict[str, Any]) -> list[_Fragment]:
+    path = Path(root) / "data_hires" / "codex_fill" / crop / "filled.png"
+    if not path.exists():
+        return []
+    _, px_per_m = _scale(meta)
+    try:
+        with Image.open(path) as image:
+            rgb = np.asarray(image.convert("RGB"))
+    except (OSError, ValueError):
+        return []
+
+    red, green, blue = (rgb[..., index].astype(np.int16) for index in range(3))
+    mask = (
+        (red >= RED_MIN)
+        & (green <= RED_MAX_OFF)
+        & (blue <= RED_MAX_OFF)
+        & (red >= RED_RATIO * np.maximum(green, blue))
+    ).astype(np.uint8)
+    fraction = float(mask.sum()) / float(mask.size)
+    if fraction <= 0.0 or fraction > RED_MAX_FRACTION:
+        return []
+
+    kernel = np.ones((RED_CLOSE_PX, RED_CLOSE_PX), np.uint8)
+    mask = cv2.morphologyEx(mask * 255, cv2.MORPH_CLOSE, kernel, iterations=1)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    min_area_px = MIN_AREA_M2 * px_per_m * px_per_m
+    fragments: list[_Fragment] = []
+    for contour in contours:
+        if float(cv2.contourArea(contour)) < min_area_px:
+            continue
+        epsilon = max(0.5, 0.005 * float(cv2.arcLength(contour, closed=True)))
+        approx = cv2.approxPolyDP(contour, epsilon, closed=True).reshape(-1, 2)
+        if len(approx) < MIN_RING_POINTS:
+            continue
+        polygon = Polygon([(float(x), float(y)) for x, y in approx])
+        if polygon.is_empty or polygon.area <= 0:
+            continue
+        if not polygon.is_valid:
+            polygon = _repair(polygon)
+        if polygon is None or polygon.is_empty:
+            continue
+        fragments.append(
+            _Fragment(
+                polygon=polygon,
+                name="filled region",
+                description="vectorized from filled.png (no vector geometry)",
+                source=SOURCE,
+            )
+        )
+    return fragments

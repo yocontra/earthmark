@@ -36,6 +36,7 @@ def crop(
             "imageSR": "4326",
             "size": f"{size},{size}",
             "format": "png32",
+            "adjustAspectRatio": "false",
             "f": "image",
         }
     )
@@ -56,6 +57,7 @@ def crop(
             "half_m": half_m,
             "size": image.size,
             "source": "USGSNAIPImagery",
+            "aspect_preserved": True,
         }
     out.with_suffix(".json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     return meta
