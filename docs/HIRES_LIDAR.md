@@ -166,6 +166,20 @@ Every stage is idempotent: it skips crops whose artifacts exist unless
 deleted after terrain QA unless `--keep-raw` is set; the checksums and metadata
 remain in `manifest.json`.
 
+## Legacy-aligned display for the labeling harness
+
+The pre-fix annotation crops are vertically stretched (~1.20–1.23x). The
+labeling harness therefore uses `lrm_legacy.png`, a display-only composite that
+pastes the native relief into the legacy vertical extent so existing labels and
+the high-res terrain align:
+
+```bash
+uv run python scripts/align_lidar_legacy.py --crops all
+```
+
+`lrm_legacy.png` is **not** a measurement product. The GeoTIFFs remain in true
+projected space.
+
 ## Data policy
 
 USGS 3DEP Lidar Point Cloud data are U.S. Government works in the public
