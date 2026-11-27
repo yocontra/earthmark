@@ -153,6 +153,9 @@ Requires Python 3.14+, [`uv`](https://docs.astral.sh/uv/), GDAL, and PDAL.
 brew install pdal gdal
 uv sync --extra dev
 
+# Label structures in the browser harness
+uv run python -m scripts.labeling.app --port 8765
+
 # Audit 3DEP coverage for the configured AOIs
 uv run earthmark coverage --region az --out data/regions/az_coverage.csv
 

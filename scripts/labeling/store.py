@@ -369,6 +369,9 @@ class LabelStore:
 
     def _lidar_path(self, crop: str) -> Path | None:
         self._validate_crop(crop)
+        preview = self.lidar_hi_dir / crop / "lrm_0p25m_preview.png"
+        if preview.is_file():
+            return preview
         high_res = self.lidar_hi_dir / crop / "lrm_0p5m.png"
         if high_res.is_file():
             return high_res
@@ -520,11 +523,14 @@ class LabelStore:
                 hi_meta = {}
             source = hi_meta.get("source", {}) if isinstance(hi_meta, Mapping) else {}
             quality = str(source.get("quality_level", "")).replace(" ", "") or "QL?"
-            measurement = (hi_meta.get("grid") or {}).get("measurement_resolution_m")
-            if isinstance(measurement, (int, float)):
-                lidar_label = f"Lidar {quality} · {measurement:g} m"
+            detail = str(hi_meta.get("detail", "native"))
+            preview = lidar_path.name.startswith("lrm_0p25m")
+            if preview:
+                lidar_label = f"Lidar {quality} · 0.25 m preview"
+            elif detail != "native":
+                lidar_label = f"Lidar {quality} · interpolated 0.5 m"
             else:
-                lidar_label = f"Lidar {quality}"
+                lidar_label = f"Lidar {quality} · 0.5 m"
         elif lidar_path is not None:
             lidar_label = "Lidar 1 m preview"
         return {

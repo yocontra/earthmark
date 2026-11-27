@@ -50,6 +50,33 @@ Classes come from `configs/taxonomy.yaml`:
 
 Non-target labels: `natural`, `modern`, `cliff_dwelling_not_lidar_visible`, `petroglyph_not_lidar_visible`.
 
+## 2b. Browser labeling harness
+
+Use the local harness for fast polygon/linestring review:
+
+```bash
+uv run python -m scripts.labeling.app --port 8765
+```
+
+Open `http://127.0.0.1:8765/`.
+
+- **P / L / V** draw polygon / line / select; Enter finishes, Esc cancels.
+- Select a label or shape and drag vertices; click a midpoint to insert one.
+- Green/cyan are human labels; dashed magenta are AI proposals. Click a proposal
+  to adopt it, or Hide to suppress it for that crop.
+- `No structures — mark reviewed` records a reviewed empty crop so it does not
+  reappear as unlabeled.
+- Labels autosave immediately; the crop picker shows `✓` for reviewed crops and
+  reopens the last crop after reload. Local drafts are flushed on tab close.
+- `Download GeoJSON` exports a mixed Polygon/LineString FeatureCollection.
+
+**Known historical geometry caveat:** crop PNGs generated before
+`scripts/make_crops.py` was fixed omitted `adjustAspectRatio=false`. Their stored
+PNGs cover roughly 1.2× more ground N–S than their `crop.json` bounds, so labels
+mapped through those bounds are stretched. Do not regenerate existing crops over
+old labels without a coordinate migration. New fetches preserve the requested
+extent.
+
 ## 3. QGIS setup
 
 1. Build terrain for the AOI:
