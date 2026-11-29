@@ -252,12 +252,12 @@ def morphology_candidates(views: np.ndarray, *, resolution_m: float) -> list[Can
         circles = cv2.HoughCircles(
             band,
             cv2.HOUGH_GRADIENT,
-            dp=1.2,
-            minDist=10,
-            param1=45,
-            param2=18,
-            minRadius=5,
-            maxRadius=110,
+            dp=1.0,
+            minDist=6,
+            param1=40,
+            param2=11,
+            minRadius=3,
+            maxRadius=95,
         )
         if circles is None:
             continue
