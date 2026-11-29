@@ -158,31 +158,126 @@ def sam_candidates(
     return candidates, "sam_vit_b"
 
 
-def morphology_candidates(views: np.ndarray, *, resolution_m: float) -> list[Candidate]:
-    """Edge/buffer fallback used when learned and SAM sources fail."""
+def _edge_mask(views: np.ndarray) -> np.ndarray:
     edges = np.zeros(views.shape[1:], dtype=np.uint8)
-    for band_index in (3, 7):
+    for band_index in (3, 5, 7):
         if band_index < views.shape[0]:
             band = np.clip(views[band_index], 0.0, 1.0)
-            edges = np.maximum(edges, cv2.Canny((band * 255).astype(np.uint8), 45, 120))
-    edges = cv2.dilate(edges, np.ones((3, 3), dtype=np.uint8), iterations=1)
-    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            edges = np.maximum(
+                edges,
+                cv2.Canny((band * 255).astype(np.uint8), 35, 95),
+            )
+    return cv2.dilate(edges, np.ones((3, 3), dtype=np.uint8), iterations=1)
+
+
+def _edge_score(edges: np.ndarray, mask: np.ndarray) -> float:
+    if not np.any(mask):
+        return 0.0
+    band = cv2.dilate(mask.astype(np.uint8), np.ones((3, 3), dtype=np.uint8), iterations=1) > 0
+    return float(np.logical_and(edges > 0, band).sum() / max(np.count_nonzero(band), 1))
+
+
+def morphology_candidates(views: np.ndarray, *, resolution_m: float) -> list[Candidate]:
+    """Shape-aware contours, rectangles, and circles as an explicit fallback."""
+    edges = _edge_mask(views)
     candidates: list[Candidate] = []
-    for index, contour in enumerate(sorted(contours, key=cv2.contourArea, reverse=True)[:30]):
+    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    ordered = sorted(contours, key=cv2.contourArea, reverse=True)
+    for index, contour in enumerate(ordered[:40]):
         mask = np.zeros(edges.shape, dtype=np.uint8)
         cv2.drawContours(mask, [contour], -1, 1, thickness=cv2.FILLED)
-        score = float(np.clip(views[3][mask > 0].mean() if np.any(mask) else 0.0, 0.0, 1.0))
         candidate = _make_candidate(
             mask=mask,
-            score=score * 0.5,
+            score=max(_edge_score(edges, mask > 0), 0.25),
             source="morphology",
             resolution_m=resolution_m,
             index=index,
-            meta={"fallback": True},
+            meta={"shape": "contour", "fallback": True},
         )
         if candidate is not None:
             candidates.append(candidate)
-    return candidates
+        if len(contour) >= 4:
+            rectangle = cv2.minAreaRect(contour)
+            points = cv2.boxPoints(rectangle).astype(np.int32)
+            rect_mask = np.zeros(edges.shape, dtype=np.uint8)
+            cv2.fillPoly(rect_mask, [points], 1)
+            rectangle_candidate = _make_candidate(
+                mask=rect_mask,
+                score=max(_edge_score(edges, rect_mask > 0), 0.3),
+                source="morphology",
+                resolution_m=resolution_m,
+                index=40 + index,
+                meta={"shape": "rectangle", "fallback": True},
+            )
+            if rectangle_candidate is not None:
+                candidates.append(rectangle_candidate)
+        if len(contour) >= 3:
+            x, y, width, height = cv2.boundingRect(contour)
+            bounding_mask = np.zeros(edges.shape, dtype=np.uint8)
+            cv2.rectangle(bounding_mask, (x, y), (x + width, y + height), 1, cv2.FILLED)
+            bounding_candidate = _make_candidate(
+                mask=bounding_mask,
+                score=max(_edge_score(edges, bounding_mask > 0), 0.3),
+                source="morphology",
+                resolution_m=resolution_m,
+                index=200 + index,
+                meta={"shape": "bounding_rectangle", "fallback": True},
+            )
+            if bounding_candidate is not None:
+                candidates.append(bounding_candidate)
+            (circle_x, circle_y), circle_radius = cv2.minEnclosingCircle(contour)
+            for thickness, shape in ((3, "enclosing_ring"), (cv2.FILLED, "enclosing_disk")):
+                circle_mask = np.zeros(edges.shape, dtype=np.uint8)
+                cv2.circle(
+                    circle_mask,
+                    (int(round(circle_x)), int(round(circle_y))),
+                    max(int(round(circle_radius)), 1),
+                    1,
+                    thickness=thickness,
+                )
+                circle_candidate = _make_candidate(
+                    mask=circle_mask,
+                    score=max(_edge_score(edges, circle_mask > 0), 0.3),
+                    source="morphology",
+                    resolution_m=resolution_m,
+                    index=300 + index * 2 + (thickness == cv2.FILLED),
+                    meta={"shape": shape, "fallback": True},
+                )
+                if circle_candidate is not None:
+                    candidates.append(circle_candidate)
+    for band_index in (1, 3, 5, 7):
+        if band_index >= views.shape[0]:
+            continue
+        band = (np.clip(views[band_index], 0.0, 1.0) * 255).astype(np.uint8)
+        circles = cv2.HoughCircles(
+            band,
+            cv2.HOUGH_GRADIENT,
+            dp=1.2,
+            minDist=10,
+            param1=45,
+            param2=18,
+            minRadius=5,
+            maxRadius=110,
+        )
+        if circles is None:
+            continue
+        for circle_index, (cx, cy, radius) in enumerate(circles[0][:20]):
+            center = (int(round(cx)), int(round(cy)))
+            radius_px = int(round(radius))
+            for thickness, shape in ((3, "ring"), (cv2.FILLED, "disk")):
+                mask = np.zeros(edges.shape, dtype=np.uint8)
+                cv2.circle(mask, center, radius_px, 1, thickness=thickness)
+                candidate = _make_candidate(
+                    mask=mask,
+                    score=max(_edge_score(edges, mask > 0), 0.28),
+                    source="morphology",
+                    resolution_m=resolution_m,
+                    index=100 + band_index * 30 + circle_index * 2 + (thickness == cv2.FILLED),
+                    meta={"shape": shape, "fallback": True},
+                )
+                if candidate is not None:
+                    candidates.append(candidate)
+    return candidates[:160]
 
 
 def _mask_iou(left: np.ndarray, right: np.ndarray) -> float:
