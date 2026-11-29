@@ -88,3 +88,15 @@ labeling app prefers those proposals over the legacy Codex path.
 Gates are in `configs/frontier_omni.yaml` and are never lowered. A failed gate
 means no frontier claim. External labels and Arizona evaluation are reported
 with cluster bootstrap CIs; a missing suite is reported as unavailable.
+
+## v2 measured status
+
+The v2 run uses the two-domain localizer and the final candidate path, but the
+strict gates still fail. The last full `runs/omni/v2/metrics.json` reports
+Chactún AP `0.0598`, IoU `0.3780`, Arizona sample `0/4`, Arizona recall `0.0`,
+Micro-Jev holdout ECE `0.0465`, Brier `0.1154`, and both UK/Ireland unavailable.
+The raw Chactún localizer is substantially stronger (development check:
+AP `0.821`, IoU `0.672` on 20 test tiles), but few candidates are accepted by
+the calibrated Micro-Jev (mean accepted candidates `0.0`); the runtime result
+must not be reported as a frontier success. The v2 terrain localizer is a
+500-step partial checkpoint after an MPS command-buffer failure.
