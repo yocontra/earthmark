@@ -12,6 +12,7 @@ import typer
 from rich.console import Console
 
 from .config import load_region
+from .frontier.cli import frontier_app
 
 console = Console()
 app = typer.Typer(
@@ -37,6 +38,7 @@ app.add_typer(chips_app, name="chips")
 app.add_typer(eval_app, name="eval")
 app.add_typer(findings_app, name="findings")
 app.add_typer(web_app, name="web")
+app.add_typer(frontier_app, name="frontier")
 
 
 async def _await_coro[R](coro: Coroutine[object, object, R]) -> R:

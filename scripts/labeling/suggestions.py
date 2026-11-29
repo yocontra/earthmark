@@ -1,7 +1,9 @@
-"""Turn Codex ``filled.png`` polygons into stable, compound-level UI suggestions.
+"""Turn Omni frontier or Codex polygons into stable UI suggestions.
 
-The raw AI output is deliberately verbose: Wupatki s4 arrives as 37 wall/room
-fragments, Kinishba as 346.  A reviewer wants compounds, not a wall of walls.
+Omni frontier predictions are preferred when ``data_hires/frontier/predictions``
+contains them; otherwise the legacy Codex ``filled.png`` path is used. The raw
+Codex output is deliberately verbose: Wupatki s4 arrives as 37 wall/room
+fragments, Kinishba as 346. A reviewer wants compounds, not a wall of walls.
 This module merges touching fragments, drops slivers and road/wall artifacts,
 and emits polygon suggestions in crop pixel coordinates (origin top-left,
 ``0..size``) with deterministic ids.
@@ -49,6 +51,7 @@ RED_MAX_FRACTION = 0.25
 RED_CLOSE_PX = 3
 
 SOURCE = "codex_fill"
+FRONTIER_SOURCE = "frontier"
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +84,10 @@ def load_suggestions(crop: str, meta: dict[str, Any], root: Path) -> list[dict[s
         description}`` dictionaries.  Points are ``[x, y]`` floats within the
         image bounds; ids are deterministic for the same geometry.
     """
+    frontier = _load_frontier_predictions(crop, root)
+    if frontier:
+        return frontier
+
     fragments = _load_vector_fragments(crop, root)
     suggestions = _suggestions_from_fragments(
         crop, fragments, meta, merge_px=MERGE_BUFFER_PX, filters=True
@@ -143,6 +150,56 @@ def _suggestions_from_fragments(
             }
         )
     return suggestions
+
+
+def _load_frontier_predictions(crop: str, root: Path) -> list[dict[str, Any]]:
+    """Load frontend-ready Omni proposals before the legacy Codex path.
+
+    The frontier inference step writes this file in the same 1024-pixel crop
+    coordinate system as the labeling app. Invalid or empty files fall through
+    to Codex rather than hiding the older proposals.
+    """
+    path = Path(root) / "data_hires" / "frontier" / "predictions" / f"{crop}.json"
+    if not path.is_file():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    proposals = payload.get("proposals", []) if isinstance(payload, dict) else []
+    if not isinstance(proposals, list):
+        return []
+    cleaned: list[dict[str, Any]] = []
+    for index, proposal in enumerate(proposals):
+        if not isinstance(proposal, dict):
+            continue
+        points = proposal.get("points")
+        if not isinstance(points, list) or len(points) < 3:
+            continue
+        try:
+            polygon = Polygon([(float(point[0]), float(point[1])) for point in points])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if polygon.is_empty or polygon.area <= 0:
+            continue
+        score = proposal.get("score", 0.0)
+        try:
+            score_float = float(score)
+        except (TypeError, ValueError):
+            score_float = 0.0
+        cleaned.append(
+            {
+                "id": str(proposal.get("id") or f"frontier-{crop}-{index:04d}"),
+                "source": FRONTIER_SOURCE,
+                "name": str(proposal.get("name") or f"{crop} frontier {index + 1}"),
+                "points": [[float(point[0]), float(point[1])] for point in points],
+                "score": max(0.0, min(1.0, score_float)),
+                "area_px": float(proposal.get("area_px", polygon.area)),
+                "description": str(proposal.get("description", "Omni frontier proposal")),
+            }
+        )
+    cleaned.sort(key=lambda item: (-item["score"], -item["area_px"]))
+    return cleaned[:MAX_SUGGESTIONS]
 
 
 # --- Geometry pipeline -------------------------------------------------------------------

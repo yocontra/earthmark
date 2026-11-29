@@ -1,0 +1,156 @@
+"""Datasets for localizer supervision and unlabeled world-model training."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+import rasterio
+import torch
+from torch.utils.data import Dataset
+
+from .config import LOCALIZER_BANDS
+from .synthetic import generate
+from .views import derive_views, resize_views
+
+MAX_TRAIN_MASKS: int = 5000
+
+
+class SyntheticDataset(Dataset[dict[str, Any]]):
+    """Infinite deterministic TerrainForge tiles indexed by seed."""
+
+    def __init__(self, *, size: int = 512, seed: int = 1, length: int = 100_000) -> None:
+        self.size = size
+        self.seed = seed
+        self.length = length
+
+    def __len__(self) -> int:
+        return self.length
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        tile = generate(self.seed + index, size=self.size)
+        return {
+            "image": torch.from_numpy(tile.views[: len(LOCALIZER_BANDS)]),
+            "mask": torch.from_numpy(tile.mask[None]),
+            "label": torch.tensor(tile.label, dtype=torch.float32),
+            "source": "synthetic",
+            "tile_id": f"synthetic_{self.seed + index}",
+            "category": tile.category,
+        }
+
+
+def _read_mask(path: Path, shape: tuple[int, int]) -> np.ndarray:
+    with rasterio.open(path) as ds:
+        mask = ds.read(1)
+    if mask.shape != shape:
+        mask = cv2.resize(mask, (shape[1], shape[0]), interpolation=cv2.INTER_NEAREST)
+    # Chactún masks use 0 for structures, 255 for background.
+    return (mask == 0).astype(np.float32)
+
+
+def _chactun_label(row: dict[str, Any], shape: tuple[int, int]) -> np.ndarray:
+    label = np.zeros(shape, dtype=np.float32)
+    for key in ("label_path", "label_platform", "label_aguada"):
+        value = str(row.get(key, ""))
+        if not value:
+            continue
+        path = Path(value)
+        if path.is_file():
+            label = np.maximum(label, _read_mask(path, shape))
+    return label
+
+
+def _pct(band: np.ndarray) -> np.ndarray:
+    values = band[np.isfinite(band)]
+    if values.size == 0:
+        return np.zeros_like(band, dtype=np.float32)
+    low, high = np.percentile(values, [2.0, 98.0])
+    span = max(float(high - low), 1e-6)
+    return np.clip((band - low) / span, 0.0, 1.0).astype(np.float32)
+
+
+class ChactunDataset(Dataset[dict[str, Any]]):
+    """Public Chactún visualisations plus exact building/platform/aguada masks."""
+
+    def __init__(self, rows: list[dict[str, Any]], *, size: int = 512) -> None:
+        self.rows = [
+            row for row in rows if row.get("source") == "chactun" and Path(str(row["dem_path"])).is_file()
+        ][:MAX_TRAIN_MASKS]
+        self.size = size
+        if not self.rows:
+            msg = "no usable Chactún rows"
+            raise ValueError(msg)
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        row = self.rows[index]
+        with rasterio.open(row["dem_path"]) as ds:
+            data = ds.read().astype(np.float32)
+            nodata = ds.nodata
+            res = 0.5
+        if nodata is not None:
+            data[data == nodata] = np.nan
+        if data.shape[0] >= 6:
+            views = resize_views(np.nan_to_num(data[:6], nan=0.0), self.size)
+        elif data.shape[0] >= 3:
+            # The Chactún lidar release is a three-panel visualisation
+            # (elevation/hillshade/openness), not a georeferenced DEM. Derive
+            # the same six metric-ish views used for Arizona and synthetic
+            # tiles so the localizer does not learn a dataset-specific channel
+            # order. Luminance is the only recoverable height proxy here.
+            panels = np.nan_to_num(data[:3], nan=0.0)
+            gray = panels.mean(axis=0)
+            views = resize_views(
+                derive_views(gray, max(res, 0.05), fast=True)[: len(LOCALIZER_BANDS)],
+                self.size,
+            )
+        else:
+            dem = data[0]
+            if not np.isfinite(dem).any():
+                dem = np.zeros((self.size, self.size), dtype=np.float32)
+            views = resize_views(derive_views(dem, max(res, 0.05), fast=True), self.size)
+        mask = _chactun_label(row, views.shape[1:])
+        return {
+            "image": torch.from_numpy(views[: len(LOCALIZER_BANDS)]),
+            "mask": torch.from_numpy(mask[None]),
+            "label": torch.tensor(float(mask.any()), dtype=torch.float32),
+            "source": "chactun",
+            "tile_id": str(row["tile_id"]),
+            "category": "positive" if mask.any() else "empty",
+        }
+
+
+class MixedLocalizerDataset(Dataset[dict[str, Any]]):
+    """Synthetic + Chactún with a deterministic source mix."""
+
+    def __init__(
+        self,
+        *,
+        synthetic: SyntheticDataset,
+        real: ChactunDataset | None,
+        synthetic_fraction: float = 0.7,
+        length: int = 100_000,
+    ) -> None:
+        if not 0.0 <= synthetic_fraction <= 1.0:
+            msg = "synthetic_fraction must be in [0,1]"
+            raise ValueError(msg)
+        self.synthetic = synthetic
+        self.real = real
+        self.synthetic_fraction = synthetic_fraction
+        self.length = length
+
+    def __len__(self) -> int:
+        return self.length
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        choose_synthetic = self.real is None or (
+            (index % 1000) / 1000.0 < self.synthetic_fraction
+        )
+        if choose_synthetic:
+            return self.synthetic[index]
+        assert self.real is not None
+        return self.real[index % len(self.real)]

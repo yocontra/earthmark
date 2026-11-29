@@ -1,0 +1,43 @@
+data_root: data/frontier
+cache_gb: 30
+tile_px: 512
+views: 8
+resolution_m: 0.5
+seed: 42
+localizer:
+  arch: convnext_t
+  epochs: 20
+  batch: 8
+  lr: 0.0001
+world_model:
+  model: facebook/vjepa2-vitl-fpc64-256
+  frames: 8
+  predictor_layers: 2
+vlm:
+  primary: mlx-community/Qwen3-VL-4B-Instruct-4bit
+  arbiter: Qwen3-VL-8B-Instruct-4bit
+  fallback: mlx-community/gemma-4-E4B-it-bf16
+jev_teacher:
+  enabled: false
+  model: jev-1.14.0
+  max_usd: 25
+micro_jev:
+  features: 64
+  hidden: 32
+  epochs: 24
+  qat_from_epoch: 4
+  lr: 0.003
+  align_tiles: 2000
+  accept_arch: 0.70
+  max_modern: 0.20
+  max_uncertainty: 0.30
+self_play:
+  rounds: 3
+  pseudo_tiles_per_round: 100000
+  min_consensus: 2
+gates:
+  chactun_ap: 0.65
+  external_recall: 0.50
+  az_sample_iou: 0.50
+  az_recall: 0.60
+  az_fp_per_km2: 0.20
