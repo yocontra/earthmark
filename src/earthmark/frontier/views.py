@@ -224,7 +224,7 @@ def _fallback_views(root: Path, aoi: str, *, out_px: int) -> tuple[np.ndarray, d
     if dem_path.is_file():
         dem, res = _read_band(dem_path)
         valid = np.isfinite(dem)
-        views = resize_views(derive_views(dem, res, valid=valid, fast=False), out_px)
+        views = resize_views(derive_views(dem, res, valid=valid, fast=True), out_px)
         return views, {
             "aoi": aoi,
             "source": str(dem_path),
@@ -317,7 +317,7 @@ def build_views_from_aoi(root: Path, aoi: str, *, out_px: int = OUT_PX) -> tuple
         else:
             dem_band = dem_band * 100.0
     valid = np.isfinite(dem_band) & (dem_band > NODATA_FLOOR)
-    derived = derive_views(dem_band, res, valid=valid, fast=False)
+    derived = derive_views(dem_band, res, valid=valid, fast=True)
 
     extra_45 = aoi_dir / "hillshade_45.tif"
     extra_lrm = aoi_dir / "lrm_5m.tif"

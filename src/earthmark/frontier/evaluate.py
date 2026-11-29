@@ -284,16 +284,25 @@ def evaluate_arizona(
             if not meta:
                 continue
             accepted = _accepted(candidates_for(crop))
-            prediction = np.zeros((CROP_SIZE, CROP_SIZE), dtype=np.uint8)
-            for candidate in accepted:
-                prediction |= _candidate_mask(candidate)
             reference = _geometry_to_mask(row.geometry, meta)
-            iou = _mask_iou(reference > 0, prediction > 0)
             ref_y, ref_x = np.where(reference > 0)
-            pred_y, pred_x = np.where(prediction > 0)
+            best_iou = 0.0
+            best_mask: np.ndarray | None = None
+            for candidate in accepted:
+                candidate_mask = _candidate_mask(candidate)
+                candidate_iou = _mask_iou(reference > 0, candidate_mask > 0)
+                if candidate_iou > best_iou:
+                    best_iou = candidate_iou
+                    best_mask = candidate_mask
+            iou = best_iou
             centre = float("inf")
-            if len(ref_x) and len(pred_x):
-                centre = float(np.hypot(ref_x.mean() - pred_x.mean(), ref_y.mean() - pred_y.mean()) * 0.5)
+            if best_mask is not None:
+                pred_y, pred_x = np.where(best_mask > 0)
+                if len(ref_x) and len(pred_x):
+                    centre = float(
+                        np.hypot(ref_x.mean() - pred_x.mean(), ref_y.mean() - pred_y.mean())
+                        * 0.5
+                    )
             sample_records.append(
                 {
                     "feature_id": str(row.get("feature_id", "")),
@@ -323,10 +332,14 @@ def evaluate_arizona(
             for candidate in accepted:
                 prediction |= _candidate_mask(candidate)
             references = [_geometry_to_mask(row.geometry, meta) > 0 for _, row in group.iterrows()]
+            component_masks = [_candidate_mask(candidate) > 0 for candidate in accepted]
             for reference in references:
-                human_ious.append(_mask_iou(reference, prediction > 0))
-            for candidate in accepted:
-                component_mask = _candidate_mask(candidate) > 0
+                best_reference_iou = max(
+                    (_mask_iou(reference, component_mask) for component_mask in component_masks),
+                    default=0.0,
+                )
+                human_ious.append(best_reference_iou)
+            for component_mask in component_masks:
                 predicted_components += 1
                 if any(_mask_iou(reference, component_mask) >= MATCH_IOU for reference in references):
                     matched_components += 1

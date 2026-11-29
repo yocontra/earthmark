@@ -177,6 +177,12 @@ class WorldModel:
     def inspect(self, views: np.ndarray) -> WorldModelResult:
         """Return mean embedding and normalized masked-view residual."""
         self.predictor.eval()
+        views = np.asarray(views, dtype=np.float32)[:8]
+        if views.shape[0] < 8:
+            views = np.concatenate(
+                [views, np.zeros((8 - views.shape[0], *views.shape[1:]), dtype=np.float32)],
+                axis=0,
+            )
         tokens = self._encode_views(views)
         mean = torch.from_numpy(self.token_mean).to(tokens.device)
         std = torch.from_numpy(self.token_std).to(tokens.device)
