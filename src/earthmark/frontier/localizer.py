@@ -259,8 +259,9 @@ def train_localizer(
     max_steps: int | None = None,
     device: str | None = None,
     pretrained: bool = False,
+    resume_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Train one localizer domain and write a checkpoint + metrics JSON."""
+    """Train one localizer domain, optionally continuing a checkpoint."""
     if domain not in {"terrain", "chactun"}:
         msg = f"unknown domain {domain!r}"
         raise ValueError(msg)
@@ -269,6 +270,12 @@ def train_localizer(
     np.random.seed(seed)
     dev = _device(device)
     model = build_localizer(pretrained=pretrained).to(dev)
+    resume_step = 0
+    if resume_path is not None and resume_path.is_file():
+        checkpoint = torch.load(resume_path, map_location="cpu", weights_only=False)
+        model.load_state_dict(checkpoint["model"])
+        resume_step = int(checkpoint.get("step", 0))
+        model.to(dev)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     loader = _loaders(
         manifest,
@@ -312,9 +319,10 @@ def train_localizer(
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             step += 1
+            total_step = resume_step + step
             if step % 5 == 0 or step == 1:
-                history.append({"step": float(step), "loss": last_loss})
-                print(f"step={step} loss={last_loss:.4f}", flush=True)
+                history.append({"step": float(total_step), "loss": last_loss})
+                print(f"step={total_step} loss={last_loss:.4f}", flush=True)
             if step % 50 == 0:
                 scheduler.step()
             if step % 100 == 0:
@@ -328,7 +336,7 @@ def train_localizer(
                             "domain": domain,
                             "threshold": DEFAULT_THRESHOLD,
                         },
-                        "step": step,
+                        "step": total_step,
                         "history": history,
                         "partial": True,
                     },
@@ -339,8 +347,9 @@ def train_localizer(
                 best_state = {
                     key: value.detach().clone() for key, value in model.state_dict().items()
                 }
-    if not history or history[-1]["step"] != float(step):
-        history.append({"step": float(step), "loss": last_loss})
+    total_steps = resume_step + step
+    if not history or history[-1]["step"] != float(total_steps):
+        history.append({"step": float(total_steps), "loss": last_loss})
     model.load_state_dict(best_state)
     model.eval()
     val_rows = _validation_rows(manifest)
@@ -374,7 +383,7 @@ def train_localizer(
                 "domain": domain,
                 "threshold": threshold,
             },
-            "step": step,
+            "step": total_steps,
             "history": history,
         },
         checkpoint,
@@ -390,7 +399,7 @@ def train_localizer(
         "run_id": run_id,
         "domain": domain,
         "device": str(dev),
-        "steps": step,
+        "steps": total_steps,
         "epochs_requested": epochs,
         "first_loss": first,
         "last_loss": last,

@@ -151,8 +151,9 @@ def train_localizer_cmd(
     batch: Annotated[int, typer.Option()] = 2,
     device: Annotated[str | None, typer.Option()] = None,
     pretrained: Annotated[bool, typer.Option()] = False,
+    resume: Annotated[Path | None, typer.Option()] = None,
 ) -> None:
-    """Train a recall-first ConvNeXt-T localizer domain."""
+    """Train or continue a recall-first ConvNeXt-T localizer domain."""
     from .localizer import train_localizer
 
     cfg = load_config(config)
@@ -172,6 +173,7 @@ def train_localizer_cmd(
         max_steps=max_steps,
         device=device,
         pretrained=pretrained,
+        resume_path=resume,
     )
     console.print(json.dumps({key: value for key, value in metrics.items() if key != "history"}, indent=2))
 

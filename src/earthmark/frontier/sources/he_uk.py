@@ -103,7 +103,8 @@ def fetch_tiles(labels_path: Path, dem_dir: Path, *, max_tiles: int = 2500) -> l
     payload = json.loads(labels_path.read_text(encoding="utf-8"))
     groups: dict[str, list[dict[str, Any]]] = {}
     for feature in payload.get("features", []):
-        project = str(feature.get("properties", {}).get("Project_Area", "unknown"))
+        properties = feature.get("properties", {})
+        project = str(properties.get("Project_Area") or properties.get("project") or "unknown")
         groups.setdefault(project, []).append(feature)
     selected = sorted(groups.items(), key=lambda item: (-len(item[1]), item[0]))[:max_tiles]
     dem_dir.mkdir(parents=True, exist_ok=True)
@@ -146,7 +147,7 @@ def build_rows(labels_path: Path, dem_dir: Path) -> list[SourceTile]:
     rows: list[SourceTile] = []
     for feature in payload.get("features", []):
         properties = feature.get("properties", {})
-        project = str(properties.get("Project_Area", "unknown"))
+        project = str(properties.get("Project_Area") or properties.get("project") or "unknown")
         direct = dem_dir / f"uk_{_slug(project)}.tif"
         tiles = [direct] if direct.is_file() else sorted(dem_dir.glob(f"*{_slug(project)}*.tif"))
         if not tiles:
