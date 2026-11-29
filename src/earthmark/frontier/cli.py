@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 from rich.console import Console
@@ -31,24 +31,60 @@ def _manifest(root: Path) -> Path:
 def dataset_fetch(
     source: Annotated[str, typer.Option()] = "chactun",
     root: Annotated[Path, typer.Option()] = Path(),
+    max_tiles: Annotated[int, typer.Option()] = 2500,
 ) -> None:
     """Download a public source, extract it, and write the no-human manifest."""
-    from .corpus import manifest_summary, write_manifest
-    from .sources import chactun
+    from .corpus import manifest_summary, read_manifest, write_manifest
+    from .sources import chactun, he_uk, ireland
 
     root = root.resolve()
-    if source != "chactun":
-        console.print(f"[red]source {source} is not implemented in this build[/red]")
-        raise typer.Exit(2)
-    archives = chactun.download(root / "data" / "frontier")
-    extracted = chactun.extract(archives, root / "data" / "frontier")
-    rows = chactun.build_rows(root / "data" / "frontier")
-    path = write_manifest([row.as_row() for row in rows], _manifest(root))
-    summary = manifest_summary(path)
-    console.print(f"[green]chactun[/green] {len(rows)} tiles -> {path}")
-    console.print(json.dumps(summary, indent=2, sort_keys=True))
-    if extracted["masks"] and not rows:
+    existing: list[dict[str, Any]] = []
+    manifest_path = _manifest(root)
+    if manifest_path.is_file():
+        existing = read_manifest(manifest_path)
+    unresolved: dict[str, str] = {}
+    try:
+        if source == "chactun":
+            archives = chactun.download(root / "data" / "frontier")
+            extracted = chactun.extract(archives, root / "data" / "frontier")
+            rows = chactun.build_rows(root / "data" / "frontier")
+            if extracted["masks"] and not rows:
+                raise RuntimeError("Chactún extraction produced masks but no rows")
+        elif source == "he_uk":
+            raw = root / "data" / "frontier" / "raw" / "uk"
+            labels = he_uk.fetch_labels(raw / "HE_AIM.geojson")
+            he_uk.fetch_tiles(labels, raw / "lidar", max_tiles=max_tiles)
+            rows = he_uk.build_rows(labels, raw / "lidar")
+        elif source == "ireland":
+            raw = root / "data" / "frontier" / "raw" / "ireland"
+            labels = ireland.fetch(raw / "SMR.geojson")
+            rows = ireland.build_rows(labels, raw / "lidar")
+        else:
+            console.print(f"[red]unknown source {source}[/red]")
+            raise typer.Exit(2)
+    except Exception as exc:  # noqa: BLE001
+        unresolved[source] = f"{type(exc).__name__}: {exc}"
+        target = root / "data" / "frontier" / "unresolved_sources.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps(unresolved, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        console.print(f"[red]{source} fetch failed: {exc}[/red]")
+        raise typer.Exit(1) from exc
+    if not rows:
+        unresolved[source] = "fetch produced no manifest rows"
+        target = root / "data" / "frontier" / "unresolved_sources.json"
+        target.write_text(json.dumps(unresolved, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        console.print(f"[red]{source} produced no rows[/red]")
         raise typer.Exit(1)
+    merged = {str(row.get("tile_id")): row for row in existing}
+    for row in rows:
+        merged[str(row.tile_id)] = row.as_row()
+    path = write_manifest(merged.values(), manifest_path)
+    summary = manifest_summary(path)
+    console.print(f"[green]{source}[/green] {len(rows)} tiles -> {path}")
+    console.print(json.dumps(summary, indent=2, sort_keys=True))
 
 
 @dataset_app.command("manifest")
@@ -109,13 +145,14 @@ def train_localizer_cmd(
     config: Annotated[Path, typer.Option()] = DEFAULT_CONFIG,
     root: Annotated[Path, typer.Option()] = Path(),
     run_id: Annotated[str, typer.Option()] = "omni1",
+    domain: Annotated[str, typer.Option()] = "terrain",
     smoke: Annotated[bool, typer.Option()] = False,
     max_steps: Annotated[int | None, typer.Option()] = None,
     batch: Annotated[int, typer.Option()] = 2,
     device: Annotated[str | None, typer.Option()] = None,
     pretrained: Annotated[bool, typer.Option()] = False,
 ) -> None:
-    """Train the recall-first ConvNeXt-T localizer."""
+    """Train a recall-first ConvNeXt-T localizer domain."""
     from .localizer import train_localizer
 
     cfg = load_config(config)
@@ -124,8 +161,9 @@ def train_localizer_cmd(
         max_steps = 20
     metrics = train_localizer(
         manifest=_manifest(root.resolve()),
-        out_dir=run_dir / "localizer",
+        out_dir=run_dir / f"localizer_{domain}",
         run_id=run_id,
+        domain=domain,
         epochs=int(cfg.localizer.get("epochs", 20)),
         batch=batch,
         lr=float(cfg.localizer.get("lr", 1e-4)),
@@ -143,7 +181,7 @@ def build_world_model_cmd(
     config: Annotated[Path, typer.Option()] = DEFAULT_CONFIG,
     root: Annotated[Path, typer.Option()] = Path(),
     run_id: Annotated[str, typer.Option()] = "omni1",
-    limit: Annotated[int, typer.Option()] = 200,
+    limit: Annotated[int, typer.Option()] = 2000,
     device: Annotated[str | None, typer.Option()] = None,
     prefer_vjepa: Annotated[bool, typer.Option()] = False,
 ) -> None:
@@ -160,6 +198,71 @@ def build_world_model_cmd(
         prefer_vjepa=prefer_vjepa,
     )
     console.print(json.dumps(metrics, indent=2, sort_keys=True))
+
+
+@frontier_app.command("qwen-smoke")
+def qwen_smoke_cmd(
+    root: Annotated[Path, typer.Option()] = Path(),
+    run_id: Annotated[str, typer.Option()] = "omni1",
+    limit: Annotated[int, typer.Option()] = 3,
+    backend: Annotated[str, typer.Option()] = "mlx",
+) -> None:
+    """Verify frozen Qwen on public Chactún positives and empty tiles."""
+    from .agent import QwenVerifier, TeacherUnavailable
+    from .corpus import read_manifest
+    from .dataset import ChactunDataset
+    from .views import montage
+
+    run_dir = _run_dir(root.resolve(), run_id)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    rows = [
+        row
+        for row in read_manifest(_manifest(root.resolve()))
+        if row.get("source") == "chactun" and row.get("split") == "test"
+    ]
+    dataset = ChactunDataset(rows, view_mode="chactun")
+    positives = []
+    negatives = []
+    for index in range(len(dataset)):
+        sample = dataset[index]
+        if float(sample["mask"].sum()) > 0 and len(positives) < limit:
+            positives.append(sample)
+        elif float(sample["mask"].sum()) == 0 and len(negatives) < limit:
+            negatives.append(sample)
+        if len(positives) >= limit and len(negatives) >= limit:
+            break
+    verifier = QwenVerifier(
+        backend=backend,
+        cache_path=run_dir / "qwen_smoke_cache.json",
+    )
+    results = []
+    for expected, sample in [(True, item) for item in positives] + [(False, item) for item in negatives]:
+        try:
+            verdict = verifier.verify(montage(sample["image"].numpy()))
+            results.append(
+                {
+                    "expected": expected,
+                    "predicted": verdict.archaeological,
+                    "confidence": verdict.confidence,
+                    "correct": verdict.archaeological == expected,
+                    "backend": verdict.backend,
+                }
+            )
+        except TeacherUnavailable as exc:
+            results.append({"expected": expected, "error": str(exc), "correct": False})
+    correct = sum(1 for row in results if row["correct"])
+    report = {
+        "correct": correct,
+        "total": len(results),
+        "results": results,
+        "backend": backend,
+    }
+    (run_dir / "qwen_smoke.json").write_text(
+        json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    console.print(json.dumps(report, indent=2, sort_keys=True))
+    if correct != len(results):
+        raise typer.Exit(1)
 
 
 @frontier_app.command("build-jev-dataset")
@@ -202,18 +305,25 @@ def build_external_jev_cmd(
     run_id: Annotated[str, typer.Option()] = "omni1",
     limit: Annotated[int, typer.Option()] = 120,
     device: Annotated[str | None, typer.Option()] = None,
+    qwen: Annotated[bool, typer.Option()] = True,
+    qwen_limit: Annotated[int, typer.Option()] = 500,
 ) -> None:
     """Build real-feature Micro-Jev evidence from public Chactún masks."""
     from .jev_external import build_external_jevs
 
     run_dir = _run_dir(root.resolve(), run_id)
+    localizer = run_dir / "localizer_chactun" / "best.pt"
+    if not localizer.is_file():
+        localizer = run_dir / "localizer_terrain" / "best.pt"
     summary = build_external_jevs(
         manifest=_manifest(root.resolve()),
-        localizer_path=run_dir / "localizer" / "best.pt",
+        localizer_path=localizer,
         out=run_dir / "jev_external.npz",
         limit=limit,
         device=device,
         world_path=run_dir / "world_model" / "jepa_predictor.pt",
+        use_qwen=qwen,
+        qwen_limit=qwen_limit,
     )
     console.print(json.dumps(summary, indent=2, sort_keys=True))
 
@@ -338,15 +448,18 @@ def evaluate_cmd(
 
     cfg = load_config(config)
     run_dir = _run_dir(root.resolve(), run_id)
-    localizer_path = run_dir / "localizer" / "best.pt"
-    if not localizer_path.is_file():
-        console.print(f"[red]localizer missing: {localizer_path}[/red]")
-        raise typer.Exit(2)
+    chactun_localizer = run_dir / "localizer_chactun" / "best.pt"
+    terrain_localizer = run_dir / "localizer_terrain" / "best.pt"
+    for path in (chactun_localizer, terrain_localizer):
+        if not path.is_file():
+            console.print(f"[red]localizer missing: {path}[/red]")
+            raise typer.Exit(2)
     result = evaluate_all(
         root=root.resolve(),
         run_dir=run_dir,
         config=cfg,
-        localizer_path=localizer_path,
+        localizer_chactun=chactun_localizer,
+        localizer_terrain=terrain_localizer,
         manifest=_manifest(root.resolve()),
         chactun_limit=limit,
         device=device,
@@ -369,12 +482,15 @@ def infer_cmd(
     aoi: Annotated[str, typer.Option()] = "circlestone",
     crops: Annotated[str, typer.Option(help="one crop name or 'all'")] = "",
     device: Annotated[str | None, typer.Option()] = None,
+    teacher: Annotated[bool, typer.Option()] = True,
 ) -> None:
     """Write frontier proposals consumed by the labeling app."""
     from .infer import infer_all, infer_aoi
 
     run_dir = _run_dir(root.resolve(), run_id)
-    localizer_path = run_dir / "localizer" / "best.pt"
+    localizer_path = run_dir / "localizer_terrain" / "best.pt"
+    if not localizer_path.is_file():
+        localizer_path = run_dir / "localizer" / "best.pt"
     if not localizer_path.is_file():
         console.print(f"[red]localizer missing: {localizer_path}[/red]")
         raise typer.Exit(2)
@@ -387,6 +503,7 @@ def infer_cmd(
             micro_jev_path=micro if micro.is_file() else None,
             world_path=world if world.is_file() else None,
             device=device,
+            use_teacher=teacher,
         )
     else:
         target = crops or aoi
@@ -397,5 +514,6 @@ def infer_cmd(
             micro_jev_path=micro if micro.is_file() else None,
             world_path=world if world.is_file() else None,
             device=device,
+            use_teacher=teacher,
         )
     console.print(json.dumps(result, indent=2, sort_keys=True))

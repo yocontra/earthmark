@@ -32,6 +32,14 @@ FOV_M: Final[float] = 512.0
 FAST_SVF_PX: Final[int] = 128
 NODATA_FLOOR: Final[float] = -9998.0
 VIEW_COUNT: Final[int] = len(VIEW_NAMES)
+CHACTUN_VIEW_NAMES: Final[tuple[str, ...]] = (
+    "panel_0",
+    "panel_1",
+    "panel_2",
+    "gradient",
+    "relief",
+    "hillshade",
+)
 
 
 def _fill(dem: np.ndarray, valid: np.ndarray) -> np.ndarray:
@@ -128,6 +136,53 @@ def derive_views(
     views = np.stack(bands).astype(np.float32)
     views[:, ~mask] = 0.0
     return np.nan_to_num(views, nan=0.0, posinf=1.0, neginf=0.0)
+
+
+def _panel_norm(panel: np.ndarray) -> np.ndarray:
+    values = panel[np.isfinite(panel)]
+    if values.size == 0:
+        return np.zeros_like(panel, dtype=np.float32)
+    low, high = np.percentile(values, [2.0, 98.0])
+    span = max(float(high - low), 1e-6)
+    return np.clip((panel - low) / span, 0.0, 1.0).astype(np.float32)
+
+
+def derive_chactun_views(
+    panels: np.ndarray,
+    resolution_m: float = 0.5,
+) -> np.ndarray:
+    """Map three Chactún visualisation panels to six localizer channels.
+
+    The first three channels preserve the public panels instead of collapsing
+    them to luminance. The remaining channels are deterministic derivatives of
+    their mean: Sobel magnitude, a 10 px local-relief residual, and a horn
+    hillshade. Panel values are visualisation intensities, not elevation, so
+    the derivatives are visual proxies; the channel ordering is nevertheless
+    identical for training and inference.
+    """
+    array = np.asarray(panels, dtype=np.float32)
+    if array.ndim != 3 or array.shape[0] < 3:
+        msg = f"panels must be (C>=3,H,W), got {array.shape}"
+        raise ValueError(msg)
+    if not np.isfinite(resolution_m) or resolution_m <= 0:
+        msg = "resolution_m must be positive"
+        raise ValueError(msg)
+    first_three = array[:3]
+    normalized = np.stack([_panel_norm(band) for band in first_three]).astype(np.float32)
+    luma = normalized.mean(axis=0)
+    gx = ndimage.sobel(luma, axis=1) / 8.0
+    gy = ndimage.sobel(luma, axis=0) / 8.0
+    gradient = _panel_norm(np.hypot(gx, gy))
+    sigma_px = max(10.0 / max(float(resolution_m), 0.05), 0.5)
+    relief = _panel_norm(luma - ndimage.gaussian_filter(luma, sigma=sigma_px, mode="nearest"))
+    hillshade = np.clip(
+        _hillshade(luma, max(float(resolution_m), 0.05), max(float(resolution_m), 0.05), azimuth_deg=315.0)
+        / 255.0,
+        0.0,
+        1.0,
+    ).astype(np.float32)
+    views = np.concatenate([normalized, gradient[None], relief[None], hillshade[None]], axis=0)
+    return np.nan_to_num(views, nan=0.0, posinf=1.0, neginf=0.0).astype(np.float32)
 
 
 def resize_views(views: np.ndarray, out_px: int = OUT_PX) -> np.ndarray:

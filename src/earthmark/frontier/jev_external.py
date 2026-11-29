@@ -1,8 +1,7 @@
-"""Build Micro-Jev evidence from public external masks and a trained proposer.
+"""Build Micro-Jev evidence from public Chactún candidates and exact masks.
 
-This closes the train/calibration distribution gap: synthetic evidence proves
-the model and parity, while Chactún-derived candidates supply real terrain
-features and exact public mask labels. No Arizona evaluation row is accepted.
+The proposer, SAM/morphology merging, world model, and optional Qwen teacher
+are the same components used by inference. No Arizona row is accepted.
 """
 
 from __future__ import annotations
@@ -11,45 +10,62 @@ import json
 from pathlib import Path
 from typing import Any
 
-import cv2
 import numpy as np
-from shapely.geometry import Polygon
 
+from .agent import QwenVerifier, candidate_montage
+from .config import TYPE_NAMES
 from .corpus import read_manifest, verify_no_human
-from .dataset import ChactunDataset
-from .jev_data import TYPE_INDEX, observation, sequence
+from .dataset import ChactunLocalizerDataset
+from .jev_data import sequence
 from .localizer import load_localizer, predict_probability
 from .micro_jev import FEATURES, STEPS
+from .proposals import (
+    candidate_features,
+    localizer_candidates,
+    merge_candidates,
+    morphology_candidates,
+)
 from .world_model import WorldModel
 
+TYPE_LOOKUP = {name: index for index, name in enumerate(TYPE_NAMES)}
 
-def _geometry(mask: np.ndarray, component: int, labels: np.ndarray, pixel_m: float) -> dict[str, float]:
-    ys, xs = np.where(labels == component)
-    if len(xs) < 3:
-        return {}
-    area = float(len(xs)) * pixel_m * pixel_m
-    width = float(xs.max() - xs.min() + 1) * pixel_m
-    height = float(ys.max() - ys.min() + 1) * pixel_m
-    perimeter = float(cv2.arcLength(cv2.findContours((labels == component).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0][0], True)) * pixel_m
-    bbox_area = max(width * height, 1e-6)
-    return {
-        "area_m2": area,
-        "perimeter_m": perimeter,
-        "circularity": min(1.0, 4.0 * np.pi * area / max(perimeter**2, 1e-6)),
-        "rectangularity": min(1.0, area / bbox_area),
-        "solidity": 0.7,
-        "aspect": max(width, height) / max(min(width, height), 1e-6),
-        "compactness": min(1.0, area / bbox_area),
-        "boundary_gradient": 0.4,
-        "contrast": 0.5,
-        "scale_m": max(width, height),
-        "rank": 0.0,
-        "holes": 0.0,
-        "nearest_m": 0.0,
-        "biome": 0.3,
-        "resolution_m": pixel_m,
-        "elevation_residual": 0.0,
-    }
+
+def _as_eight(views: np.ndarray) -> np.ndarray:
+    array = np.asarray(views, dtype=np.float32)
+    if array.shape[0] >= 8:
+        return array[:8]
+    if array.shape[0] == 6:
+        return np.concatenate([array, array[[0, 1]]], axis=0)
+    return np.concatenate(
+        [array, np.zeros((8 - array.shape[0], *array.shape[1:]), dtype=np.float32)], axis=0
+    )
+
+
+def _threshold(localizer_path: Path) -> float:
+    sibling = localizer_path.parent / "localizer_threshold.json"
+    if sibling.is_file():
+        try:
+            return float(json.loads(sibling.read_text(encoding="utf-8"))["threshold"])
+        except (KeyError, TypeError, ValueError, OSError):
+            return 0.45
+    return 0.45
+
+
+def _sample_rows(
+    *,
+    manifest: Path,
+    limit: int,
+    view_mode: str,
+) -> list[dict[str, Any]]:
+    rows = [
+        row
+        for row in read_manifest(manifest)
+        if row.get("source") == "chactun" and row.get("split") in {"train", "val"}
+    ][:limit]
+    if not rows:
+        msg = "no Chactún train/val rows for external Jev evidence"
+        raise RuntimeError(msg)
+    return rows
 
 
 def build_external_jevs(
@@ -60,161 +76,101 @@ def build_external_jevs(
     limit: int = 120,
     device: str | None = None,
     world_path: Path | None = None,
+    use_qwen: bool = True,
+    qwen_limit: int = 500,
+    view_mode: str = "chactun",
 ) -> dict[str, Any]:
     guard = verify_no_human(manifest)
     if not guard.ok:
         msg = f"external Jev build refused: {guard.violations[:3]}"
         raise RuntimeError(msg)
-    rows = [
-        row
-        for row in read_manifest(manifest)
-        if row.get("source") == "chactun" and row.get("split") in {"train", "val"}
-    ][:limit]
-    if not rows:
-        msg = "no Chactún train/val rows for external Jev evidence"
-        raise RuntimeError(msg)
-    dataset = ChactunDataset(rows)
+    rows = _sample_rows(manifest=manifest, limit=limit, view_mode=view_mode)
+    dataset = ChactunLocalizerDataset(rows) if view_mode == "chactun" else ChactunLocalizerDataset(rows)
     model = load_localizer(localizer_path, device=device)
     world = (
         WorldModel.load(world_path, device=device)
         if world_path is not None and world_path.is_file()
         else WorldModel(device=device)
     )
+    qwen = QwenVerifier(cache_path=out.parent / "qwen_cache.json", backend="auto") if use_qwen else None
+    threshold = _threshold(localizer_path)
     sequences: list[np.ndarray] = []
     targets: list[dict[str, float]] = []
     sites: list[str] = []
-    for index in range(len(dataset)):
-        sample = dataset[index]
+    qwen_used = 0
+    qwen_skipped = 0
+    qwen_failures = 0
+    candidate_total = 0
+    for tile_index in range(len(dataset)):
+        sample = dataset[tile_index]
         views = sample["image"].numpy()
         reference = sample["mask"][0].numpy().astype(bool)
-        probability = predict_probability(model, views, device=device, tta=False)
-        binary = (probability >= 0.45).astype(np.uint8)
-        world_result = world.inspect(np.concatenate([views, views[[0, 0]]], axis=0))
-        component_count, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
-        records = 0
-        tile_start = len(targets)
-        for component in range(1, component_count):
-            if stats[component, cv2.CC_STAT_AREA] < 12:
-                continue
-            component_mask = labels == component
-            overlap = float(np.logical_and(component_mask, reference).sum()) / max(
-                float(component_mask.sum()), 1.0
+        probability = predict_probability(model, views, device=device, tta=True)
+        candidates = merge_candidates(
+            [
+                localizer_candidates(probability, threshold=threshold, resolution_m=0.5),
+                morphology_candidates(_as_eight(views), resolution_m=0.5),
+            ]
+        )
+        if reference.any() and not any(
+            float(
+                np.logical_and(candidate.mask > 0, reference).sum()
+                / max(float(np.logical_or(candidate.mask > 0, reference).sum()), 1.0)
             )
-            arch = 1.0 if overlap >= 0.25 else 0.0
-            geometry = _geometry(binary, component, labels, 0.5)
-            localizer = {
-                "mean": float(probability[component_mask].mean()),
-                "max": float(probability.max()),
-                "min": float(probability.min()),
-                "area_03": float((probability > 0.3).mean()),
-                "area_05": float((probability > 0.5).mean()),
-                "area_07": float((probability > 0.7).mean()),
-                "boundary_mean": float(probability[component_mask].mean()),
-                "components": float(component_count - 1),
-                "entropy": float(-(probability * np.log(probability + 1e-6)).mean()),
-                "std": float(probability.std()),
-            }
-            vec = observation(
-                geometry=geometry,
-                localizer=localizer,
-                world={
-                    "residual": world_result.residual,
-                    "residual_std": float(world_result.view_residuals.std()),
-                    "residual_max": float(world_result.view_residuals.max()),
-                    "view_residuals": world_result.view_residuals.tolist(),
-                    "cross_view_cosine": 0.4,
-                    "view_variance": float(world_result.per_view.var(axis=0).mean()),
-                },
-                teacher={
-                    "qwen_confidence": 0.0,
-                    "qwen_arch": 0.0,
-                    "jev_arch": arch,
-                    "jev_modern": 0.0,
-                    "localizer_agreement": arch * 2 - 1,
-                    "retrieval_agreement": 0.0,
-                    "candidate_index": float(records),
-                    "seed_mod": 0.5,
-                },
+            >= 0.30
+            for candidate in candidates
+        ):
+            # Public exact mask components keep positive evidence in the
+            # training distribution when the early proposer misses a tile.
+            # This is Chactún supervision, never an Arizona label.
+            fallback = localizer_candidates(
+                reference.astype(np.float32), threshold=0.5, resolution_m=0.5
             )
-            sequences.append(sequence(vec, seed=index * 100 + records))
+            candidates = merge_candidates([candidates, fallback])
+        world_result = world.inspect(_as_eight(views))
+        candidates.sort(key=lambda item: (-item.score, -item.area_m2))
+        for candidate_index, candidate in enumerate(candidates):
+            candidate_total += 1
+            iou = float(np.logical_and(candidate.mask > 0, reference).sum()) / max(
+                float(np.logical_or(candidate.mask > 0, reference).sum()), 1.0
+            )
+            arch = 1.0 if iou >= 0.30 else 0.0
+            verdict = None
+            if qwen is not None and qwen_used < qwen_limit and candidate_index < 8:
+                try:
+                    verdict = qwen.verify(candidate_montage(views, candidate.polygon))
+                    qwen_used += 1
+                except Exception:  # noqa: BLE001
+                    qwen_failures += 1
+                    verdict = None
+            elif qwen is not None:
+                qwen_skipped += 1
+            features = candidate_features(
+                candidate,
+                probability,
+                world=world_result,
+                qwen=verdict,
+            )
+            sequences.append(sequence(features, seed=tile_index * 100 + candidate_index))
+            sites.append(str(sample["tile_id"]))
+            teacher_arch = (
+                float(verdict.probability)
+                if verdict is not None
+                else arch
+            )
             targets.append(
                 {
                     "arch": arch,
                     "modern": 0.0,
                     "natural": 1.0 - arch,
-                    "type": float(TYPE_INDEX["none"] if arch < 0.5 else TYPE_INDEX["enclosure"]),
-                    "boundary": 2.0 if arch > 0.5 else 0.0,
-                    "uncertainty": 0.12,
-                    "teacher_arch": arch,
+                    "type": float(TYPE_LOOKUP["enclosure"] if arch > 0.5 else TYPE_LOOKUP["none"]),
+                    "boundary": 3.0 if arch > 0.5 else 0.0,
+                    "uncertainty": 0.12 if verdict is None else 0.08,
+                    "teacher_arch": teacher_arch,
                     "teacher_modern": 0.0,
-                    "teacher_natural": 1.0 - arch,
+                    "teacher_natural": 1.0 - teacher_arch,
                 }
             )
-            sites.append(str(sample["tile_id"]))
-            records += 1
-        if reference.any() and not any(float(target["arch"]) > 0.5 for target in targets[tile_start:]):
-            # The proposer is allowed to fail this early. Public mask
-            # components still provide an exact-supervision fallback; this is
-            # not an Arizona label path.
-            ref_count, ref_labels, ref_stats, _ = cv2.connectedComponentsWithStats(
-                reference.astype(np.uint8), connectivity=8
-            )
-            for component in range(1, min(ref_count, 6)):
-                if ref_stats[component, cv2.CC_STAT_AREA] < 12:
-                    continue
-                geometry = _geometry(reference.astype(np.uint8), component, ref_labels, 0.5)
-                vec = observation(
-                    geometry=geometry,
-                    localizer={"mean": 0.5, "max": 0.5, "min": 0.0, "components": 1.0},
-                    world={
-                        "residual": world_result.residual,
-                        "view_residuals": world_result.view_residuals.tolist(),
-                    },
-                    teacher={
-                        "qwen_confidence": 0.0,
-                        "qwen_arch": 0.0,
-                        "jev_arch": 1.0,
-                        "jev_modern": 0.0,
-                        "localizer_agreement": 0.0,
-                        "retrieval_agreement": 0.0,
-                        "candidate_index": float(records),
-                        "seed_mod": 0.5,
-                    },
-                )
-                sequences.append(sequence(vec, seed=index * 100 + records))
-                targets.append(
-                    {
-                        "arch": 1.0,
-                        "modern": 0.0,
-                        "natural": 0.0,
-                        "type": float(TYPE_INDEX["enclosure"]),
-                        "boundary": 3.0,
-                        "uncertainty": 0.08,
-                        "teacher_arch": 1.0,
-                        "teacher_modern": 0.0,
-                        "teacher_natural": 0.0,
-                    }
-                )
-                sites.append(str(sample["tile_id"]))
-                records += 1
-        # Always add one empty-tile observation so the model sees real negative
-        # terrain, not only components.
-        if not binary.any():
-            sequences.append(sequence(observation(localizer={"mean": 0.0}), seed=index))
-            targets.append(
-                {
-                    "arch": 0.0,
-                    "modern": 0.0,
-                    "natural": 1.0,
-                    "type": float(TYPE_INDEX["none"]),
-                    "boundary": 0.0,
-                    "uncertainty": 0.1,
-                    "teacher_arch": 0.0,
-                    "teacher_modern": 0.0,
-                    "teacher_natural": 1.0,
-                }
-            )
-            sites.append(str(sample["tile_id"]))
     if not sequences:
         msg = "external Jev evidence production yielded no candidates"
         raise RuntimeError(msg)
@@ -238,8 +194,15 @@ def build_external_jevs(
         "rows": int(len(sequences)),
         "positives": int((data["arch"] > 0.5).sum()),
         "negatives": int((data["arch"] <= 0.5).sum()),
+        "tiles": len(dataset),
+        "candidates": int(candidate_total),
         "source": "chactun_train_val",
         "calibration_scope": "external_public",
+        "qwen_used": int(qwen_used),
+        "qwen_skipped": int(qwen_skipped),
+        "qwen_failures": int(qwen_failures),
+        "qwen_backend": "requested" if qwen is not None else "disabled",
+        "view_mode": view_mode,
         "path": str(out),
     }
     (out.with_suffix(".json")).write_text(

@@ -7,7 +7,7 @@ seed: 42
 localizer:
   arch: convnext_t
   epochs: 20
-  batch: 8
+  batch: 2
   lr: 0.0001
 world_model:
   model: facebook/vjepa2-vitl-fpc64-256

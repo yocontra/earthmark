@@ -8,6 +8,8 @@ from typing import Any, Final
 
 import httpx
 
+from .base import SourceTile
+
 FEATURESERVER: Final[str] = "https://services-eu1.arcgis.com/HyjXgkV6KGMSF3jt/arcgis/rest/services/SMROpenData/FeatureServer/0/query"
 LICENSE: Final[str] = "CC BY 4.0"
 PAGE: Final[int] = 2000
@@ -43,6 +45,35 @@ def fetch(out: Path, *, limit: int | None = None) -> Path:
         encoding="utf-8",
     )
     return out
+
+
+def build_rows(labels_path: Path, dem_dir: Path) -> list[SourceTile]:
+    """Build weak SMR rows only when a real LiDAR tile exists."""
+    payload = json.loads(labels_path.read_text(encoding="utf-8"))
+    rows: list[SourceTile] = []
+    for feature in payload.get("features", []):
+        properties = feature.get("properties", {})
+        identifier = str(properties.get("OBJECTID", properties.get("SMR_ID", len(rows))))
+        matches = sorted(dem_dir.glob(f"*{identifier}*.tif"))
+        if not matches:
+            continue
+        rows.append(
+            SourceTile(
+                tile_id=f"ie_{identifier}",
+                source="ireland",
+                region="ireland",
+                biome="temperate",
+                split="val" if len(rows) % 10 == 8 else "train",
+                crs="EPSG:2157",
+                gsd_m=1.0,
+                fov_m=1000.0,
+                dem_path=str(matches[0]),
+                label_path=str(labels_path),
+                label_kind="public_external_weak",
+                license=LICENSE,
+            )
+        )
+    return rows
 
 
 def summary(path: Path) -> dict[str, Any]:

@@ -199,6 +199,7 @@ class QuantizedMicroJev:
     lut: np.ndarray
     spec: FeatureSpec
     metadata: dict[str, Any]
+    calibration_lut: dict[str, np.ndarray] | None = None
 
     @classmethod
     def from_model(
@@ -209,6 +210,7 @@ class QuantizedMicroJev:
         *,
         temperature: float = 1.0,
         metadata: dict[str, Any] | None = None,
+        probability_lut: dict[str, np.ndarray] | None = None,
     ) -> QuantizedMicroJev:
         model.eval()
         sequence = torch.from_numpy(np.asarray(calibration, dtype=np.float32))
@@ -261,6 +263,16 @@ class QuantizedMicroJev:
 
         logits = np.arange(-128, 128, dtype=np.float32) / 127.0 * LOGIT_SCALE
         lut = np.rint(255.0 / (1.0 + np.exp(-logits / max(temperature, 1e-3)))).clip(0, 255).astype(np.uint8)
+        calibrated = (
+            {name: np.asarray(values, dtype=np.uint8).clip(0, 255) for name, values in probability_lut.items()}
+            if probability_lut is not None
+            else None
+        )
+        if calibrated is not None:
+            for values in calibrated.values():
+                if values.shape != (256,):
+                    msg = "probability_lut entries must have shape (256,)"
+                    raise ValueError(msg)
         return cls(
             x_scale=x_scale,
             h_scale=h_scale,
@@ -274,6 +286,7 @@ class QuantizedMicroJev:
             lut=lut,
             spec=spec,
             metadata=metadata or {},
+            calibration_lut=calibrated,
         )
 
     def _fixed_logits_np(self, x: np.ndarray) -> dict[str, np.ndarray]:
@@ -324,7 +337,12 @@ class QuantizedMicroJev:
                 # Softmax on the logit scale; typed heads have >1 channel.
                 output[name] = values.astype(np.float64)
             else:
-                output[name] = self.lut[q].astype(np.float32) / 255.0
+                table = (
+                    self.calibration_lut.get(name, self.lut)
+                    if self.calibration_lut is not None
+                    else self.lut
+                )
+                output[name] = table[q].astype(np.float32) / 255.0
         return output
 
     def predict_np(self, sequence: np.ndarray) -> JevOutput:
@@ -358,15 +376,19 @@ class QuantizedMicroJev:
             "spec": {"names": self.spec.names, "low": self.spec.low, "high": self.spec.high},
         }
         with path.open("wb") as handle:
-            np.savez_compressed(
-                handle,
-                header=np.asarray(json.dumps(header, sort_keys=True)),
-                w1=self.w1,
-                b1=self.b1,
-                lut=self.lut,
-                **{f"head_w_{name}": value for name, value in self.head_w.items()},
-                **{f"head_b_{name}": value for name, value in self.head_b.items()},
-            )
+            arrays: dict[str, np.ndarray] = {
+                "header": np.asarray(json.dumps(header, sort_keys=True)),
+                "w1": self.w1,
+                "b1": self.b1,
+                "lut": self.lut,
+            }
+            arrays.update({f"head_w_{name}": value for name, value in self.head_w.items()})
+            arrays.update({f"head_b_{name}": value for name, value in self.head_b.items()})
+            if self.calibration_lut is not None:
+                arrays.update(
+                    {f"cal_{name}": value for name, value in self.calibration_lut.items()}
+                )
+            np.savez_compressed(handle, **arrays)
         return path
 
     @classmethod
@@ -385,6 +407,11 @@ class QuantizedMicroJev:
                 name: data[f"head_b_{name}"]
                 for name in ("arch", "modern", "natural", "type", "boundary", "uncertainty")
             }
+            calibration_lut = {
+                name: data[f"cal_{name}"]
+                for name in ("arch", "modern", "natural")
+                if f"cal_{name}" in data
+            }
             return cls(
                 x_scale=float(header["x_scale"]),
                 h_scale=float(header["h_scale"]),
@@ -398,6 +425,7 @@ class QuantizedMicroJev:
                 lut=data["lut"],
                 spec=spec,
                 metadata=header.get("metadata", {}),
+                calibration_lut=calibration_lut or None,
             )
 
 
@@ -472,10 +500,17 @@ def _train_loss(output: dict[str, torch.Tensor], batch: dict[str, torch.Tensor])
     teacher_arch = batch["teacher_arch"].float()
     teacher_modern = batch["teacher_modern"].float()
     teacher_natural = batch["teacher_natural"].float()
+    def balanced_bce(prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        frequency = target.mean().clamp(1e-4, 1.0 - 1e-4)
+        positive_weight = (1.0 / frequency).clamp(1.0, 5.0)
+        negative_weight = (1.0 / (1.0 - frequency)).clamp(1.0, 5.0)
+        weight = torch.where(target > 0.5, positive_weight, negative_weight)
+        return F.binary_cross_entropy(prediction, target, weight=weight)
+
     bce = (
-        F.binary_cross_entropy(output["archaeological"], arch)
-        + F.binary_cross_entropy(output["modern"], modern)
-        + F.binary_cross_entropy(output["natural"], natural)
+        balanced_bce(output["archaeological"], arch)
+        + balanced_bce(output["modern"], modern)
+        + balanced_bce(output["natural"], natural)
     ) / 3.0
     type_ce = F.cross_entropy(output["type"], type_target)
     boundary_ce = F.cross_entropy(output["boundary"], boundary_target)

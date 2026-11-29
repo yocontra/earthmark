@@ -133,12 +133,32 @@ def parse_json(raw: str) -> dict[str, Any]:
 def _png_bytes(views: np.ndarray) -> bytes:
     import cv2  # noqa: PLC0415
 
-    image = montage(views)
+    array = np.asarray(views)
+    image = array if array.ndim == 3 and array.shape[2] == 3 and array.shape[0] > 3 else montage(views)
+    if image.dtype != np.uint8:
+        image = np.clip(image, 0.0, 1.0)
+        image = (image * 255.0).astype(np.uint8)
     ok, encoded = cv2.imencode(".png", cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
     if not ok:
         msg = "could not encode montage"
         raise TeacherUnavailable(msg)
     return encoded.tobytes()
+
+
+def candidate_montage(views: np.ndarray, polygon: Any) -> np.ndarray:
+    """Render the standard terrain montage with one candidate outline."""
+    import cv2  # noqa: PLC0415
+
+    image = montage(views).copy()
+    coordinates = np.asarray(polygon.exterior.coords[:-1], dtype=np.float32)
+    if coordinates.size:
+        height, width = views.shape[-2:]
+        scale_x = image.shape[1] / max(width, 1)
+        scale_y = image.shape[0] / max(height, 1)
+        points = np.rint(coordinates * np.asarray([scale_x, scale_y])).astype(np.int32)
+        cv2.polylines(image, [points.reshape(-1, 1, 2)], True, (255, 255, 255), 2)
+        cv2.polylines(image, [points.reshape(-1, 1, 2)], True, (220, 60, 40), 1)
+    return image
 
 
 class QwenVerifier:

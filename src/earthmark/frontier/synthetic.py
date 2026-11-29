@@ -111,8 +111,10 @@ def _draw_rect(
 def _positive(
     rng: np.random.Generator, dem: np.ndarray
 ) -> tuple[np.ndarray, str, dict[str, Any]]:
+    """Draw visible walls into dem and return the filled outer target mask."""
     size = dem.shape[0]
-    mask = np.zeros((size, size), dtype=np.uint8)
+    walls = np.zeros((size, size), dtype=np.uint8)
+    target = np.zeros((size, size), dtype=np.uint8)
     primitive = str(rng.choice(PRIMITIVES))
     meta: dict[str, Any] = {"primitive": primitive}
     cx = int(rng.integers(size // 5, size * 4 // 5))
@@ -122,10 +124,11 @@ def _positive(
 
     if primitive == "ring":
         radius = int(rng.integers(8, 65))
-        cv2.circle(mask, (cx, cy), radius, 255, wall)
+        cv2.circle(walls, (cx, cy), radius, 255, wall)
+        cv2.circle(target, (cx, cy), radius, 255, -1)
         for _ in range(int(rng.integers(0, 4))):
             a0 = rng.uniform(0, 360)
-            cv2.ellipse(mask, (cx, cy), (radius, radius), 0, a0, a0 + 25, 0, wall)
+            cv2.ellipse(walls, (cx, cy), (radius, radius), 0, a0, a0 + 25, 0, wall)
         cv2.circle(dem, (cx, cy), radius, float(dem[cy, cx] + height), wall)
         meta.update({"radius_m": radius * 0.5, "gaps": int(rng.integers(0, 4))})
     elif primitive == "compound":
@@ -133,14 +136,15 @@ def _positive(
         h = int(rng.integers(20, 120))
         x0, y0 = cx - w // 2, cy - h // 2
         x1, y1 = x0 + w, y0 + h
-        _draw_rect(dem, mask, x0, y0, x1, y1, wall + 1, height)
+        _draw_rect(dem, walls, x0, y0, x1, y1, wall + 1, height)
+        cv2.rectangle(target, (x0, y0), (x1, y1), 255, -1)
         for _ in range(int(rng.integers(0, 5))):
             if rng.random() < 0.5:
                 x = int(rng.integers(x0 + 4, max(x0 + 5, x1 - 4)))
-                _draw_rect(dem, mask, x, y0, x, y1, wall, height * 0.85)
+                _draw_rect(dem, walls, x, y0, x, y1, wall, height * 0.85)
             else:
                 y = int(rng.integers(y0 + 4, max(y0 + 5, y1 - 4)))
-                _draw_rect(dem, mask, x0, y, x1, y, wall, height * 0.85)
+                _draw_rect(dem, walls, x0, y, x1, y, wall, height * 0.85)
         meta.update({"width_m": w * 0.5, "height_m": h * 0.5})
     elif primitive == "room_block":
         rooms = int(rng.integers(3, 25))
@@ -151,17 +155,19 @@ def _positive(
             h = int(rng.integers(8, 24))
             x = x0 + int(rng.integers(0, 55))
             y = y0 + int(rng.integers(0, 45))
-            _draw_rect(dem, mask, x, y, x + w, y + h, wall, height)
+            _draw_rect(dem, walls, x, y, x + w, y + h, wall, height)
+            cv2.rectangle(target, (x, y), (x + w, y + h), 255, -1)
         meta["rooms"] = rooms
     elif primitive == "mound":
         radius = int(rng.integers(12, 90))
-        cv2.ellipse(mask, (cx, cy), (radius, int(radius * rng.uniform(0.6, 1.0))), 0, 0, 360, 255, -1)
-        dem += cv2.GaussianBlur(mask.astype(np.float32) / 255.0, (0, 0), radius * 0.35) * MOUND_HEIGHT_M
+        cv2.ellipse(target, (cx, cy), (radius, int(radius * rng.uniform(0.6, 1.0))), 0, 0, 360, 255, -1)
+        dem += cv2.GaussianBlur(target.astype(np.float32) / 255.0, (0, 0), radius * 0.35) * MOUND_HEIGHT_M
         meta["radius_m"] = radius * 0.5
     elif primitive == "linear":
         p0 = (int(rng.integers(10, size - 10)), int(rng.integers(10, size - 10)))
         p1 = (int(rng.integers(10, size - 10)), int(rng.integers(10, size - 10)))
-        cv2.line(mask, p0, p1, 255, wall + 1)
+        cv2.line(walls, p0, p1, 255, wall + 1)
+        cv2.line(target, p0, p1, 255, max(wall + 2, 5))
         cv2.line(dem, p0, p1, float(dem[p0[1], p0[0]] + height), wall + 1)
         meta["length_m"] = float(np.hypot(p1[0] - p0[0], p1[1] - p0[1]) * 0.5)
     else:  # hydrology
@@ -172,11 +178,13 @@ def _positive(
             ],
             dtype=np.int32,
         )
-        cv2.polylines(mask, [pts], False, 255, wall + 2)
+        cv2.polylines(walls, [pts], False, 255, wall + 2)
+        cv2.polylines(target, [pts], False, 255, 5)
         cv2.polylines(dem, [pts], False, float(dem[pts[0, 1], pts[0, 0]] + CANAL_DEPTH_M), wall + 2)
         meta["length_m"] = float(cv2.arcLength(pts.astype(np.float32), False) * 0.5)
 
-    return mask, primitive, meta
+    meta["wall_pixels"] = int((walls > 0).sum())
+    return target, primitive, meta
 
 
 def _hard_negative(rng: np.random.Generator, dem: np.ndarray) -> dict[str, Any]:

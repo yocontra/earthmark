@@ -16,8 +16,14 @@ from torch import nn
 from torch.utils.data import DataLoader
 
 from ..model import resolve_device
+from .augment import augment
 from .config import LOCALIZER_BANDS
-from .dataset import ChactunDataset, MixedLocalizerDataset, SyntheticDataset
+from .dataset import (
+    ChactunDataset,
+    ChactunLocalizerDataset,
+    MixedLocalizerDataset,
+    SyntheticDataset,
+)
 from .corpus import read_manifest
 
 IN_CHANNELS: Final[int] = len(LOCALIZER_BANDS)
@@ -25,7 +31,8 @@ MIN_AREA_M2: Final[float] = 3.0
 MAX_AREA_M2: Final[float] = 50_000.0
 PIXEL_AREA_M2: Final[float] = 0.25
 DEFAULT_THRESHOLD: Final[float] = 0.45
-DEFAULT_STEPS_PER_EPOCH: Final[int] = 512
+DEFAULT_STEPS_PER_EPOCH: Final[int] = 128
+GRAD_ACCUM: Final[int] = 4
 
 
 class ConvNextUNet(nn.Module):
@@ -108,8 +115,14 @@ def soft_dice(logits: torch.Tensor, target: torch.Tensor, eps: float = 1e-6) -> 
     return 1.0 - ((2.0 * intersection + eps) / (denominator + eps)).mean()
 
 
-def segmentation_loss(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    bce = F.binary_cross_entropy_with_logits(logits, target)
+def segmentation_loss(
+    logits: torch.Tensor,
+    target: torch.Tensor,
+    *,
+    pos_weight: float = 5.0,
+) -> torch.Tensor:
+    weight = torch.tensor(float(pos_weight), device=logits.device, dtype=logits.dtype)
+    bce = F.binary_cross_entropy_with_logits(logits, target, pos_weight=weight)
     return 0.55 * bce + 0.35 * soft_dice(logits, target) + 0.10 * boundary_loss(logits, target)
 
 
@@ -127,24 +140,109 @@ def _device(prefer: str | None = None) -> torch.device:
 def _loaders(
     manifest: Path | None,
     *,
+    domain: str,
     batch: int,
-    synthetic_fraction: float = 0.7,
+    synthetic_fraction: float = 0.5,
     length: int = 4096,
     seed: int = 42,
 ) -> DataLoader[dict[str, Any]]:
+    if domain not in {"terrain", "chactun"}:
+        msg = f"unknown domain {domain!r}"
+        raise ValueError(msg)
     real = None
     if manifest is not None and manifest.is_file():
         rows = read_manifest(manifest)
-        chactun = [row for row in rows if row.get("split") == "train"]
+        chactun = [
+            row
+            for row in rows
+            if row.get("source") == "chactun" and row.get("split") == "train"
+        ]
         if chactun:
-            real = ChactunDataset(chactun)
-    dataset = MixedLocalizerDataset(
-        synthetic=SyntheticDataset(seed=seed, length=length),
-        real=real,
-        synthetic_fraction=synthetic_fraction if real is not None else 1.0,
-        length=length,
-    )
+            real = (
+                ChactunLocalizerDataset(chactun)
+                if domain == "chactun"
+                else ChactunDataset(chactun, view_mode="terrain")
+            )
+    if domain == "chactun" and real is not None:
+        dataset: Any = real
+    else:
+        dataset = MixedLocalizerDataset(
+            synthetic=SyntheticDataset(seed=seed, length=length),
+            real=real,
+            synthetic_fraction=synthetic_fraction if real is not None else 1.0,
+            length=length,
+        )
     return DataLoader(dataset, batch_size=batch, shuffle=False, num_workers=0)
+
+
+def _augmented_batch(
+    image: torch.Tensor,
+    mask: torch.Tensor,
+    *,
+    step: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    images: list[np.ndarray] = []
+    masks: list[np.ndarray] = []
+    for index in range(image.shape[0]):
+        aug_image, aug_mask = augment(
+            image[index].numpy(),
+            mask[index].numpy(),
+            seed=step * 10_000 + index,
+        )
+        images.append(aug_image)
+        masks.append(aug_mask)
+    return torch.from_numpy(np.stack(images)), torch.from_numpy(np.stack(masks))
+
+
+def _validation_rows(manifest: Path | None) -> list[dict[str, Any]]:
+    if manifest is None or not manifest.is_file():
+        return []
+    rows = read_manifest(manifest)
+    return [
+        row
+        for row in rows
+        if row.get("source") == "chactun" and row.get("split") == "val"
+    ]
+
+
+def select_threshold(
+    model: nn.Module,
+    rows: list[dict[str, Any]],
+    *,
+    domain: str,
+    device: str | None = None,
+    limit: int = 96,
+) -> float:
+    """Choose the threshold maximizing pixel F1 at IoU 0.5 on validation."""
+    if not rows:
+        return DEFAULT_THRESHOLD
+    dataset: Any
+    if domain == "chactun":
+        dataset = ChactunLocalizerDataset(rows[:limit])
+    else:
+        dataset = ChactunDataset(rows[:limit], view_mode="terrain")
+    probabilities: list[np.ndarray] = []
+    targets: list[np.ndarray] = []
+    for index in range(len(dataset)):
+        sample = dataset[index]
+        probabilities.append(
+            predict_probability(model, sample["image"].numpy(), device=device, tta=False)
+        )
+        targets.append(sample["mask"][0].numpy() > 0.5)
+    best_threshold = DEFAULT_THRESHOLD
+    best_f1 = -1.0
+    for threshold in np.arange(0.20, 0.801, 0.05):
+        tp = fp = fn = 0.0
+        for probability, target in zip(probabilities, targets, strict=True):
+            predicted = probability >= float(threshold)
+            tp += float(np.logical_and(predicted, target).sum())
+            fp += float(np.logical_and(predicted, ~target).sum())
+            fn += float(np.logical_and(~predicted, target).sum())
+        f1 = 2.0 * tp / max(2.0 * tp + fp + fn, 1e-6)
+        if f1 > best_f1:
+            best_f1 = float(f1)
+            best_threshold = float(threshold)
+    return round(best_threshold, 2)
 
 
 def train_localizer(
@@ -152,6 +250,7 @@ def train_localizer(
     manifest: Path | None,
     out_dir: Path,
     run_id: str,
+    domain: str = "terrain",
     epochs: int = 20,
     batch: int = 2,
     lr: float = 1e-4,
@@ -161,51 +260,91 @@ def train_localizer(
     device: str | None = None,
     pretrained: bool = False,
 ) -> dict[str, Any]:
-    """Train the proposal localizer and write a checkpoint + metrics JSON."""
+    """Train one localizer domain and write a checkpoint + metrics JSON."""
+    if domain not in {"terrain", "chactun"}:
+        msg = f"unknown domain {domain!r}"
+        raise ValueError(msg)
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed)
     np.random.seed(seed)
     dev = _device(device)
     model = build_localizer(pretrained=pretrained).to(dev)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(epochs, 1))
-    loader = _loaders(manifest, batch=batch, seed=seed, length=256 if smoke else 4096)
+    loader = _loaders(
+        manifest,
+        domain=domain,
+        batch=batch,
+        seed=seed,
+        length=256 if smoke else 4096,
+    )
     iterator = iter(loader)
     step = 0
+    micro_step = 0
     limit = max_steps if max_steps is not None else (20 if smoke else epochs * DEFAULT_STEPS_PER_EPOCH)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(limit, 1))
     history: list[dict[str, float]] = []
     started = time.time()
     best = float("inf")
     best_state = {key: value.detach().clone() for key, value in model.state_dict().items()}
     model.train()
+    optimizer.zero_grad(set_to_none=True)
+    last_loss = 1.0
     while step < limit:
         try:
             batch_data = next(iterator)
         except StopIteration:
             iterator = iter(loader)
             batch_data = next(iterator)
-        image = batch_data["image"].to(dev, dtype=torch.float32)
-        mask = batch_data["mask"].to(dev, dtype=torch.float32)
+        image_cpu, mask_cpu = _augmented_batch(
+            batch_data["image"].detach().cpu(),
+            batch_data["mask"].detach().cpu(),
+            step=micro_step,
+        )
+        image = image_cpu.to(dev, dtype=torch.float32)
+        mask = mask_cpu.to(dev, dtype=torch.float32)
         logits = model(image)
         loss = segmentation_loss(logits, mask)
-        optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        optimizer.step()
-        step += 1
-        if step % 5 == 0 or step == 1:
-            history.append({"step": float(step), "loss": float(loss.detach().cpu())})
-            print(f"step={step} loss={float(loss.detach().cpu()):.4f}", flush=True)
-        if step % 50 == 0:
-            scheduler.step()
-        current_loss = float(loss.detach().cpu())
-        if current_loss < best:
-            best = current_loss
-            best_state = {key: value.detach().clone() for key, value in model.state_dict().items()}
+        (loss / GRAD_ACCUM).backward()
+        micro_step += 1
+        last_loss = float(loss.detach().cpu())
+        if micro_step % GRAD_ACCUM == 0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            step += 1
+            if step % 5 == 0 or step == 1:
+                history.append({"step": float(step), "loss": last_loss})
+                print(f"step={step} loss={last_loss:.4f}", flush=True)
+            if step % 50 == 0:
+                scheduler.step()
+            if step % 100 == 0:
+                torch.save(
+                    {
+                        "model": model.state_dict(),
+                        "config": {
+                            "in_channels": IN_CHANNELS,
+                            "pretrained": pretrained,
+                            "run_id": run_id,
+                            "domain": domain,
+                            "threshold": DEFAULT_THRESHOLD,
+                        },
+                        "step": step,
+                        "history": history,
+                        "partial": True,
+                    },
+                    out_dir / "best.pt",
+                )
+            if last_loss < best:
+                best = last_loss
+                best_state = {
+                    key: value.detach().clone() for key, value in model.state_dict().items()
+                }
     if not history or history[-1]["step"] != float(step):
-        history.append({"step": float(step), "loss": float(loss.detach().cpu())})
+        history.append({"step": float(step), "loss": last_loss})
     model.load_state_dict(best_state)
     model.eval()
+    val_rows = _validation_rows(manifest)
+    threshold = select_threshold(model, val_rows, domain=domain, device=device)
     positive_image = None
     positive_mask = None
     for candidate in loader:
@@ -218,32 +357,45 @@ def train_localizer(
         if positive_image is not None:
             break
     if positive_image is None or positive_mask is None:
-        msg = "localizer smoke found no positive tile"
+        msg = f"localizer smoke found no positive tile for domain {domain}"
         raise RuntimeError(msg)
     with torch.no_grad():
         probability = torch.sigmoid(model(positive_image.to(dev)))[0, 0].cpu().numpy()
     positive = float(positive_mask.sum())
-    predicted = int((probability >= DEFAULT_THRESHOLD).sum())
+    predicted = int((probability >= threshold).sum())
     checkpoint = out_dir / "best.pt"
     torch.save(
         {
             "model": model.state_dict(),
-            "config": {"in_channels": IN_CHANNELS, "pretrained": pretrained, "run_id": run_id},
+            "config": {
+                "in_channels": IN_CHANNELS,
+                "pretrained": pretrained,
+                "run_id": run_id,
+                "domain": domain,
+                "threshold": threshold,
+            },
             "step": step,
             "history": history,
         },
         checkpoint,
     )
+    (out_dir / "localizer_threshold.json").write_text(
+        json.dumps({"domain": domain, "threshold": threshold, "val_rows": len(val_rows)}, indent=2)
+        + "\n",
+        encoding="utf-8",
+    )
     first = history[0]["loss"] if history else float("nan")
     last = history[-1]["loss"] if history else float("nan")
     metrics = {
         "run_id": run_id,
+        "domain": domain,
         "device": str(dev),
         "steps": step,
         "epochs_requested": epochs,
         "first_loss": first,
         "last_loss": last,
         "loss_reduction": first - last,
+        "threshold": threshold,
         "smoke_positive_pixels": positive,
         "smoke_predicted_pixels": predicted,
         "smoke_nonempty": predicted > 0,

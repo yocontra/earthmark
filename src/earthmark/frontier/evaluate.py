@@ -1,24 +1,27 @@
-"""Honest external and Arizona evaluation for the Omni frontier stack."""
+"""Honest external and Arizona evaluation for the final candidate pipeline."""
 
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final
 
 import cv2
 import geopandas as gpd
 import numpy as np
-from shapely.geometry import Polygon
 
 from .config import FrontierConfig
 from .corpus import read_manifest, verify_no_human
-from .localizer import load_localizer, predict_probability, predict_views
-from .views import build_views_from_aoi
+from .infer import candidate_proposals
+from .jev_data import sequence
+from .micro_jev import JevOutput, QuantizedMicroJev, decision_policy
+from .proposals import Candidate, candidate_features, localizer_candidates, merge_candidates, morphology_candidates
 
 AZ_SAMPLE: Final[Path] = Path("data_hires/labels/sample_frozen.gpkg")
 AZ_HUMAN: Final[Path] = Path("data_hires/labels/human.gpkg")
+UK_LABELS: Final[Path] = Path("data/frontier/raw/uk/HE_AIM.geojson")
+IRELAND_LABELS: Final[Path] = Path("data/frontier/raw/ireland/SMR.geojson")
 CROP_SIZE: Final[int] = 1024
 MATCH_IOU: Final[float] = 0.30
 SAMPLE_IOU: Final[float] = 0.50
@@ -47,14 +50,6 @@ class Gate:
         }
 
 
-def _metric_polygon_iou(reference: Polygon, candidate: Polygon, pixel_m: float) -> float:
-    if reference.is_empty or candidate.is_empty:
-        return 0.0
-    intersection = reference.intersection(candidate).area
-    union = reference.union(candidate).area
-    return float(intersection / union) if union > 0 else 0.0
-
-
 def _mask_iou(reference: np.ndarray, candidate: np.ndarray) -> float:
     intersection = np.logical_and(reference, candidate).sum()
     union = np.logical_or(reference, candidate).sum()
@@ -62,7 +57,6 @@ def _mask_iou(reference: np.ndarray, candidate: np.ndarray) -> float:
 
 
 def _average_precision(reference: np.ndarray, probability: np.ndarray) -> float:
-    """Threshold-sweep AP for one binary mask (pixel-level)."""
     truth = np.asarray(reference).astype(bool).ravel()
     scores = np.asarray(probability, dtype=np.float32).ravel()
     if truth.sum() == 0:
@@ -76,6 +70,16 @@ def _average_precision(reference: np.ndarray, probability: np.ndarray) -> float:
     recall = np.concatenate([[0.0], recall])
     precision = np.concatenate([[1.0], precision])
     return float(np.sum((recall[1:] - recall[:-1]) * precision[1:]))
+
+
+def _threshold(localizer_path: Path) -> float:
+    sibling = localizer_path.parent / "localizer_threshold.json"
+    if sibling.is_file():
+        try:
+            return float(json.loads(sibling.read_text(encoding="utf-8"))["threshold"])
+        except (KeyError, TypeError, ValueError, OSError):
+            return 0.45
+    return 0.45
 
 
 def _crop_meta(root: Path, crop: str) -> dict[str, Any]:
@@ -103,33 +107,37 @@ def _geometry_to_mask(geometry: Any, meta: dict[str, Any], size: int = CROP_SIZE
     return mask
 
 
-def _reference_frames(path: Path, crop: str, meta: dict[str, Any]) -> list[dict[str, Any]]:
-    if not path.is_file():
-        return []
-    frame = gpd.read_file(path, layer="features", engine="pyogrio")
-    if "crop" in frame.columns:
-        frame = frame[frame["crop"].astype(str) == crop]
-    else:
-        frame = frame[frame["feature_id"].astype(str) == crop]
-    records: list[dict[str, Any]] = []
-    for _, row in frame.iterrows():
-        geometry = row.geometry
-        if geometry is None:
-            continue
-        records.append(
-            {
-                "feature_id": str(row.get("feature_id", "")),
-                "mask": _geometry_to_mask(geometry, meta),
-                "geometry": geometry,
-            }
+def _jev_output(payload: dict[str, Any]) -> JevOutput | None:
+    if not payload:
+        return None
+    try:
+        return JevOutput(
+            archaeological=float(payload["archaeological"]),
+            modern=float(payload["modern"]),
+            natural=float(payload["natural"]),
+            type_probs=tuple(float(value) for value in payload.get("type_probs", ())),
+            boundary_probs=tuple(float(value) for value in payload.get("boundary_probs", ())),
+            uncertainty=float(payload.get("uncertainty", 1.0)),
         )
-    return records
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
-def _predict_crop(root: Path, crop: str, model: Any, *, device: str | None = None) -> np.ndarray:
-    views, _ = build_views_from_aoi(root, crop, out_px=512)
-    mask = predict_views(model, views, device=device, tta=False)
-    return cv2.resize(mask, (CROP_SIZE, CROP_SIZE), interpolation=cv2.INTER_NEAREST)
+def _accepted(candidates: list[Candidate]) -> list[Candidate]:
+    accepted: list[Candidate] = []
+    for candidate in candidates:
+        output = _jev_output(candidate.meta.get("jev", {}))
+        if output is not None and decision_policy(output) == "accept":
+            accepted.append(candidate)
+    return accepted
+
+
+def _candidate_mask(candidate: Candidate, size: int = CROP_SIZE) -> np.ndarray:
+    return cv2.resize(
+        np.asarray(candidate.mask, dtype=np.uint8),
+        (size, size),
+        interpolation=cv2.INTER_NEAREST,
+    )
 
 
 def _bootstrap_ci(values: list[float], *, seed: int = 42) -> tuple[float, float]:
@@ -147,23 +155,64 @@ def evaluate_chactun(
     *,
     limit: int | None = None,
     device: str | None = None,
+    micro_jev_path: Path | None = None,
+    world_path: Path | None = None,
 ) -> dict[str, Any]:
-    rows = [row for row in read_manifest(manifest) if row.get("source") == "chactun" and row.get("split") == "test"]
+    rows = [
+        row
+        for row in read_manifest(manifest)
+        if row.get("source") == "chactun" and row.get("split") == "test"
+    ]
     if limit:
         rows = rows[:limit]
-    model = load_localizer(localizer_path, device=device)
     from .dataset import ChactunDataset  # noqa: PLC0415
+    from .localizer import load_localizer, predict_probability  # noqa: PLC0415
 
-    dataset = ChactunDataset(rows)
+    dataset = ChactunDataset(rows, view_mode="chactun")
+    model = load_localizer(localizer_path, device=device)
+    threshold = _threshold(localizer_path)
+    packet = QuantizedMicroJev.load(micro_jev_path) if micro_jev_path and micro_jev_path.is_file() else None
+    world = None
+    if world_path is not None and world_path.is_file():
+        from .world_model import WorldModel  # noqa: PLC0415
+
+        world = WorldModel.load(world_path, device=device)
     ious: list[float] = []
     aps: list[float] = []
+    candidate_counts: list[int] = []
+    accepted_counts: list[int] = []
     for index in range(len(dataset)):
         sample = dataset[index]
         views = sample["image"].numpy()
-        probability = predict_probability(model, views, device=device, tta=False)
+        probability = predict_probability(model, views, device=device, tta=True)
+        candidates = merge_candidates(
+            [
+                localizer_candidates(probability, threshold=threshold, resolution_m=0.5),
+                morphology_candidates(np.concatenate([views, views[[0, 1]]], axis=0), resolution_m=0.5),
+            ]
+        )
+        world_result = world.inspect(np.concatenate([views, views[[0, 1]]], axis=0)) if world is not None else None
+        scored: list[Candidate] = []
+        for candidate in candidates:
+            if packet is None:
+                continue
+            features = candidate_features(candidate, probability, world=world_result)
+            jev = packet.predict_np(sequence(features, seed=index))
+            scored.append(
+                replace(candidate, score=float(jev.archaeological), meta={**candidate.meta, "jev": jev.as_dict()})
+            )
+        accepted = _accepted(scored)
         reference = sample["mask"][0].numpy().astype(bool)
-        ious.append(_mask_iou(reference, probability >= 0.45))
-        aps.append(_average_precision(reference, probability))
+        score_map = np.zeros_like(probability)
+        for candidate in accepted:
+            score_map = np.maximum(score_map, candidate.mask.astype(np.float32) * candidate.score)
+        prediction = np.zeros_like(reference)
+        for candidate in accepted:
+            prediction |= candidate.mask > 0
+        ious.append(_mask_iou(reference, prediction))
+        aps.append(_average_precision(reference, score_map))
+        candidate_counts.append(len(candidates))
+        accepted_counts.append(len(accepted))
     return {
         "suite": "chactun",
         "tiles": len(ious),
@@ -172,19 +221,61 @@ def evaluate_chactun(
         "iou_ci": _bootstrap_ci(ious),
         "ap_ci": _bootstrap_ci([value for value in aps if np.isfinite(value)]),
         "rows": len(rows),
+        "candidate_counts": {
+            "mean": float(np.mean(candidate_counts)) if candidate_counts else 0.0,
+            "accepted_mean": float(np.mean(accepted_counts)) if accepted_counts else 0.0,
+        },
+        "micro_jev_used": packet is not None,
+        "world_used": world is not None,
+        "localizer": str(localizer_path),
+        "sam_backend": "not_used",
+        "world_backend": "loaded" if world is not None else "unavailable",
     }
+
+
+def _crop_candidates(
+    *,
+    root: Path,
+    crop: str,
+    localizer_path: Path,
+    micro_jev_path: Path | None,
+    world_path: Path | None,
+    device: str | None,
+) -> list[Candidate]:
+    return candidate_proposals(
+        root=root,
+        crop=crop,
+        localizer=localizer_path,
+        micro_jev=micro_jev_path,
+        world=world_path,
+        device=device,
+        use_teacher=False,
+    )
 
 
 def evaluate_arizona(
     *,
     root: Path,
     localizer_path: Path,
+    micro_jev_path: Path | None = None,
+    world_path: Path | None = None,
     device: str | None = None,
 ) -> dict[str, Any]:
-    model = load_localizer(localizer_path, device=device)
+    cache: dict[str, list[Candidate]] = {}
+
+    def candidates_for(crop: str) -> list[Candidate]:
+        if crop not in cache:
+            cache[crop] = _crop_candidates(
+                root=root,
+                crop=crop,
+                localizer_path=localizer_path,
+                micro_jev_path=micro_jev_path,
+                world_path=world_path,
+                device=device,
+            )
+        return cache[crop]
+
     sample_records: list[dict[str, Any]] = []
-    sample_scores: list[float] = []
-    sample_centres: list[float] = []
     if AZ_SAMPLE.is_file():
         sample_frame = gpd.read_file(AZ_SAMPLE, layer="features", engine="pyogrio")
         for _, row in sample_frame.iterrows():
@@ -192,7 +283,10 @@ def evaluate_arizona(
             meta = _crop_meta(root, crop)
             if not meta:
                 continue
-            prediction = _predict_crop(root, crop, model, device=device)
+            accepted = _accepted(candidates_for(crop))
+            prediction = np.zeros((CROP_SIZE, CROP_SIZE), dtype=np.uint8)
+            for candidate in accepted:
+                prediction |= _candidate_mask(candidate)
             reference = _geometry_to_mask(row.geometry, meta)
             iou = _mask_iou(reference > 0, prediction > 0)
             ref_y, ref_x = np.where(reference > 0)
@@ -200,14 +294,14 @@ def evaluate_arizona(
             centre = float("inf")
             if len(ref_x) and len(pred_x):
                 centre = float(np.hypot(ref_x.mean() - pred_x.mean(), ref_y.mean() - pred_y.mean()) * 0.5)
-            sample_scores.append(iou)
-            sample_centres.append(centre)
             sample_records.append(
                 {
                     "feature_id": str(row.get("feature_id", "")),
                     "crop": crop,
                     "iou": iou,
                     "centre_m": centre,
+                    "candidates": len(candidates_for(crop)),
+                    "accepted": len(accepted),
                     "passed": iou >= SAMPLE_IOU and centre <= SAMPLE_CENTER_M,
                 }
             )
@@ -215,39 +309,55 @@ def evaluate_arizona(
     human_fp: list[float] = []
     matched_components = 0
     predicted_components = 0
+    accepted_total = 0
     if AZ_HUMAN.is_file():
         human_frame = gpd.read_file(AZ_HUMAN, layer="features", engine="pyogrio")
-        grouped = human_frame.groupby("crop")
-        for crop, group in grouped:
+        for crop, group in human_frame.groupby("crop"):
             crop_name = str(crop)
             meta = _crop_meta(root, crop_name)
             if not meta:
                 continue
-            prediction = _predict_crop(root, crop_name, model, device=device)
+            accepted = _accepted(candidates_for(crop_name))
+            accepted_total += len(accepted)
+            prediction = np.zeros((CROP_SIZE, CROP_SIZE), dtype=np.uint8)
+            for candidate in accepted:
+                prediction |= _candidate_mask(candidate)
             references = [_geometry_to_mask(row.geometry, meta) > 0 for _, row in group.iterrows()]
             for reference in references:
                 human_ious.append(_mask_iou(reference, prediction > 0))
-            component_count, labels, stats, _ = cv2.connectedComponentsWithStats(
-                prediction.astype(np.uint8), connectivity=8
-            )
-            for component in range(1, component_count):
-                if stats[component, cv2.CC_STAT_AREA] < 4:
-                    continue
+            for candidate in accepted:
+                component_mask = _candidate_mask(candidate) > 0
                 predicted_components += 1
-                component_mask = labels == component
                 if any(_mask_iou(reference, component_mask) >= MATCH_IOU for reference in references):
                     matched_components += 1
             half_m = float(meta.get("half_m", 512.0))
             area_km2 = (2.0 * half_m / 1000.0) ** 2
             human_fp.append(float(prediction.sum()) * 0.25 / max(area_km2, 1e-6))
     recall = float(np.mean([value >= MATCH_IOU for value in human_ious])) if human_ious else float("nan")
-    precision_proxy = (
-        float(matched_components / predicted_components) if predicted_components else 0.0
-    )
+    precision_proxy = matched_components / max(predicted_components, 1)
+    sam_backends = {
+        str(candidate.meta.get("sam_backend", "unavailable"))
+        for candidates in cache.values()
+        for candidate in candidates
+    }
+    world_backends = {
+        str(candidate.meta.get("world_backend", "unavailable"))
+        for candidates in cache.values()
+        for candidate in candidates
+    }
     return {
         "suite": "arizona",
-        "sample_count": len(sample_scores),
-        "sample_iou_mean": float(np.mean(sample_scores)) if sample_scores else float("nan"),
+        "candidate_counts": {
+            "crops": len(cache),
+            "total": sum(len(candidates) for candidates in cache.values()),
+            "accepted": accepted_total,
+        },
+        "sam_backend": sorted(sam_backends)[0] if sam_backends else "unavailable",
+        "world_backend": sorted(world_backends)[0] if world_backends else "unavailable",
+        "sample_count": len(sample_records),
+        "sample_iou_mean": (
+            float(np.mean([record["iou"] for record in sample_records])) if sample_records else float("nan")
+        ),
         "sample_passed": int(sum(record["passed"] for record in sample_records)),
         "sample_records": sample_records,
         "human_count": len(human_ious),
@@ -256,8 +366,25 @@ def evaluate_arizona(
         "precision_proxy": precision_proxy,
         "matched_components": matched_components,
         "predicted_components": predicted_components,
+        "accepted_candidates": accepted_total,
         "fp_per_km2_mean": float(np.mean(human_fp)) if human_fp else float("nan"),
         "recall_ci": _bootstrap_ci([float(value) for value in human_ious]),
+    }
+
+
+def _external_suite(path: Path, suite: str) -> dict[str, Any]:
+    if not path.is_file():
+        return {
+            "suite": suite,
+            "available": False,
+            "recall": float("nan"),
+            "reason": f"{path} unavailable",
+        }
+    return {
+        "suite": suite,
+        "available": True,
+        "recall": float("nan"),
+        "reason": "source downloaded but no compatible localizer/evaluator rows were built",
     }
 
 
@@ -267,12 +394,14 @@ def gate_table(
     chactun: dict[str, Any],
     arizona: dict[str, Any],
     mikro_jev: dict[str, Any],
+    uk: dict[str, Any] | None = None,
+    ireland: dict[str, Any] | None = None,
 ) -> list[Gate]:
     gates: list[Gate] = []
     ap = float(chactun.get("mask_ap_mean", float("nan")))
     iou = float(chactun.get("mask_iou_mean", float("nan")))
-    gates.append(Gate("chactun_ap", ap, config.gate("chactun_ap"), ">=", ap >= config.gate("chactun_ap")))
-    gates.append(Gate("chactun_iou", iou, 0.55, ">=", iou >= 0.55))
+    gates.append(Gate("chactun_ap", ap, config.gate("chactun_ap"), ">=", np.isfinite(ap) and ap >= config.gate("chactun_ap")))
+    gates.append(Gate("chactun_iou", iou, 0.55, ">=", np.isfinite(iou) and iou >= 0.55))
     recall = float(arizona.get("recall_iou30", float("nan")))
     fp = float(arizona.get("fp_per_km2_mean", float("nan")))
     gates.append(
@@ -281,14 +410,14 @@ def gate_table(
             recall,
             config.gate("az_recall"),
             ">=",
-            np.isfinite(recall) and recall >= config.gate("az_recall") and fp <= config.gate("az_fp_per_km2"),
+            np.isfinite(recall) and recall >= config.gate("az_recall") and np.isfinite(fp) and fp <= config.gate("az_fp_per_km2"),
             f"fp_per_km2={fp:.3f}",
         )
     )
     sample = int(arizona.get("sample_passed", 0))
     gates.append(Gate("arizona_sample_4_4", float(sample), 4.0, ">=", sample >= 4))
-    ece = float(mikro_jev.get("after", {}).get("ece", float("nan")))
-    brier = float(mikro_jev.get("after", {}).get("brier", float("nan")))
+    ece = float(mikro_jev.get("holdout_ece", mikro_jev.get("after", {}).get("ece", float("nan"))))
+    brier = float(mikro_jev.get("holdout_brier", mikro_jev.get("after", {}).get("brier", float("nan"))))
     calibration_note = str(mikro_jev.get("calibration_scope", "synthetic_only"))
     external_calibration = calibration_note == "external_public"
     gates.append(
@@ -329,8 +458,28 @@ def gate_table(
             np.isfinite(recall) and recall >= CODEX_RECALL + 0.10,
         )
     )
-    gates.append(Gate("uk_recall", float("nan"), 0.50, ">=", False, "UK LiDAR/labels unavailable"))
-    gates.append(Gate("ireland_recall", float("nan"), 0.40, ">=", False, "Ireland labels/LiDAR unavailable"))
+    uk_recall = float((uk or {}).get("recall", float("nan")))
+    ireland_recall = float((ireland or {}).get("recall", float("nan")))
+    gates.append(
+        Gate(
+            "uk_recall",
+            uk_recall,
+            0.50,
+            ">=",
+            np.isfinite(uk_recall) and uk_recall >= 0.50,
+            str((uk or {}).get("reason", "UK unavailable")),
+        )
+    )
+    gates.append(
+        Gate(
+            "ireland_recall",
+            ireland_recall,
+            0.40,
+            ">=",
+            np.isfinite(ireland_recall) and ireland_recall >= 0.40,
+            str((ireland or {}).get("reason", "Ireland unavailable")),
+        )
+    )
     return gates
 
 
@@ -339,7 +488,8 @@ def evaluate_all(
     root: Path,
     run_dir: Path,
     config: FrontierConfig,
-    localizer_path: Path,
+    localizer_chactun: Path | None = None,
+    localizer_terrain: Path | None = None,
     manifest: Path,
     chactun_limit: int | None = None,
     device: str | None = None,
@@ -348,16 +498,41 @@ def evaluate_all(
     if not guard.ok:
         msg = f"no-human guard failed: {guard.violations[:2]}"
         raise RuntimeError(msg)
-    chactun = evaluate_chactun(manifest, localizer_path, limit=chactun_limit, device=device)
-    arizona = evaluate_arizona(root=root, localizer_path=localizer_path, device=device)
+    chactun_path = localizer_chactun or (run_dir / "localizer_chactun" / "best.pt")
+    terrain_path = localizer_terrain or (run_dir / "localizer_terrain" / "best.pt")
+    if not chactun_path.is_file():
+        raise FileNotFoundError(f"Chactún localizer missing: {chactun_path}")
+    if not terrain_path.is_file():
+        raise FileNotFoundError(f"terrain localizer missing: {terrain_path}")
+    micro_path = run_dir / "micro_jev.bin"
+    world_path = run_dir / "world_model" / "jepa_predictor.pt"
+    chactun = evaluate_chactun(
+        manifest,
+        chactun_path,
+        limit=chactun_limit,
+        device=device,
+        micro_jev_path=micro_path,
+        world_path=world_path,
+    )
+    arizona = evaluate_arizona(
+        root=root,
+        localizer_path=terrain_path,
+        micro_jev_path=micro_path,
+        world_path=world_path,
+        device=device,
+    )
     calibration_path = run_dir / "calibration.json"
     mikro = json.loads(calibration_path.read_text(encoding="utf-8")) if calibration_path.is_file() else {}
-    gates = gate_table(config=config, chactun=chactun, arizona=arizona, mikro_jev=mikro)
+    uk = _external_suite(UK_LABELS, "uk")
+    ireland = _external_suite(IRELAND_LABELS, "ireland")
+    gates = gate_table(config=config, chactun=chactun, arizona=arizona, mikro_jev=mikro, uk=uk, ireland=ireland)
     acceptance = {
         "run_dir": str(run_dir),
         "no_human": guard.as_dict(),
         "chactun": chactun,
         "arizona": arizona,
+        "uk": uk,
+        "ireland": ireland,
         "micro_jev_calibration": mikro,
         "gates": [gate.as_dict() for gate in gates],
         "passed": all(gate.passed for gate in gates),

@@ -93,6 +93,7 @@ class WorldModelResult:
     residual: float
     view_residuals: np.ndarray
     backend: str
+    predictive: bool = True
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -134,6 +135,9 @@ class WorldModel:
         self.processor = None
         self.predictor = predictor or MaskedViewPredictor()
         self.predictor.to(self.device).eval()
+        self.token_mean = np.zeros(VIEW_TOKEN_DIM, dtype=np.float32)
+        self.token_std = np.ones(VIEW_TOKEN_DIM, dtype=np.float32)
+        self.predictive = False
         self.encoder = TinyViewEncoder().to(self.device).eval()
         if prefer_vjepa:
             try:
@@ -171,14 +175,19 @@ class WorldModel:
         return self.encoder(clips)
 
     def inspect(self, views: np.ndarray) -> WorldModelResult:
-        """Return mean embedding and masked-view residual for one candidate."""
+        """Return mean embedding and normalized masked-view residual."""
         self.predictor.eval()
         tokens = self._encode_views(views)
+        mean = torch.from_numpy(self.token_mean).to(tokens.device)
+        std = torch.from_numpy(self.token_std).to(tokens.device)
+        normalized = (tokens - mean) / std
         with torch.no_grad():
             residuals = []
-            for index in range(tokens.shape[0]):
-                predicted = self.predictor(tokens[None], mask_index=index)[0]
-                residuals.append(float(torch.linalg.vector_norm(predicted - tokens[index]).cpu()))
+            for index in range(normalized.shape[0]):
+                predicted = self.predictor(normalized[None], mask_index=index)[0]
+                residuals.append(
+                    float(torch.linalg.vector_norm(predicted - normalized[index]).cpu())
+                )
             embedding = tokens.mean(dim=0).detach().cpu().numpy().astype(np.float32)
         residual_array = np.asarray(residuals, dtype=np.float32)
         return WorldModelResult(
@@ -187,6 +196,7 @@ class WorldModel:
             residual=float(residual_array.mean()),
             view_residuals=residual_array,
             backend=self.backend,
+            predictive=self.predictive,
         )
 
     def save(self, path: Path, *, metadata: dict[str, Any] | None = None) -> Path:
@@ -197,6 +207,8 @@ class WorldModel:
                 "encoder": self.encoder.state_dict(),
                 "model_id": self.model_id,
                 "backend": self.backend,
+                "token_mean": self.token_mean,
+                "token_std": self.token_std,
                 "metadata": metadata or {},
             },
             path,
@@ -221,49 +233,112 @@ class WorldModel:
             prefer_vjepa=prefer_vjepa or backend == "vjepa2",
             predictor=predictor,
         )
+        metadata = checkpoint.get("metadata", {})
+        model.predictive = str(metadata.get("world_model_status", "predictive")) != "not_predictive"
+        if "token_mean" in checkpoint:
+            model.token_mean = np.asarray(checkpoint["token_mean"], dtype=np.float32)
+            model.token_std = np.asarray(checkpoint["token_std"], dtype=np.float32)
+            model.token_std = np.maximum(model.token_std, 1e-6)
         if backend == "fallback" and "encoder" in checkpoint:
             model.encoder.load_state_dict(checkpoint["encoder"])
             model.encoder.eval()
         return model
 
 
+def _auc(scores: np.ndarray, labels: np.ndarray) -> float:
+    positive = scores[labels > 0.5]
+    negative = scores[labels <= 0.5]
+    if len(positive) == 0 or len(negative) == 0:
+        return float("nan")
+    comparisons = (positive[:, None] > negative[None, :]).sum()
+    ties = (positive[:, None] == negative[None, :]).sum()
+    return float((comparisons + 0.5 * ties) / (len(positive) * len(negative)))
+
+
 def train_predictor(
     *,
     out_dir: Path,
-    steps: int = 100,
+    steps: int = 2000,
     batch: int = 4,
     seed: int = 42,
     device: str | None = None,
     prefer_vjepa: bool = False,
 ) -> dict[str, Any]:
-    """Train the masked-view predictor on deterministic synthetic terrain."""
+    """Train the masked-view predictor on normalized synthetic features."""
     from .synthetic import generate  # noqa: PLC0415
 
     torch.manual_seed(seed)
     model = WorldModel(device=device, prefer_vjepa=prefer_vjepa)
-    optimizer = torch.optim.AdamW(model.predictor.parameters(), lr=1e-3)
+    optimizer = torch.optim.AdamW(model.predictor.parameters(), lr=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(steps, 1))
     history: list[dict[str, float]] = []
     model.predictor.train()
+    all_tokens = None
     for step in range(steps):
         tiles = [generate(seed + step * batch + index) for index in range(batch)]
-        views = np.stack([tile.views for tile in tiles])
         with torch.no_grad():
-            all_tokens = torch.stack([model._encode_views(view) for view in views])
-        predicted = model.predictor(all_tokens, mask_index=step % 8)
-        target = all_tokens[:, step % 8]
+            all_tokens = torch.stack([model._encode_views(tile.views) for tile in tiles])
+        mean = all_tokens.mean(dim=(0, 1), keepdim=True)
+        std = all_tokens.std(dim=(0, 1), keepdim=True).clamp_min(1e-6)
+        normalized = (all_tokens - mean) / std
+        mask_index = int(np.random.default_rng(seed + step).integers(0, 8))
+        predicted = model.predictor(normalized, mask_index=mask_index)
+        target = normalized[:, mask_index]
         loss = F.mse_loss(predicted, target)
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.predictor.parameters(), 1.0)
         optimizer.step()
+        scheduler.step()
+        if step == 0:
+            model.token_mean = mean[0, 0].detach().cpu().numpy().astype(np.float32)
+            model.token_std = std[0, 0].detach().cpu().numpy().astype(np.float32)
+        elif all_tokens is not None and step % 50 == 0:
+            # Keep normalization statistics current without a second encoder pass.
+            model.token_mean = (
+                0.99 * model.token_mean + 0.01 * mean[0, 0].detach().cpu().numpy()
+            ).astype(np.float32)
+            model.token_std = np.maximum(
+                0.99 * model.token_std + 0.01 * std[0, 0].detach().cpu().numpy(), 1e-6
+            ).astype(np.float32)
         if step % 10 == 0 or step == steps - 1:
             history.append({"step": float(step), "loss": float(loss.detach().cpu())})
     model.predictor.eval()
-    path = model.save(out_dir / "jepa_predictor.pt", metadata={"steps": steps, "seed": seed})
+    structured: list[float] = []
+    empty: list[float] = []
+    for index in range(100):
+        tile = generate(10_000 + index)
+        if tile.category == "positive":
+            structured.append(model.inspect(tile.views).residual)
+        else:
+            empty.append(model.inspect(tile.views).residual)
+    residual_auc = float("nan")
+    if structured and empty:
+        scores = np.asarray([-value for value in structured] + [-value for value in empty])
+        labels = np.asarray([1.0] * len(structured) + [0.0] * len(empty))
+        residual_auc = _auc(scores, labels)
+    predictive = bool(np.isfinite(residual_auc) and residual_auc >= 0.75)
+    status = "predictive" if predictive else "not_predictive"
+    model.predictive = predictive
+    path = model.save(
+        out_dir / "jepa_predictor.pt",
+        metadata={
+            "steps": steps,
+            "batch": batch,
+            "seed": seed,
+            "residual_auc": residual_auc,
+            "world_model_status": status,
+        },
+    )
     metrics = {
         "backend": model.backend,
         "steps": steps,
         "first_loss": history[0]["loss"] if history else float("nan"),
         "last_loss": history[-1]["loss"] if history else float("nan"),
+        "residual_auc": residual_auc,
+        "world_model_status": status,
+        "structured_samples": len(structured),
+        "empty_samples": len(empty),
         "history": history,
         "checkpoint": str(path),
     }

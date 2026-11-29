@@ -89,13 +89,66 @@ def fetch_wcs(bbox: tuple[float, float, float, float], out: Path) -> Path:
     return out
 
 
+def _slug(value: str) -> str:
+    return "".join(character if character.isalnum() or character in "-_" else "_" for character in value)[:80]
+
+
+def fetch_tiles(labels_path: Path, dem_dir: Path, *, max_tiles: int = 2500) -> list[Path]:
+    """Fetch one 1 km WCS tile per selected Project_Area.
+
+    The selection is deterministic: areas with the most mapped features first,
+    capped at ``max_tiles``. This is intentionally serial to respect the public
+    endpoint; callers can lower ``max_tiles`` for smoke runs.
+    """
+    payload = json.loads(labels_path.read_text(encoding="utf-8"))
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for feature in payload.get("features", []):
+        project = str(feature.get("properties", {}).get("Project_Area", "unknown"))
+        groups.setdefault(project, []).append(feature)
+    selected = sorted(groups.items(), key=lambda item: (-len(item[1]), item[0]))[:max_tiles]
+    dem_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    for project, features in selected:
+        coordinates: list[tuple[float, float]] = []
+        for feature in features:
+            geometry = feature.get("geometry") or {}
+            for ring in geometry.get("coordinates", []):
+                if not isinstance(ring, list):
+                    continue
+                for point in ring:
+                    if isinstance(point, list) and len(point) >= 2:
+                        coordinates.append((float(point[0]), float(point[1])))
+        if not coordinates:
+            continue
+        xs = [point[0] for point in coordinates]
+        ys = [point[1] for point in coordinates]
+        west, east = min(xs), max(xs)
+        south, north = min(ys), max(ys)
+        if east - west < 1e-5:
+            east += 1e-4
+        if north - south < 1e-5:
+            north += 1e-4
+        out = dem_dir / f"uk_{_slug(project)}.tif"
+        if out.is_file() and out.stat().st_size > 0:
+            written.append(out)
+            continue
+        try:
+            written.append(fetch_wcs((west, south, east, north), out))
+        except Exception as exc:  # noqa: BLE001
+            (dem_dir / "fetch_errors.log").open("a", encoding="utf-8").write(
+                f"{project}: {type(exc).__name__}: {exc}\n"
+            )
+    return written
+
+
 def build_rows(labels_path: Path, dem_dir: Path) -> list[SourceTile]:
     payload = json.loads(labels_path.read_text(encoding="utf-8"))
     rows: list[SourceTile] = []
     for feature in payload.get("features", []):
         properties = feature.get("properties", {})
         project = str(properties.get("Project_Area", "unknown"))
-        tiles = sorted(dem_dir.glob(f"*{project}*.tif"))
+        direct = dem_dir / f"uk_{_slug(project)}.tif"
+        tiles = [direct] if direct.is_file() else sorted(dem_dir.glob(f"*{_slug(project)}*.tif"))
         if not tiles:
             continue
         rows.append(

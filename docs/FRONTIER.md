@@ -10,7 +10,7 @@ ConvNeXt-T proposer
         ↓
 Qwen3-VL / Qwen3-VL-8B / Gemma teachers (+ optional TypeSafe Jev teacher)
         ↓
-SAM 2.1 mask refinement
+SAM ViT-B automatic candidates (SAM 2.1 unavailable in this build)
         ↓
 Micro-Jev: typed calibrated decision, INT8, 4 recurrent steps
 ```
@@ -38,17 +38,18 @@ uv sync --extra frontier
 uv run earthmark frontier dataset fetch --source chactun
 uv run earthmark frontier verify-no-human --manifest data/frontier/manifest.parquet
 uv run earthmark frontier synth smoke --count 8 --seed 1 --out /tmp/omni_synth
-uv run earthmark frontier train-localizer --run-id omni1 --smoke --max-steps 20
-uv run earthmark frontier build-world-model --run-id omni1 --limit 200
-uv run earthmark frontier build-jev-dataset --run-id omni1 --teachers qwen
-uv run earthmark frontier build-external-jev --run-id omni1 --limit 120
-uv run earthmark frontier train-micro-jev --run-id omni1 --epochs 24 --qat
-uv run earthmark frontier calibrate-micro-jev --run-id omni1
-uv run earthmark frontier quantize-micro-jev --run-id omni1
-uv run earthmark frontier parity-micro-jev --run-id omni1 --vectors 500
-uv run earthmark frontier self-play --run-id omni1 --rounds 3
-uv run earthmark frontier evaluate --run-id omni1 --suites chactun,uk,ireland,gliht,arizona
-uv run earthmark frontier infer --run-id omni1 --aoi circlestone
+uv run earthmark frontier train-localizer --run-id v2 --domain chactun --pretrained
+uv run earthmark frontier train-localizer --run-id v2 --domain terrain --pretrained
+uv run earthmark frontier build-world-model --run-id v2 --limit 2000 --prefer-vjepa
+uv run earthmark frontier qwen-smoke --run-id v2 --limit 3 --backend mlx
+uv run earthmark frontier build-external-jev --run-id v2 --limit 2000 --no-qwen
+uv run earthmark frontier train-micro-jev --run-id v2 --epochs 24 --qat --data runs/omni/v2/jev_external.npz
+uv run earthmark frontier calibrate-micro-jev --run-id v2 --data runs/omni/v2/jev_external.npz --scope external_public
+uv run earthmark frontier quantize-micro-jev --run-id v2 --data runs/omni/v2/jev_external.npz
+uv run earthmark frontier parity-micro-jev --run-id v2 --vectors 500 --data runs/omni/v2/jev_external.npz
+uv run earthmark frontier self-play --run-id v2 --rounds 3
+uv run earthmark frontier evaluate --run-id v2 --suites chactun,uk,ireland,gliht,arizona --strict
+uv run earthmark frontier infer --run-id v2 --aoi circlestone
 ```
 
 Micro-Jev can be trained on synthetic evidence for parity/smoke and on

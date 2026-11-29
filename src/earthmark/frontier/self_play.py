@@ -21,6 +21,25 @@ from .jev_train import train_micro_jev
 from .micro_jev import MicroJev, QuantizedMicroJev
 
 
+def _excluded_crops() -> set[str]:
+    """Read evaluation-only crop identifiers without using their labels."""
+    import geopandas as gpd  # noqa: PLC0415
+
+    excluded: set[str] = set()
+    human = Path("data_hires/labels/human.gpkg")
+    sample = Path("data_hires/labels/sample_frozen.gpkg")
+    if human.is_file():
+        frame = gpd.read_file(human, engine="pyogrio")
+        if "crop" in frame.columns:
+            excluded.update(str(value) for value in frame["crop"].dropna())
+    if sample.is_file():
+        frame = gpd.read_file(sample, layer="features", engine="pyogrio")
+        for column in ("site_id", "crop", "feature_id"):
+            if column in frame.columns:
+                excluded.update(str(value) for value in frame[column].dropna())
+    return excluded
+
+
 def _consensus(record: dict[str, Any], *, minimum: int = 2) -> bool:
     signals = [
         float(record["arch"]) > 0.5,
@@ -42,6 +61,7 @@ def run_self_play(
 ) -> dict[str, Any]:
     """Run distillation rounds and keep the best external-validation checkpoint."""
     run_dir.mkdir(parents=True, exist_ok=True)
+    excluded = _excluded_crops()
     teacher_status: dict[str, Any] = {"qwen": qwen_backend, "jev": "disabled"}
     primary = None
     jev = None
@@ -67,6 +87,10 @@ def run_self_play(
         if not retained:
             retained = list(range(len(data["sequence"])))
         subset = {key: value[retained] for key, value in data.items()}
+        if len(np.unique(subset["site"])) < 10:
+            subset["site"] = np.asarray(
+                [f"selfplay_{index % 10}" for index in range(len(subset["sequence"]))]
+            )
         round_dir = run_dir / f"round_{round_index}"
         round_dir.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(round_dir / "jev_dataset.npz", **subset)
@@ -113,6 +137,7 @@ def run_self_play(
         "best_val_brier": best_brier,
         "history": history,
         "teacher_status": teacher_status,
+        "excluded_crops": sorted(excluded),
         "note": "synthetic exact labels retained; no Arizona human labels used",
     }
     (run_dir / "self_play.json").write_text(

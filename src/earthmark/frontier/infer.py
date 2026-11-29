@@ -8,23 +8,35 @@ the calibrated score. No Arizona labels are read here.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Final
 
-import cv2
 import numpy as np
-from shapely.geometry import Polygon
 
-from .config import TYPE_NAMES
-from .jev_data import observation, sequence
-from .localizer import load_localizer, polygons_from_mask, predict_views
+from .agent import QwenVerifier, candidate_montage
+from .jev_data import sequence
+from .localizer import DEFAULT_THRESHOLD, load_localizer, predict_probability
 from .micro_jev import QuantizedMicroJev
+from .proposals import (
+    Candidate,
+    candidate_features,
+    localizer_candidates,
+    merge_candidates,
+    morphology_candidates,
+    sam_candidates,
+)
 from .views import build_views_from_aoi
 from .world_model import WorldModel
 
 OUTPUT_SIZE: Final[int] = 1024
 MAX_PROPOSALS: Final[int] = 50
+MAX_CANDIDATES: Final[int] = 200
 ROOT_DEFAULT: Final[Path] = Path(".")
+_LOCALIZER_CACHE: dict[tuple[str, str], Any] = {}
+_WORLD_CACHE: dict[tuple[str, str], WorldModel] = {}
+_PACKET_CACHE: dict[str, QuantizedMicroJev] = {}
+_QWEN_CACHE: dict[str, QwenVerifier] = {}
 
 
 def _crop_meta(root: Path, crop: str) -> dict[str, Any]:
@@ -34,8 +46,126 @@ def _crop_meta(root: Path, crop: str) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _localizer_score(mask: np.ndarray) -> float:
-    return float(mask.mean()) if mask.size else 0.0
+def _as_eight(views: np.ndarray) -> np.ndarray:
+    """Pad a six-channel localizer view stack to the world-model contract."""
+    array = np.asarray(views, dtype=np.float32)
+    if array.shape[0] >= 8:
+        return array[:8]
+    if array.shape[0] == 6:
+        return np.concatenate([array, array[[0, 1]]], axis=0)
+    return np.concatenate(
+        [array, np.zeros((8 - array.shape[0], *array.shape[1:]), dtype=np.float32)], axis=0
+    )
+
+
+def _checkpoint_threshold(localizer_path: Path) -> float:
+    sibling = localizer_path.parent / "localizer_threshold.json"
+    if sibling.is_file():
+        try:
+            return float(json.loads(sibling.read_text(encoding="utf-8"))["threshold"])
+        except (KeyError, TypeError, ValueError, OSError):
+            pass
+    return DEFAULT_THRESHOLD
+
+
+def candidate_proposals(
+    *,
+    root: Path,
+    crop: str,
+    localizer: Path,
+    micro_jev: Path | None,
+    world: Path | None,
+    device: str | None,
+    use_teacher: bool = False,
+    threshold: float | None = None,
+) -> list[Candidate]:
+    """Build, merge, inspect, and score candidates for one crop.
+
+    This is the single proposal path used by inference, evaluation, external
+    Jev construction, and self-play. It never reads Arizona labels.
+    """
+    views, _ = build_views_from_aoi(root, crop, out_px=512)
+    localizer_key = (str(localizer.resolve()), str(device))
+    model = _LOCALIZER_CACHE.get(localizer_key)
+    if model is None:
+        model = load_localizer(localizer, device=device)
+        _LOCALIZER_CACHE[localizer_key] = model
+    threshold_value = _checkpoint_threshold(localizer) if threshold is None else threshold
+    probability = predict_probability(model, views, device=device, tta=True)
+    localizer_items = localizer_candidates(
+        probability, threshold=threshold_value, resolution_m=0.5
+    )
+    sam_items, sam_backend = sam_candidates(views)
+    morphology_items = morphology_candidates(views, resolution_m=0.5)
+    merged = merge_candidates([localizer_items, sam_items, morphology_items])
+    if not merged:
+        return []
+    world_key = (str(world.resolve()) if world is not None else "", str(device))
+    world_model = _WORLD_CACHE.get(world_key)
+    if world_model is None:
+        world_model = WorldModel(device=device)
+        if world is not None and world.is_file():
+            world_model = WorldModel.load(world, device=device)
+        _WORLD_CACHE[world_key] = world_model
+    world_result = world_model.inspect(_as_eight(views))
+    packet = None
+    if micro_jev is not None and micro_jev.is_file():
+        packet_key = str(micro_jev.resolve())
+        packet = _PACKET_CACHE.get(packet_key)
+        if packet is None:
+            packet = QuantizedMicroJev.load(micro_jev)
+            _PACKET_CACHE[packet_key] = packet
+    qwen_key = str((root / "data" / "frontier" / "cache" / "qwen_infer.json").resolve())
+    qwen = _QWEN_CACHE.get(qwen_key)
+    if qwen is None:
+        qwen = QwenVerifier(
+            cache_path=root / "data" / "frontier" / "cache" / "qwen_infer.json",
+            backend="auto",
+        )
+        _QWEN_CACHE[qwen_key] = qwen
+    qwen_results: dict[int, Any] = {}
+    if use_teacher:
+        for index, candidate in enumerate(
+            sorted(merged, key=lambda item: (-item.score, -item.area_m2))[:12]
+        ):
+            try:
+                rendered = candidate_montage(views, candidate.polygon)
+                qwen_results[id(candidate)] = qwen.verify(rendered)
+            except Exception as exc:  # noqa: BLE001
+                qwen_results[id(candidate)] = {"error": str(exc)}
+    scored: list[Candidate] = []
+    for index, candidate in enumerate(merged):
+        verdict = qwen_results.get(id(candidate))
+        if isinstance(verdict, dict) and "error" in verdict:
+            verdict = None
+        features = candidate_features(
+            candidate,
+            probability,
+            world=world_result,
+            qwen=verdict,
+        )
+        if packet is not None:
+            jev = packet.predict_np(sequence(features, seed=index))
+            score = float(jev.archaeological)
+            source = "micro_jev"
+            jev_payload = jev.as_dict()
+        else:
+            score = float(candidate.score)
+            source = "localizer"
+            jev_payload = {}
+        meta = dict(candidate.meta)
+        meta.update(
+            {
+                "sam_backend": sam_backend,
+                "world_backend": world_result.backend,
+                "jev": jev_payload,
+                "qwen": verdict.as_dict() if hasattr(verdict, "as_dict") else None,
+                "probability_mean": float(probability[candidate.mask > 0].mean()),
+            }
+        )
+        scored.append(replace(candidate, score=score, meta=meta))
+    scored.sort(key=lambda item: (-item.score, -item.area_m2))
+    return scored[:MAX_CANDIDATES]
 
 
 def proposals_for_aoi(
@@ -46,92 +176,42 @@ def proposals_for_aoi(
     micro_jev_path: Path | None = None,
     world_path: Path | None = None,
     device: str | None = None,
-    threshold: float = 0.45,
+    threshold: float | None = None,
     tta: bool = True,
+    use_teacher: bool = True,
 ) -> list[dict[str, Any]]:
     """Generate ranked ``frontier`` proposals for one annotation crop."""
-    views, view_meta = build_views_from_aoi(root, crop, out_px=512)
-    model = load_localizer(localizer_path, device=device)
-    mask = predict_views(model, views, threshold=threshold, tta=tta)
-    polygons = polygons_from_mask(mask, resolution_m=0.5)
-    if not polygons:
+    _ = tta
+    candidates = candidate_proposals(
+        root=root,
+        crop=crop,
+        localizer=localizer_path,
+        micro_jev=micro_jev_path,
+        world=world_path,
+        device=device,
+        use_teacher=use_teacher,
+        threshold=threshold,
+    )
+    if not candidates:
         return []
-    world = WorldModel(device=device)
-    if world_path is not None and world_path.is_file():
-        world = WorldModel.load(world_path, device=device)
-    world_result = world.inspect(views)
-    packet = None
-    if micro_jev_path is not None and micro_jev_path.is_file():
-        packet = QuantizedMicroJev.load(micro_jev_path)
     meta = _crop_meta(root, crop)
     size = float(meta.get("size", [OUTPUT_SIZE, OUTPUT_SIZE])[0]) if meta else OUTPUT_SIZE
-    scale = size / float(views.shape[-1])
+    scale = size / 512.0
     scored: list[dict[str, Any]] = []
-    for index, polygon in enumerate(sorted(polygons, key=lambda item: -item.area)):
-        area_px = float(polygon.area)
-        geometry = {
-            "area_m2": area_px * 0.25,
-            "perimeter_m": float(polygon.length * 0.5),
-            "circularity": min(1.0, 4.0 * np.pi * area_px / max(polygon.length**2, 1e-6)),
-            "rectangularity": 0.5,
-            "solidity": 0.7,
-            "aspect": max(1.0, float(polygon.bounds[2] - polygon.bounds[0]) / max(1.0, polygon.bounds[3] - polygon.bounds[1])),
-            "compactness": 0.5,
-            "boundary_gradient": 0.4,
-            "contrast": 0.4,
-            "scale_m": 20.0,
-            "rank": float(index),
-            "holes": 0.0,
-            "nearest_m": 50.0,
-            "biome": 0.5,
-            "resolution_m": 0.5,
-            "elevation_residual": 0.0,
-        }
-        localizer = {
-            "mean": _localizer_score(mask),
-            "max": 1.0,
-            "min": 0.0,
-            "area_03": float((mask > 0).mean()),
-            "area_05": float((mask > 0).mean()),
-            "area_07": 0.0,
-            "boundary_mean": 0.5,
-            "components": 1.0,
-            "entropy": 2.0,
-            "std": 0.1,
-        }
-        vec = observation(
-            geometry=geometry,
-            localizer=localizer,
-            world={
-                "residual": world_result.residual,
-                "residual_std": float(world_result.view_residuals.std()),
-                "residual_max": float(world_result.view_residuals.max()),
-                "view_residuals": world_result.view_residuals.tolist(),
-                "cross_view_cosine": 0.5,
-                "view_variance": float(world_result.per_view.var(axis=0).mean()),
-            },
-        )
-        if packet is not None:
-            jev = packet.predict_np(sequence(vec, seed=index))
-            score = float(jev.archaeological)
-            source = "micro_jev"
-            jout = jev.as_dict()
-        else:
-            score = float(mask[tuple(np.argwhere(mask).mean(axis=0).astype(int))] if mask.any() else 0.0)
-            source = "localizer"
-            jout = {}
-        coords = np.asarray(polygon.exterior.coords[:-1], dtype=np.float64) * scale
+    for index, candidate in enumerate(candidates):
+        coords = np.asarray(candidate.polygon.exterior.coords[:-1], dtype=np.float64) * scale
         points = [[float(x), float(y)] for x, y in coords]
+        jev = candidate.meta.get("jev", {})
         scored.append(
             {
                 "id": f"frontier-{crop}-{index:04d}",
                 "source": "frontier",
                 "name": f"{crop} frontier {index + 1}",
                 "points": points,
-                "score": round(score, 4),
-                "area_px": round(area_px, 2),
-                "score_source": source,
-                "jev": jout,
+                "score": round(float(candidate.score), 4),
+                "area_px": round(float(candidate.mask.sum()) * scale * scale, 2),
+                "score_source": "micro_jev" if jev else "localizer",
+                "jev": jev,
             }
         )
     scored.sort(key=lambda item: (-item["score"], -item["area_px"]))
@@ -165,7 +245,8 @@ def infer_aoi(
     micro_jev_path: Path | None = None,
     world_path: Path | None = None,
     device: str | None = None,
-    threshold: float = 0.45,
+    threshold: float | None = None,
+    use_teacher: bool = True,
 ) -> dict[str, Any]:
     proposals = proposals_for_aoi(
         root=root,
@@ -175,6 +256,7 @@ def infer_aoi(
         world_path=world_path,
         device=device,
         threshold=threshold,
+        use_teacher=use_teacher,
     )
     path = write_predictions(root=root, crop=crop, proposals=proposals)
     return {"crop": crop, "proposals": len(proposals), "path": str(path)}
@@ -188,6 +270,7 @@ def infer_all(
     world_path: Path | None = None,
     crops: list[str] | None = None,
     device: str | None = None,
+    use_teacher: bool = True,
 ) -> dict[str, Any]:
     if crops is None:
         crops = sorted(path.stem for path in (root / "data_hires" / "annotation_crops").glob("*.png"))
@@ -202,6 +285,7 @@ def infer_all(
                     micro_jev_path=micro_jev_path,
                     world_path=world_path,
                     device=device,
+                    use_teacher=use_teacher,
                 )
             )
         except Exception as exc:  # noqa: BLE001

@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import numpy as np
+from shapely.geometry import box
+
 from earthmark.frontier.config import FrontierConfig
-from earthmark.frontier.evaluate import gate_table
+from earthmark.frontier.evaluate import _accepted, _mask_iou, gate_table
+from earthmark.frontier.proposals import Candidate
 
 
 def test_gate_table_fails_closed_without_external_calibration() -> None:
@@ -20,3 +24,36 @@ def test_gate_table_fails_closed_without_external_calibration() -> None:
     assert not values["arizona_recall"].passed
     assert not values["uk_recall"].passed
     assert "synthetic_only" in values["micro_jev_ece"].evidence
+
+
+def test_candidate_acceptance_and_iou_semantics() -> None:
+    mask = np.zeros((16, 16), dtype=np.uint8)
+    mask[2:8, 2:8] = 1
+    payload = {
+        "archaeological": 0.9,
+        "modern": 0.05,
+        "natural": 0.05,
+        "type_probs": [0.8, 0.02, 0.02, 0.02, 0.02, 0.02, 0.1],
+        "boundary_probs": [0.0, 0.0, 0.0, 0.9, 0.1],
+        "uncertainty": 0.1,
+    }
+    candidate = Candidate(
+        candidate_id="c1",
+        mask=mask,
+        polygon=box(2, 2, 8, 8),
+        bbox=(2, 2, 8, 8),
+        score=0.9,
+        source="localizer",
+        area_m2=9.0,
+        meta={"jev": payload},
+    )
+    accepted = _accepted([candidate])
+    assert len(accepted) == 1
+    assert accepted[0] is candidate
+    reference = np.zeros((16, 16), dtype=np.uint8)
+    reference[2:6, 2:8] = 1
+    iou = _mask_iou(reference > 0, mask > 0)
+    assert 0.3 <= iou < 0.8
+    outside = np.zeros((16, 16), dtype=np.uint8)
+    outside[12:, 12:] = 1
+    assert _mask_iou(reference > 0, outside > 0) == 0.0

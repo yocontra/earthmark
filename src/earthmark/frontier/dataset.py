@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -13,7 +13,7 @@ from torch.utils.data import Dataset
 
 from .config import LOCALIZER_BANDS
 from .synthetic import generate
-from .views import derive_views, resize_views
+from .views import derive_chactun_views, derive_views, resize_views
 
 MAX_TRAIN_MASKS: int = 5000
 
@@ -74,11 +74,21 @@ def _pct(band: np.ndarray) -> np.ndarray:
 class ChactunDataset(Dataset[dict[str, Any]]):
     """Public Chactún visualisations plus exact building/platform/aguada masks."""
 
-    def __init__(self, rows: list[dict[str, Any]], *, size: int = 512) -> None:
+    def __init__(
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        size: int = 512,
+        view_mode: Literal["terrain", "chactun"] = "terrain",
+    ) -> None:
         self.rows = [
             row for row in rows if row.get("source") == "chactun" and Path(str(row["dem_path"])).is_file()
         ][:MAX_TRAIN_MASKS]
         self.size = size
+        if view_mode not in {"terrain", "chactun"}:
+            msg = f"unknown view_mode {view_mode!r}"
+            raise ValueError(msg)
+        self.view_mode = view_mode
         if not self.rows:
             msg = "no usable Chactún rows"
             raise ValueError(msg)
@@ -94,14 +104,19 @@ class ChactunDataset(Dataset[dict[str, Any]]):
             res = 0.5
         if nodata is not None:
             data[data == nodata] = np.nan
-        if data.shape[0] >= 6:
+        if self.view_mode == "chactun":
+            panels = np.nan_to_num(data[:3], nan=0.0)
+            views = resize_views(
+                derive_chactun_views(panels, max(res, 0.05))[: len(LOCALIZER_BANDS)],
+                self.size,
+            )
+        elif data.shape[0] >= 6:
             views = resize_views(np.nan_to_num(data[:6], nan=0.0), self.size)
         elif data.shape[0] >= 3:
             # The Chactún lidar release is a three-panel visualisation
-            # (elevation/hillshade/openness), not a georeferenced DEM. Derive
-            # the same six metric-ish views used for Arizona and synthetic
-            # tiles so the localizer does not learn a dataset-specific channel
-            # order. Luminance is the only recoverable height proxy here.
+            # (elevation/hillshade/openness), not a georeferenced DEM. The
+            # terrain model keeps the legacy luminance-derived channels; the
+            # Chactún specialist uses derive_chactun_views instead.
             panels = np.nan_to_num(data[:3], nan=0.0)
             gray = panels.mean(axis=0)
             views = resize_views(
@@ -122,6 +137,13 @@ class ChactunDataset(Dataset[dict[str, Any]]):
             "tile_id": str(row["tile_id"]),
             "category": "positive" if mask.any() else "empty",
         }
+
+
+class ChactunLocalizerDataset(ChactunDataset):
+    """Chactún train rows with the specialist panel channel contract."""
+
+    def __init__(self, rows: list[dict[str, Any]], *, size: int = 512) -> None:
+        super().__init__(rows, size=size, view_mode="chactun")
 
 
 class MixedLocalizerDataset(Dataset[dict[str, Any]]):

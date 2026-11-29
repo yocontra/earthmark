@@ -34,11 +34,22 @@ def quantize_micro_jev(
     if thresholds_path.is_file():
         thresholds = json.loads(thresholds_path.read_text(encoding="utf-8"))
         temperature = float(thresholds.get("temperature", {}).get("arch", 1.0))
+    probability_lut = None
+    calibration_path = run_dir / "calibration.json"
+    if calibration_path.is_file():
+        calibration_payload = json.loads(calibration_path.read_text(encoding="utf-8"))
+        raw_lut = calibration_payload.get("calibration_lut", {})
+        if isinstance(raw_lut, dict) and raw_lut:
+            probability_lut = {
+                str(name): np.asarray(values, dtype=np.uint8)
+                for name, values in raw_lut.items()
+            }
     packet = QuantizedMicroJev.from_model(
         model,
         spec,
         data["sequence"][calibration],
         temperature=temperature,
+        probability_lut=probability_lut,
         metadata={
             "features": 64,
             "hidden": 32,
