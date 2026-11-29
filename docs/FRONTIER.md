@@ -100,3 +100,11 @@ AP `0.821`, IoU `0.672` on 20 test tiles), but few candidates are accepted by
 the calibrated Micro-Jev (mean accepted candidates `0.0`); the runtime result
 must not be reported as a frontier success. The v2 terrain localizer is a
 500-step partial checkpoint after an MPS command-buffer failure.
+
+Fresh verification of the frozen samples shows the proposal ceiling itself is
+insufficient: the best SAM candidate IoU is `0.534` for Circlestone, `0.074`
+and `0.111` for the two Cane Spring references, and `0.191` for Queen Valley.
+Four-of-four at IoU `0.50` therefore cannot pass with the current automatic
+proposals, even if every candidate were accepted. The float Micro-Jev reaches
+ECE `0.028` / Brier `0.078` on a disjoint holdout with a wider isotonic fit,
+but the packed int8 runtime remains at `0.0465` / `0.1154`.
