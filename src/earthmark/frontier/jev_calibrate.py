@@ -181,11 +181,7 @@ def calibrate_micro_jev(
     # assuming an analytic integer-to-float scale that the QAT network does not
     # satisfy; the isotonic fit is still learned only on the calibration split.
     spec = FeatureSpec.load(run_dir / "jev_feature_spec.json")
-    lut_indices = (
-        np.concatenate([splits["train"], splits["cal"]])
-        if len(splits["cal"])
-        else calibration
-    )
+    lut_indices = calibration
     lut_labels = {
         "arch": data["arch"][lut_indices],
         "modern": data["modern"][lut_indices],

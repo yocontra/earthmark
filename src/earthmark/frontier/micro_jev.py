@@ -290,6 +290,19 @@ class QuantizedMicroJev:
             name: max(float(np.abs(values).max()), 1.0) / 127.0
             for name, values in integer_logits.items()
         }
+        # Quantized hidden/weights shift the typed head logits. Correct the
+        # per-class bias on the calibration set so argmax classes survive
+        # export; the Noul heads remain calibrated by the LUT.
+        with torch.no_grad():
+            for name in ("type", "boundary"):
+                float_logits = layers[name](output["hidden"]).cpu().numpy()
+                actual = integer_logits[name].astype(np.float64) * (
+                    h_scale * head_scale[name]
+                )
+                residual = (float_logits - actual).mean(axis=0)
+                packet.head_b[name] = packet.head_b[name] + np.rint(
+                    residual / max(h_scale * head_scale[name], 1e-8)
+                ).astype(np.int64)
         return packet
 
     def _fixed_logits_np(self, x: np.ndarray) -> dict[str, np.ndarray]:
