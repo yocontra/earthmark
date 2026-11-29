@@ -177,36 +177,51 @@ def calibrate_micro_jev(
     holdout_ece = expected_calibration_error(holdout_calibrated["arch"], holdout_labels["arch"])
     holdout_brier = brier(holdout_calibrated["arch"], holdout_labels["arch"])
 
-    # Export LUTs against the same output scales used by QuantizedMicroJev.
-    sequence_all = torch.from_numpy(data["sequence"][calibration].astype(np.float32))
-    with torch.no_grad():
-        output_all = model(sequence_all)
-        logits = {}
-        for name, values in (
-            ("arch", output_all["archaeological"]),
-            ("modern", output_all["modern"]),
-            ("natural", output_all["natural"]),
-        ):
-            logits[name] = _logit(values.cpu().numpy())
-    out_scales = {
-        name: max(float(np.abs(values).max()), 1e-6) / 127.0
-        for name, values in logits.items()
+    # Export LUTs directly over the quantized accumulator index. This avoids
+    # assuming an analytic integer-to-float scale that the QAT network does not
+    # satisfy; the isotonic fit is still learned only on the calibration split.
+    spec = FeatureSpec.load(run_dir / "jev_feature_spec.json")
+    lut_indices = (
+        np.concatenate([splits["train"], splits["cal"]])
+        if len(splits["cal"])
+        else calibration
+    )
+    lut_labels = {
+        "arch": data["arch"][lut_indices],
+        "modern": data["modern"][lut_indices],
+        "natural": data["natural"][lut_indices],
     }
-    probability_lut = {
-        name: _lut_from_fit(
-            out_scale=out_scales[name],
-            temperature=temperatures[name],
-            fit_x=fitted[name][0],
-            fit_y=fitted[name][1],
+    base_packet = QuantizedMicroJev.from_model(
+        model,
+        spec,
+        data["sequence"][lut_indices],
+    )
+    quantized_calibration = spec.quantize(data["sequence"][lut_indices])
+    integer_logits = base_packet._fixed_logits_np(quantized_calibration)
+    lut_grid = np.arange(256, dtype=np.float64)
+    probability_lut: dict[str, np.ndarray] = {}
+    for name in ("arch", "modern", "natural"):
+        quantized_index = (
+            np.rint(integer_logits[name][:, 0] / base_packet.out_scale[name])
+            .astype(np.int64)
+            + 128
+        ).clip(0, 255)
+        fit_x, fit_y = _isotonic_fit(quantized_index.astype(np.float64), lut_labels[name])
+        probability = np.interp(
+            lut_grid,
+            fit_x,
+            fit_y,
+            left=float(fit_y[0]) if len(fit_y) else 0.0,
+            right=float(fit_y[-1]) if len(fit_y) else 0.0,
         )
-        for name in ("arch", "modern", "natural")
-    }
+        probability_lut[name] = np.rint(np.clip(probability, 0.0, 1.0) * 255.0).astype(
+            np.uint8
+        )
 
     # Quantized holdout is the gate evidence; fall back to float calibrated
     # probabilities if quantization is not yet available.
     quantized_holdout: dict[str, np.ndarray] = {}
     try:
-        spec = FeatureSpec.load(run_dir / "jev_feature_spec.json")
         packet = QuantizedMicroJev.from_model(
             model,
             spec,

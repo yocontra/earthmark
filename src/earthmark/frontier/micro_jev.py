@@ -247,16 +247,11 @@ class QuantizedMicroJev:
         head_w: dict[str, np.ndarray] = {}
         head_b: dict[str, np.ndarray] = {}
         head_scale: dict[str, float] = {}
-        out_scale: dict[str, float] = {}
         for name in head_names:
             layer = layers[name]
             weight, scale = qweight(layer.weight)
             head_w[name] = weight
             head_scale[name] = scale
-            with torch.no_grad():
-                logits = layer(output["hidden"]).cpu().numpy()
-            output_scale = max(float(np.abs(logits).max()), 1e-6) / 127.0
-            out_scale[name] = output_scale
             head_b[name] = np.rint(
                 layer.bias.detach().cpu().numpy() / (h_scale * scale)
             ).astype(np.int64)
@@ -273,7 +268,7 @@ class QuantizedMicroJev:
                 if values.shape != (256,):
                     msg = "probability_lut entries must have shape (256,)"
                     raise ValueError(msg)
-        return cls(
+        packet = cls(
             x_scale=x_scale,
             h_scale=h_scale,
             w1=w1,
@@ -282,12 +277,20 @@ class QuantizedMicroJev:
             head_w=head_w,
             head_b=head_b,
             head_scale=head_scale,
-            out_scale=out_scale,
+            out_scale={name: 1.0 for name in head_names},
             lut=lut,
             spec=spec,
             metadata=metadata or {},
             calibration_lut=calibrated,
         )
+        # The integer accumulators have their own scale; deriving the LUT
+        # index scale from float logits sends almost every value to saturation.
+        integer_logits = packet._fixed_logits_np(spec.quantize(np.asarray(calibration)))
+        packet.out_scale = {
+            name: max(float(np.abs(values).max()), 1.0) / 127.0
+            for name, values in integer_logits.items()
+        }
+        return packet
 
     def _fixed_logits_np(self, x: np.ndarray) -> dict[str, np.ndarray]:
         state = np.zeros((x.shape[0], HIDDEN), dtype=np.int64)
