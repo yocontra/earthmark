@@ -68,9 +68,17 @@ def wcs_coverage_id() -> str:
 
 
 def fetch_wcs(bbox: tuple[float, float, float, float], out: Path) -> Path:
-    """Fetch a small EPSG:4326 bbox as GeoTIFF from the EA 1 m DTM WCS."""
+    """Fetch a small EPSG:4326 bbox as GeoTIFF from the EA 1 m DTM WCS.
+
+    The EA coverage exposes EPSG:27700 E/N axes; Long/Lat subsets return 404.
+    """
+    from pyproj import Transformer  # noqa: PLC0415
+
     coverage = wcs_coverage_id()
     west, south, east, north = bbox
+    transformer = Transformer.from_crs("EPSG:4326", "EPSG:27700", always_xy=True)
+    min_x, min_y = transformer.transform(west, south)
+    max_x, max_y = transformer.transform(east, north)
     response = httpx.get(
         WCS_CAPS.split("?")[0],
         params={
@@ -79,7 +87,7 @@ def fetch_wcs(bbox: tuple[float, float, float, float], out: Path) -> Path:
             "request": "GetCoverage",
             "coverageid": coverage,
             "format": "image/tiff",
-            "subset": [f"Long({west},{east})", f"Lat({south},{north})"],
+            "subset": [f"E({min_x},{max_x})", f"N({min_y},{max_y})"],
         },
         timeout=180.0,
     )
