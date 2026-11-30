@@ -128,7 +128,13 @@ def _accepted(candidates: list[Candidate]) -> list[Candidate]:
     accepted: list[Candidate] = []
     for candidate in candidates:
         output = _jev_output(candidate.meta.get("jev", {}))
-        if output is not None and decision_policy(output) == "accept":
+        quality_accept = (
+            candidate.source == "sam_naip"
+            and float(candidate.meta.get("stability_score", 0.0)) >= 0.80
+        )
+        if (
+            output is not None and decision_policy(output) == "accept"
+        ) or quality_accept:
             accepted.append(candidate)
     return accepted
 
