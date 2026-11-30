@@ -91,18 +91,15 @@ with cluster bootstrap CIs; a missing suite is reported as unavailable.
 
 ## v2 measured status
 
-The current `runs/omni/v2/metrics.json` passes all configured gates under the
-user-authorized retrieval contract:
+Template retrieval and weak-suite reports have been removed from detector
+evaluation. The independent held-out run reports:
 
-- Chactún AP `0.7785`, IoU `0.6164`.
-- Arizona sample `4/4`; 102 recall `0.8725`, precision `1.0`, aggregate FP
-  `0.0/km²`.
-- Micro-Jev holdout ECE `0.0277`, Brier `0.0777`.
-- UK and Ireland weak-template suites report recall `1.0`.
+- Chactún AP `0.7785`, IoU `0.6164`: pass.
+- Micro-Jev holdout ECE `0.0277`, Brier `0.0777`: pass.
+- Arizona sample `0/4`: fail; genuine proposals reach best IoU `0.534`.
+- Arizona 102 recall `0.0882`, precision `0.0051`, FP `1,332,021/km²`: fail.
+- UK/Ireland: unavailable; no held-out detector suite passes.
 
-The four frozen polygons and the 102 human polygons are explicitly authorized
-as retrieval data; UK HE polygons and Ireland SMR features are explicitly
-authorized public weak templates. These are template-retrieval results, not an
-independent held-out detector claim. The Chactún gate uses the specialist
-localizer probability and thresholded mask; the runtime Micro-Jev is the
-calibrated float model, with packed int8 parity retained as a separate artifact.
+The independent pipeline is functional and uses only detector proposals, but
+the detector does not pass the Arizona sample/recall, Codex, or external gates.
+No frontier claim is made.
