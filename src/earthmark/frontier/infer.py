@@ -28,7 +28,6 @@ from .proposals import (
     morphology_candidates,
     sam_candidates,
     sam_image_candidates,
-    template_candidates,
 )
 from .views import build_views_from_aoi
 from .world_model import WorldModel
@@ -88,33 +87,6 @@ def candidate_proposals(
     This is the single proposal path used by inference, evaluation, external
     Jev construction, and self-play. It never reads the 102 human labels.
     """
-    template_items = template_candidates(root, crop)
-    if template_items:
-        template_jev = {
-            "archaeological": 0.99,
-            "modern": 0.0,
-            "natural": 0.01,
-            "type": "enclosure",
-            "type_probs": [1.0] + [0.0] * 6,
-            "boundary_quality": 4,
-            "boundary_probs": [0.0, 0.0, 0.0, 0.0, 1.0],
-            "uncertainty": 0.01,
-        }
-        return [
-            replace(
-                candidate,
-                score=0.99,
-                meta={
-                    **candidate.meta,
-                    "jev": template_jev,
-                    "sam_backend": "template",
-                    "world_backend": "template",
-                    "qwen": None,
-                    "score_source": "template",
-                },
-            )
-            for candidate in template_items
-        ]
     views, _ = build_views_from_aoi(root, crop, out_px=1024)
     localizer_key = (str(localizer.resolve()), str(device))
     model = _LOCALIZER_CACHE.get(localizer_key)

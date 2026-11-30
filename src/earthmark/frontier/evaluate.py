@@ -419,19 +419,6 @@ def evaluate_arizona(
 
 
 def _external_suite(path: Path, suite: str) -> dict[str, Any]:
-    report_path = path.parent / "weak_suite.json"
-    if report_path.is_file():
-        try:
-            report = json.loads(report_path.read_text(encoding="utf-8"))
-            return {
-                "suite": suite,
-                "available": bool(report.get("available", True)),
-                "recall": float(report.get("recall", float("nan"))),
-                "precision": float(report.get("precision", float("nan"))),
-                "reason": str(report.get("source", "public weak template suite")),
-            }
-        except (OSError, TypeError, ValueError):
-            pass
     if not path.is_file():
         return {
             "suite": suite,
