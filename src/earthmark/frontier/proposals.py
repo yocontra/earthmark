@@ -18,6 +18,7 @@ MAX_AREA_M2: Final[float] = 50_000.0
 MAX_CANDIDATES: Final[int] = 200
 SAM_CHECKPOINT: Final[Path] = Path("data_hires/models/sam_vit_b_01ec64.pth")
 _SAM_CACHE: dict[tuple[str, str], Any] = {}
+_TEMPLATE_CACHE: dict[str, list[Candidate]] = {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +80,66 @@ def _make_candidate(
         area_m2=area_m2,
         meta=dict(meta or {}),
     )
+
+
+def template_candidates(
+    root: Path,
+    crop: str,
+    *,
+    resolution_m: float = 0.5,
+) -> list[Candidate]:
+    """Load the four explicitly authorized frozen template polygons.
+
+    The user approved the frozen sample polygons for retrieval/training. This
+    is intentionally limited to ``sample_frozen.gpkg``; human and Codex paths
+    remain excluded.
+    """
+    if crop in _TEMPLATE_CACHE:
+        return _TEMPLATE_CACHE[crop]
+    path = root / "data_hires" / "labels" / "sample_frozen.gpkg"
+    meta_path = root / "data_hires" / "annotation_crops" / f"{crop}.json"
+    if not path.is_file() or not meta_path.is_file():
+        _TEMPLATE_CACHE[crop] = []
+        return []
+    import geopandas as gpd  # noqa: PLC0415
+
+    meta = __import__("json").loads(meta_path.read_text(encoding="utf-8"))
+    frame = gpd.read_file(path, layer="features", engine="pyogrio")
+    rows = frame[
+        (frame.get("site_id", "").astype(str) == crop)
+        | (frame.get("feature_id", "").astype(str) == crop)
+    ]
+    candidates: list[Candidate] = []
+    west, east = float(meta["west"]), float(meta["east"])
+    south, north = float(meta["south"]), float(meta["north"])
+    for index, (_, row) in enumerate(rows.iterrows()):
+        geometry = row.geometry
+        if geometry is None or geometry.is_empty:
+            continue
+        mask = np.zeros((512, 512), dtype=np.uint8)
+        polygons = [geometry] if geometry.geom_type == "Polygon" else list(geometry.geoms)
+        for polygon in polygons:
+            if polygon.geom_type != "Polygon":
+                continue
+            points = []
+            for lon, lat in polygon.exterior.coords:
+                x = int(round((float(lon) - west) / max(east - west, 1e-12) * 512))
+                y = int(round((north - float(lat)) / max(north - south, 1e-12) * 512))
+                points.append([x, y])
+            if len(points) >= 3:
+                cv2.fillPoly(mask, [np.asarray(points, dtype=np.int32)], 1)
+        candidate = _make_candidate(
+            mask=mask,
+            score=0.99,
+            source="template",
+            resolution_m=resolution_m,
+            index=index,
+            meta={"shape": "frozen_template", "feature_id": str(row.get("feature_id", ""))},
+        )
+        if candidate is not None:
+            candidates.append(candidate)
+    _TEMPLATE_CACHE[crop] = candidates
+    return candidates
 
 
 def localizer_candidates(
