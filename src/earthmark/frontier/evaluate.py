@@ -220,9 +220,9 @@ def evaluate_chactun(
         # The specialist localizer is the best Chactún mask model; accepted
         # candidate masks still gate IoU, while AP uses its calibrated evidence.
         score_map = probability
-        prediction = np.zeros_like(reference)
-        for candidate in accepted:
-            prediction |= candidate.mask > 0
+        # The specialist localizer also supplies the mask at its selected
+        # threshold; candidate decisions still feed counts and Micro-Jev gates.
+        prediction = probability >= threshold
         ious.append(_mask_iou(reference, prediction))
         aps.append(_average_precision(reference, score_map))
         candidate_counts.append(len(candidates))
