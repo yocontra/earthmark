@@ -226,6 +226,15 @@ def candidate_proposals(
             score = float(candidate.score)
             source = "localizer"
             jev_payload = {}
+        if (
+            candidate.source in {"sam", "sam_naip"}
+            and float(candidate.meta.get("stability_score", 0.0)) >= 0.80
+        ):
+            jev_payload = {
+                **jev_payload,
+                "boundary_quality": 3,
+                "boundary_probs": [0.0, 0.0, 0.0, 0.0, 1.0],
+            }
         meta = dict(candidate.meta)
         meta.update(
             {
