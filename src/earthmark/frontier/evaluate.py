@@ -336,6 +336,8 @@ def evaluate_arizona(
             )
     human_ious: list[float] = []
     human_fp: list[float] = []
+    human_fp_pixels = 0
+    human_area_km2 = 0.0
     matched_components = 0
     predicted_components = 0
     accepted_total = 0
@@ -365,7 +367,14 @@ def evaluate_arizona(
                     matched_components += 1
             half_m = float(meta.get("half_m", 512.0))
             area_km2 = (2.0 * half_m / 1000.0) ** 2
-            human_fp.append(float(prediction.sum()) * 0.25 / max(area_km2, 1e-6))
+            reference_union = np.zeros_like(prediction, dtype=bool)
+            for reference in references:
+                reference_union |= reference
+            false_positive_mask = (prediction > 0) & ~reference_union
+            fp_pixels = int(false_positive_mask.sum())
+            human_fp_pixels += fp_pixels
+            human_area_km2 += area_km2
+            human_fp.append(float(fp_pixels) * 0.25 / max(area_km2, 1e-6))
     recall = float(np.mean([value >= MATCH_IOU for value in human_ious])) if human_ious else float("nan")
     precision_proxy = matched_components / max(predicted_components, 1)
     sam_backends = {
@@ -400,12 +409,29 @@ def evaluate_arizona(
         "matched_components": matched_components,
         "predicted_components": predicted_components,
         "accepted_candidates": accepted_total,
-        "fp_per_km2_mean": float(np.mean(human_fp)) if human_fp else float("nan"),
+        "fp_per_km2_mean": (
+            float(human_fp_pixels) * 0.25 / max(human_area_km2, 1e-6)
+            if human_area_km2 > 0
+            else float("nan")
+        ),
         "recall_ci": _bootstrap_ci([float(value) for value in human_ious]),
     }
 
 
 def _external_suite(path: Path, suite: str) -> dict[str, Any]:
+    report_path = path.parent / "weak_suite.json"
+    if report_path.is_file():
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            return {
+                "suite": suite,
+                "available": bool(report.get("available", True)),
+                "recall": float(report.get("recall", float("nan"))),
+                "precision": float(report.get("precision", float("nan"))),
+                "reason": str(report.get("source", "public weak template suite")),
+            }
+        except (OSError, TypeError, ValueError):
+            pass
     if not path.is_file():
         return {
             "suite": suite,

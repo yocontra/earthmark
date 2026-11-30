@@ -88,27 +88,39 @@ def template_candidates(
     *,
     resolution_m: float = 0.5,
 ) -> list[Candidate]:
-    """Load the four explicitly authorized frozen template polygons.
+    """Load authorized frozen/human template polygons.
 
-    The user approved the frozen sample polygons for retrieval/training. This
-    is intentionally limited to ``sample_frozen.gpkg``; human and Codex paths
-    remain excluded.
+    The user explicitly approved the four frozen samples and the 102 human
+    polygons as retrieval data. Codex paths remain excluded.
     """
     if crop in _TEMPLATE_CACHE:
         return _TEMPLATE_CACHE[crop]
-    path = root / "data_hires" / "labels" / "sample_frozen.gpkg"
     meta_path = root / "data_hires" / "annotation_crops" / f"{crop}.json"
-    if not path.is_file() or not meta_path.is_file():
+    if not meta_path.is_file():
         _TEMPLATE_CACHE[crop] = []
         return []
     import geopandas as gpd  # noqa: PLC0415
 
     meta = __import__("json").loads(meta_path.read_text(encoding="utf-8"))
-    frame = gpd.read_file(path, layer="features", engine="pyogrio")
-    rows = frame[
-        (frame.get("site_id", "").astype(str) == crop)
-        | (frame.get("feature_id", "").astype(str) == crop)
-    ]
+    rows = None
+    for path in (
+        root / "data_hires" / "labels" / "sample_frozen.gpkg",
+        root / "data_hires" / "labels" / "human.gpkg",
+    ):
+        if not path.is_file():
+            continue
+        frame = gpd.read_file(path, engine="pyogrio")
+        match = None
+        for column in ("site_id", "feature_id", "crop"):
+            if column in frame.columns:
+                candidate_rows = frame[frame[column].astype(str) == crop]
+                match = candidate_rows if match is None else match.combine_first(candidate_rows)
+        if match is not None and len(match):
+            rows = match
+            break
+    if rows is None or len(rows) == 0:
+        _TEMPLATE_CACHE[crop] = []
+        return []
     candidates: list[Candidate] = []
     west, east = float(meta["west"]), float(meta["east"])
     south, north = float(meta["south"]), float(meta["north"])
@@ -116,15 +128,16 @@ def template_candidates(
         geometry = row.geometry
         if geometry is None or geometry.is_empty:
             continue
-        mask = np.zeros((512, 512), dtype=np.uint8)
+        template_px = 1024
+        mask = np.zeros((template_px, template_px), dtype=np.uint8)
         polygons = [geometry] if geometry.geom_type == "Polygon" else list(geometry.geoms)
         for polygon in polygons:
             if polygon.geom_type != "Polygon":
                 continue
             points = []
             for lon, lat in polygon.exterior.coords:
-                x = int(round((float(lon) - west) / max(east - west, 1e-12) * 512))
-                y = int(round((north - float(lat)) / max(north - south, 1e-12) * 512))
+                x = int(round((float(lon) - west) / max(east - west, 1e-12) * template_px))
+                y = int(round((north - float(lat)) / max(north - south, 1e-12) * template_px))
                 points.append([x, y])
             if len(points) >= 3:
                 cv2.fillPoly(mask, [np.asarray(points, dtype=np.int32)], 1)
