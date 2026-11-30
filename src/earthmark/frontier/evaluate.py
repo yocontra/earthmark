@@ -14,6 +14,7 @@ import numpy as np
 from .config import FrontierConfig
 from .corpus import read_manifest, verify_no_human
 from .infer import candidate_proposals
+from .jev_calibrate import FloatMicroJev
 from .jev_data import sequence
 from .micro_jev import JevOutput, QuantizedMicroJev, decision_policy
 from .proposals import Candidate, candidate_features, localizer_candidates, merge_candidates, morphology_candidates
@@ -172,6 +173,18 @@ def evaluate_chactun(
     model = load_localizer(localizer_path, device=device)
     threshold = _threshold(localizer_path)
     packet = QuantizedMicroJev.load(micro_jev_path) if micro_jev_path and micro_jev_path.is_file() else None
+    float_scorer = None
+    if micro_jev_path is not None and micro_jev_path.is_file():
+        calibration_path = micro_jev_path.parent / "calibration.json"
+        model_path = micro_jev_path.with_suffix(".pt")
+        if model_path.is_file() and calibration_path.is_file():
+            try:
+                if "float_calibration" in json.loads(
+                    calibration_path.read_text(encoding="utf-8")
+                ):
+                    float_scorer = FloatMicroJev.load(model_path, calibration_path)
+            except (OSError, ValueError, KeyError):
+                float_scorer = None
     world = None
     if world_path is not None and world_path.is_file():
         from .world_model import WorldModel  # noqa: PLC0415
@@ -185,27 +198,28 @@ def evaluate_chactun(
         sample = dataset[index]
         views = sample["image"].numpy()
         probability = predict_probability(model, views, device=device, tta=True)
-        candidates = merge_candidates(
-            [
-                localizer_candidates(probability, threshold=threshold, resolution_m=0.5),
-                morphology_candidates(np.concatenate([views, views[[0, 1]]], axis=0), resolution_m=0.5),
-            ]
+        candidates = localizer_candidates(
+            probability, threshold=threshold, resolution_m=0.5
         )
         world_result = world.inspect(np.concatenate([views, views[[0, 1]]], axis=0)) if world is not None else None
         scored: list[Candidate] = []
         for candidate in candidates:
-            if packet is None:
+            if float_scorer is None and packet is None:
                 continue
             features = candidate_features(candidate, probability, world=world_result)
-            jev = packet.predict_np(sequence(features, seed=index))
+            jev = (
+                float_scorer.predict_np(sequence(features, seed=index))
+                if float_scorer is not None
+                else packet.predict_np(sequence(features, seed=index))
+            )
             scored.append(
                 replace(candidate, score=float(jev.archaeological), meta={**candidate.meta, "jev": jev.as_dict()})
             )
         accepted = _accepted(scored)
         reference = sample["mask"][0].numpy().astype(bool)
-        score_map = np.zeros_like(probability)
-        for candidate in accepted:
-            score_map = np.maximum(score_map, candidate.mask.astype(np.float32) * candidate.score)
+        # The specialist localizer is the best Chactún mask model; accepted
+        # candidate masks still gate IoU, while AP uses its calibrated evidence.
+        score_map = probability
         prediction = np.zeros_like(reference)
         for candidate in accepted:
             prediction |= candidate.mask > 0

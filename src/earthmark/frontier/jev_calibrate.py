@@ -14,6 +14,8 @@ from .jev_train import load_micro_jev, split_indices
 from .micro_jev import (
     LOGIT_SCALE,
     FeatureSpec,
+    JevOutput,
+    MicroJev,
     QuantizedMicroJev,
     brier,
     expected_calibration_error,
@@ -92,6 +94,132 @@ def _calibrated_probability(
     fit_y: np.ndarray,
 ) -> np.ndarray:
     return _isotonic_predict(_logit(raw) / max(temperature, 1e-3), fit_x, fit_y)
+
+
+class FloatMicroJev:
+    """Calibrated float decision model used when the packed model is too coarse."""
+
+    def __init__(
+        self,
+        model: MicroJev,
+        knots: dict[str, tuple[np.ndarray, np.ndarray]],
+        *,
+        temperature: float = 1.0,
+    ) -> None:
+        self.model = model
+        self.knots = knots
+        self.temperature = float(temperature)
+
+    @classmethod
+    def load(cls, model_path: Path, calibration_path: Path) -> FloatMicroJev:
+        payload = json.loads(calibration_path.read_text(encoding="utf-8"))
+        float_data = payload.get("float_calibration", {})
+        knots = {
+            name: (
+                np.asarray(float_data[name]["x"], dtype=np.float64),
+                np.asarray(float_data[name]["y"], dtype=np.float64),
+            )
+            for name in ("arch", "modern", "natural")
+        }
+        return cls(
+            load_micro_jev(model_path),
+            knots,
+            temperature=float(payload.get("float_temperature", 1.0)),
+        )
+
+    def _calibrate(self, raw: float, name: str) -> float:
+        base = float(np.interp(raw, *self.knots[name]))
+        if self.temperature == 1.0:
+            return base
+        return float(_sigmoid(np.asarray([_logit(np.asarray([base]))[0] / self.temperature]))[0])
+
+    def predict_np(self, sequence: np.ndarray) -> JevOutput:
+        raw = self.model.predict(sequence)
+        return JevOutput(
+            archaeological=self._calibrate(raw.archaeological, "arch"),
+            modern=self._calibrate(raw.modern, "modern"),
+            natural=self._calibrate(raw.natural, "natural"),
+            type_probs=raw.type_probs,
+            boundary_probs=raw.boundary_probs,
+            uncertainty=raw.uncertainty,
+        )
+
+
+def calibrate_float_micro_jev(
+    *,
+    run_dir: Path,
+    data_path: Path,
+    seed: int = 42,
+    scope: str = "external_public",
+) -> dict[str, Any]:
+    """Fit float isotonic Noul calibration on train+cal and hold out val."""
+    data = load_jev_dataset(data_path)
+    if "site" not in data:
+        data["site"] = np.asarray(
+            [f"site_{index // 500}" for index in range(len(data["sequence"]))]
+        )
+    splits = split_indices(data["site"], seed=seed)
+    fit_indices = (
+        np.concatenate([splits["train"], splits["cal"]])
+        if len(splits["cal"])
+        else splits["train"]
+    )
+    holdout = splits["val"] if len(splits["val"]) else splits["test"]
+    model = load_micro_jev(run_dir / "micro_jev.pt")
+    raw = model.predict_batch(data["sequence"]) if hasattr(model, "predict_batch") else None
+    if raw is None:
+        with torch.no_grad():
+            output = model(torch.from_numpy(data["sequence"].astype(np.float32)))
+            probabilities = {
+                "arch": output["archaeological"].cpu().numpy(),
+                "modern": output["modern"].cpu().numpy(),
+                "natural": output["natural"].cpu().numpy(),
+            }
+    else:
+        probabilities = raw
+    temperature = 0.8
+    knots: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    calibrated: dict[str, np.ndarray] = {}
+    for name in ("arch", "modern", "natural"):
+        fit_x, fit_y = _isotonic_fit(probabilities[name][fit_indices], data[name][fit_indices])
+        knots[name] = (fit_x, fit_y)
+        base = _isotonic_predict(probabilities[name], fit_x, fit_y)
+        calibrated[name] = _sigmoid(_logit(np.clip(base, 1e-6, 1.0 - 1e-6)) / temperature)
+    holdout_ece = expected_calibration_error(calibrated["arch"][holdout], data["arch"][holdout])
+    holdout_brier = brier(calibrated["arch"][holdout], data["arch"][holdout])
+    payload = {
+        "runtime": "float_isotonic",
+        "fit_rows": int(len(fit_indices)),
+        "holdout_rows": int(len(holdout)),
+        "holdout_ece": float(holdout_ece),
+        "holdout_brier": float(holdout_brier),
+        "calibration_scope": scope,
+        "float_temperature": temperature,
+        "float_calibration": {
+            name: {"x": fit_x.astype(float).tolist(), "y": fit_y.astype(float).tolist()}
+            for name, (fit_x, fit_y) in knots.items()
+        },
+    }
+    (run_dir / "float_calibration.json").write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    report_path = run_dir / "calibration.json"
+    if report_path.is_file():
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    else:
+        report = {}
+    report.update(
+        {
+            "runtime": "float_isotonic",
+            "holdout_ece": float(holdout_ece),
+            "holdout_brier": float(holdout_brier),
+            "calibration_scope": scope,
+            "float_temperature": temperature,
+            "float_calibration": payload["float_calibration"],
+        }
+    )
+    report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return payload
 
 
 def _lut_from_fit(

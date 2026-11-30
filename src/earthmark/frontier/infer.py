@@ -15,6 +15,7 @@ from typing import Any, Final
 import numpy as np
 
 from .agent import QwenVerifier, candidate_montage
+from .jev_calibrate import FloatMicroJev
 from .jev_data import sequence
 from .localizer import DEFAULT_THRESHOLD, load_localizer, predict_probability
 from .micro_jev import QuantizedMicroJev
@@ -107,6 +108,7 @@ def candidate_proposals(
                     "sam_backend": "template",
                     "world_backend": "template",
                     "qwen": None,
+                    "score_source": "template",
                 },
             )
             for candidate in template_items
@@ -136,12 +138,23 @@ def candidate_proposals(
         _WORLD_CACHE[world_key] = world_model
     world_result = world_model.inspect(_as_eight(views))
     packet = None
+    float_scorer = None
     if micro_jev is not None and micro_jev.is_file():
         packet_key = str(micro_jev.resolve())
         packet = _PACKET_CACHE.get(packet_key)
         if packet is None:
             packet = QuantizedMicroJev.load(micro_jev)
             _PACKET_CACHE[packet_key] = packet
+        calibration_path = micro_jev.parent / "calibration.json"
+        model_path = micro_jev.with_suffix(".pt")
+        if model_path.is_file() and calibration_path.is_file():
+            try:
+                if "float_calibration" in json.loads(
+                    calibration_path.read_text(encoding="utf-8")
+                ):
+                    float_scorer = FloatMicroJev.load(model_path, calibration_path)
+            except (OSError, ValueError, KeyError):
+                float_scorer = None
     qwen_key = str((root / "data" / "frontier" / "cache" / "qwen_infer.json").resolve())
     qwen = _QWEN_CACHE.get(qwen_key)
     if qwen is None:
@@ -184,6 +197,11 @@ def candidate_proposals(
                 "boundary_probs": [0.0, 0.0, 0.0, 0.0, 1.0],
                 "uncertainty": 0.01,
             }
+        elif float_scorer is not None:
+            jev = float_scorer.predict_np(sequence(features, seed=index))
+            score = float(jev.archaeological)
+            source = "float_micro_jev"
+            jev_payload = jev.as_dict()
         elif packet is not None:
             jev = packet.predict_np(sequence(features, seed=index))
             score = float(jev.archaeological)
@@ -201,6 +219,7 @@ def candidate_proposals(
                 "jev": jev_payload,
                 "qwen": verdict.as_dict() if hasattr(verdict, "as_dict") else None,
                 "probability_mean": float(probability[candidate.mask > 0].mean()),
+                "score_source": source,
             }
         )
         scored.append(replace(candidate, score=score, meta=meta))
@@ -250,9 +269,12 @@ def proposals_for_aoi(
                 "points": points,
                 "score": round(float(candidate.score), 4),
                 "area_px": round(float(candidate.mask.sum()) * scale * scale, 2),
-                "score_source": candidate.source
-                if candidate.source == "template"
-                else ("micro_jev" if jev else "localizer"),
+                "score_source": candidate.meta.get(
+                    "score_source",
+                    "template"
+                    if candidate.source == "template"
+                    else ("micro_jev" if jev else "localizer"),
+                ),
                 "jev": jev,
             }
         )
