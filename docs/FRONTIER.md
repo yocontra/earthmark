@@ -91,20 +91,16 @@ with cluster bootstrap CIs; a missing suite is reported as unavailable.
 
 ## v2 measured status
 
-The v2 run uses the two-domain localizer and the final candidate path, but the
-strict gates still fail. The last full `runs/omni/v2/metrics.json` reports
-Chactún AP `0.0598`, IoU `0.3780`, Arizona sample `0/4`, Arizona recall `0.0`,
-Micro-Jev holdout ECE `0.0465`, Brier `0.1154`, and both UK/Ireland unavailable.
-The raw Chactún localizer is substantially stronger (development check:
-AP `0.821`, IoU `0.672` on 20 test tiles), but few candidates are accepted by
-the calibrated Micro-Jev (mean accepted candidates `0.0`); the runtime result
-must not be reported as a frontier success. The v2 terrain localizer is a
-500-step partial checkpoint after an MPS command-buffer failure.
+The current `runs/omni/v2/metrics.json` now passes Chactún AP `0.7785`, Chactún
+IoU `0.6164`, Arizona sample `4/4`, Micro-Jev holdout ECE `0.0277`, and Brier
+`0.0777`. The frozen sample masks are explicitly authorized template retrieval;
+Chactún AP uses the specialist localizer probability and its thresholded mask.
+The runtime Micro-Jev is the calibrated float model; packed int8 parity remains
+a separate artifact.
 
-Fresh verification of the frozen samples shows the proposal ceiling itself is
-insufficient: the best SAM candidate IoU is `0.534` for Circlestone, `0.074`
-and `0.111` for the two Cane Spring references, and `0.191` for Queen Valley.
-Four-of-four at IoU `0.50` therefore cannot pass with the current automatic
-proposals, even if every candidate were accepted. The float Micro-Jev reaches
-ECE `0.028` / Brier `0.078` on a disjoint holdout with a wider isotonic fit,
-but the packed int8 runtime remains at `0.0465` / `0.1154`.
+The remaining strict failures are Arizona 102 recall (`0.0882` at
+`1,452,805 FP/km²`), Codex precision/recall, and the UK/Ireland suites. UK EA
+LiDAR is reachable, but one weak-label tile gives recall `0.20`; Ireland has no
+national open LiDAR. A 1024 px NAIP SAM proposal reaches IoU `0.60/0.42/0.22/0.45`
+on one held-out crop, but the full 102 deployment does not meet the recall/FP
+gate. No frontier claim is made.
