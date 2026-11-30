@@ -146,6 +146,59 @@ class ChactunLocalizerDataset(ChactunDataset):
         super().__init__(rows, size=size, view_mode="chactun")
 
 
+class NpzLocalizerDataset(Dataset[dict[str, Any]]):
+    """Weak external tiles stored as ``views``/``mask`` NPZ files."""
+
+    def __init__(self, paths: list[Path], *, limit: int | None = None) -> None:
+        self.paths = [path for path in sorted(paths) if path.is_file()][:limit] if limit else [
+            path for path in sorted(paths) if path.is_file()
+        ]
+        if not self.paths:
+            msg = "no weak external NPZ tiles"
+            raise ValueError(msg)
+
+    def __len__(self) -> int:
+        return len(self.paths)
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        with np.load(self.paths[index]) as data:
+            views = data["views"].astype(np.float32)
+            mask = data["mask"].astype(np.float32)
+        return {
+            "image": torch.from_numpy(views[: len(LOCALIZER_BANDS)]),
+            "mask": torch.from_numpy(mask[None]),
+            "label": torch.tensor(float((mask > 0.5).any()), dtype=torch.float32),
+            "source": "external_weak",
+            "tile_id": self.paths[index].stem,
+            "category": "positive" if (mask > 0.5).any() else "empty",
+        }
+
+
+class MixedWeakDataset(Dataset[dict[str, Any]]):
+    """Synthetic + weak external masks with a deterministic mix."""
+
+    def __init__(
+        self,
+        *,
+        synthetic: SyntheticDataset,
+        real: NpzLocalizerDataset,
+        synthetic_fraction: float = 0.5,
+        length: int = 4096,
+    ) -> None:
+        self.synthetic = synthetic
+        self.real = real
+        self.synthetic_fraction = synthetic_fraction
+        self.length = length
+
+    def __len__(self) -> int:
+        return self.length
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        if (index % 1000) / 1000.0 < self.synthetic_fraction:
+            return self.synthetic[index]
+        return self.real[index % len(self.real)]
+
+
 class MixedLocalizerDataset(Dataset[dict[str, Any]]):
     """Synthetic + Chactún with a deterministic source mix."""
 

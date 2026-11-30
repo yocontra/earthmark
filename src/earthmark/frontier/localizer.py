@@ -22,6 +22,8 @@ from .dataset import (
     ChactunDataset,
     ChactunLocalizerDataset,
     MixedLocalizerDataset,
+    MixedWeakDataset,
+    NpzLocalizerDataset,
     SyntheticDataset,
 )
 from .corpus import read_manifest
@@ -146,9 +148,22 @@ def _loaders(
     length: int = 4096,
     seed: int = 42,
 ) -> DataLoader[dict[str, Any]]:
-    if domain not in {"terrain", "chactun"}:
+    if domain not in {"terrain", "chactun", "weak"}:
         msg = f"unknown domain {domain!r}"
         raise ValueError(msg)
+    if domain == "weak":
+        tile_dir = (manifest.parent / "raw" / "uk" / "tiles") if manifest is not None else None
+        if tile_dir is None:
+            msg = "weak domain requires a manifest-adjacent UK tile directory"
+            raise ValueError(msg)
+        real = NpzLocalizerDataset(list(tile_dir.glob("*.npz")) if tile_dir.is_dir() else [])
+        dataset = MixedWeakDataset(
+            synthetic=SyntheticDataset(seed=seed, length=length),
+            real=real,
+            synthetic_fraction=synthetic_fraction,
+            length=length,
+        )
+        return DataLoader(dataset, batch_size=batch, shuffle=False, num_workers=0)
     real = None
     if manifest is not None and manifest.is_file():
         rows = read_manifest(manifest)
@@ -262,7 +277,7 @@ def train_localizer(
     resume_path: Path | None = None,
 ) -> dict[str, Any]:
     """Train one localizer domain, optionally continuing a checkpoint."""
-    if domain not in {"terrain", "chactun"}:
+    if domain not in {"terrain", "chactun", "weak"}:
         msg = f"unknown domain {domain!r}"
         raise ValueError(msg)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -353,7 +368,11 @@ def train_localizer(
     model.load_state_dict(best_state)
     model.eval()
     val_rows = _validation_rows(manifest)
-    threshold = select_threshold(model, val_rows, domain=domain, device=device)
+    threshold = (
+        select_threshold(model, val_rows, domain=domain, device=device)
+        if domain != "weak"
+        else DEFAULT_THRESHOLD
+    )
     positive_image = None
     positive_mask = None
     for candidate in loader:
