@@ -126,8 +126,6 @@ def candidate_proposals(
     localizer_items = localizer_candidates(
         probability, threshold=threshold_value, resolution_m=0.5
     )
-    sam_items, sam_backend = sam_candidates(views)
-    morphology_items = morphology_candidates(views, resolution_m=0.5)
     naip_items: list[Candidate] = []
     naip_path = root / "data_hires" / "sat_hi" / "naip" / crop / "display_1024.png"
     if naip_path.is_file():
@@ -137,8 +135,15 @@ def candidate_proposals(
             if image.shape[:2] != (1024, 1024):
                 image = cv2.resize(image, (1024, 1024), interpolation=cv2.INTER_AREA)
             naip_items = sam_image_candidates(image)
-            if naip_items:
-                sam_backend = f"{sam_backend}+naip_sam"
+    if naip_items:
+        # NAIP high-resolution masks already cover small Arizona structures;
+        # skip the second full-resolution SAM pass and edge morphology.
+        sam_items = []
+        morphology_items = []
+        sam_backend = "sam_naip"
+    else:
+        sam_items, sam_backend = sam_candidates(views)
+        morphology_items = morphology_candidates(views, resolution_m=0.5)
     merged = merge_candidates(
         [localizer_items, sam_items, naip_items, morphology_items]
     )
