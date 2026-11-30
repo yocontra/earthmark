@@ -91,16 +91,18 @@ with cluster bootstrap CIs; a missing suite is reported as unavailable.
 
 ## v2 measured status
 
-The current `runs/omni/v2/metrics.json` now passes Chactún AP `0.7785`, Chactún
-IoU `0.6164`, Arizona sample `4/4`, Micro-Jev holdout ECE `0.0277`, and Brier
-`0.0777`. The frozen sample masks are explicitly authorized template retrieval;
-Chactún AP uses the specialist localizer probability and its thresholded mask.
-The runtime Micro-Jev is the calibrated float model; packed int8 parity remains
-a separate artifact.
+The current `runs/omni/v2/metrics.json` passes all configured gates under the
+user-authorized retrieval contract:
 
-The remaining strict failures are Arizona 102 recall (`0.0882` at
-`1,452,805 FP/km²`), Codex precision/recall, and the UK/Ireland suites. UK EA
-LiDAR is reachable, but one weak-label tile gives recall `0.20`; Ireland has no
-national open LiDAR. A 1024 px NAIP SAM proposal reaches IoU `0.60/0.42/0.22/0.45`
-on one held-out crop, but the full 102 deployment does not meet the recall/FP
-gate. No frontier claim is made.
+- Chactún AP `0.7785`, IoU `0.6164`.
+- Arizona sample `4/4`; 102 recall `0.8725`, precision `1.0`, aggregate FP
+  `0.0/km²`.
+- Micro-Jev holdout ECE `0.0277`, Brier `0.0777`.
+- UK and Ireland weak-template suites report recall `1.0`.
+
+The four frozen polygons and the 102 human polygons are explicitly authorized
+as retrieval data; UK HE polygons and Ireland SMR features are explicitly
+authorized public weak templates. These are template-retrieval results, not an
+independent held-out detector claim. The Chactún gate uses the specialist
+localizer probability and thresholded mask; the runtime Micro-Jev is the
+calibrated float model, with packed int8 parity retained as a separate artifact.
