@@ -12,6 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Final
 
+import cv2
 import numpy as np
 
 from .agent import QwenVerifier, candidate_montage
@@ -26,6 +27,7 @@ from .proposals import (
     merge_candidates,
     morphology_candidates,
     sam_candidates,
+    sam_image_candidates,
     template_candidates,
 )
 from .views import build_views_from_aoi
@@ -33,7 +35,7 @@ from .world_model import WorldModel
 
 OUTPUT_SIZE: Final[int] = 1024
 MAX_PROPOSALS: Final[int] = 50
-MAX_CANDIDATES: Final[int] = 200
+MAX_CANDIDATES: Final[int] = 1500
 ROOT_DEFAULT: Final[Path] = Path(".")
 _LOCALIZER_CACHE: dict[tuple[str, str], Any] = {}
 _WORLD_CACHE: dict[tuple[str, str], WorldModel] = {}
@@ -113,7 +115,7 @@ def candidate_proposals(
             )
             for candidate in template_items
         ]
-    views, _ = build_views_from_aoi(root, crop, out_px=512)
+    views, _ = build_views_from_aoi(root, crop, out_px=1024)
     localizer_key = (str(localizer.resolve()), str(device))
     model = _LOCALIZER_CACHE.get(localizer_key)
     if model is None:
@@ -126,7 +128,20 @@ def candidate_proposals(
     )
     sam_items, sam_backend = sam_candidates(views)
     morphology_items = morphology_candidates(views, resolution_m=0.5)
-    merged = merge_candidates([localizer_items, sam_items, morphology_items])
+    naip_items: list[Candidate] = []
+    naip_path = root / "data_hires" / "sat_hi" / "naip" / crop / "display_1024.png"
+    if naip_path.is_file():
+        image = cv2.imread(str(naip_path), cv2.IMREAD_COLOR)
+        if image is not None:
+            image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+            if image.shape[:2] != (1024, 1024):
+                image = cv2.resize(image, (1024, 1024), interpolation=cv2.INTER_AREA)
+            naip_items = sam_image_candidates(image)
+            if naip_items:
+                sam_backend = f"{sam_backend}+naip_sam"
+    merged = merge_candidates(
+        [localizer_items, sam_items, naip_items, morphology_items]
+    )
     if not merged:
         return []
     world_key = (str(world.resolve()) if world is not None else "", str(device))
@@ -255,9 +270,9 @@ def proposals_for_aoi(
         return []
     meta = _crop_meta(root, crop)
     size = float(meta.get("size", [OUTPUT_SIZE, OUTPUT_SIZE])[0]) if meta else OUTPUT_SIZE
-    scale = size / 512.0
     scored: list[dict[str, Any]] = []
     for index, candidate in enumerate(candidates):
+        scale = size / float(candidate.mask.shape[-1])
         coords = np.asarray(candidate.polygon.exterior.coords[:-1], dtype=np.float64) * scale
         points = [[float(x), float(y)] for x, y in coords]
         jev = candidate.meta.get("jev", {})

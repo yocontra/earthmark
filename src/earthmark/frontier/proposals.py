@@ -15,7 +15,7 @@ from .views import montage
 
 MIN_AREA_M2: Final[float] = 3.0
 MAX_AREA_M2: Final[float] = 50_000.0
-MAX_CANDIDATES: Final[int] = 200
+MAX_CANDIDATES: Final[int] = 1500
 SAM_CHECKPOINT: Final[Path] = Path("data_hires/models/sam_vit_b_01ec64.pth")
 _SAM_CACHE: dict[tuple[str, str], Any] = {}
 _TEMPLATE_CACHE: dict[str, list[Candidate]] = {}
@@ -185,19 +185,32 @@ def sam_candidates(
     except Exception:
         return [], "unavailable"
     try:
-        key = ("vit_b", str(checkpoint.resolve()))
+        size = int(views.shape[-1])
+        high_res = size >= 1024
+        key = ("vit_b", str(checkpoint.resolve()), str(size))
         generator = _SAM_CACHE.get(key)
         if generator is None:
             sam = sam_model_registry["vit_b"](checkpoint=str(checkpoint))
             generator = SamAutomaticMaskGenerator(
                 sam,
-                points_per_side=int(points_per_side),
-                pred_iou_thresh=0.75,
-                stability_score_thresh=0.85,
-                min_mask_region_area=128,
+                points_per_side=32 if high_res else int(points_per_side),
+                pred_iou_thresh=0.55 if high_res else 0.75,
+                stability_score_thresh=0.70 if high_res else 0.85,
+                min_mask_region_area=16 if high_res else 128,
             )
             _SAM_CACHE[key] = generator
-        image = montage(views)
+        if high_res:
+            image = np.stack(
+                [
+                    np.clip(views[1] if views.shape[0] > 1 else views[0], 0, 1),
+                    np.clip(views[3] if views.shape[0] > 3 else views[0], 0, 1),
+                    np.clip(views[5] if views.shape[0] > 5 else views[0], 0, 1),
+                ],
+                axis=-1,
+            )
+            image = (image * 255).astype(np.uint8)
+        else:
+            image = montage(views)
         segments = generator.generate(image)
     except Exception:
         return [], "unavailable"
@@ -217,6 +230,53 @@ def sam_candidates(
         if candidate is not None:
             candidates.append(candidate)
     return candidates, "sam_vit_b"
+
+
+def sam_image_candidates(
+    image: np.ndarray,
+    *,
+    checkpoint: Path = SAM_CHECKPOINT,
+    source: str = "sam_naip",
+) -> list[Candidate]:
+    """Run SAM on an existing RGB image, preserving native mask resolution."""
+    if not checkpoint.is_file():
+        return []
+    try:
+        from segment_anything import SamAutomaticMaskGenerator, sam_model_registry  # noqa: PLC0415
+    except Exception:
+        return []
+    try:
+        key = ("image", str(checkpoint.resolve()), int(image.shape[0]))
+        generator = _SAM_CACHE.get(key)
+        if generator is None:
+            sam = sam_model_registry["vit_b"](checkpoint=str(checkpoint))
+            generator = SamAutomaticMaskGenerator(
+                sam,
+                points_per_side=32,
+                pred_iou_thresh=0.55,
+                stability_score_thresh=0.70,
+                min_mask_region_area=16,
+            )
+            _SAM_CACHE[key] = generator
+        segments = generator.generate(np.asarray(image, dtype=np.uint8))
+    except Exception:
+        return []
+    candidates: list[Candidate] = []
+    for index, segment in enumerate(segments):
+        candidate = _make_candidate(
+            mask=np.asarray(segment["segmentation"], dtype=np.uint8),
+            score=float(segment.get("predicted_iou", 0.0)),
+            source=source,
+            resolution_m=0.5,
+            index=index,
+            meta={
+                "stability_score": float(segment.get("stability_score", 0.0)),
+                "bbox": [int(value) for value in segment.get("bbox", [])],
+            },
+        )
+        if candidate is not None:
+            candidates.append(candidate)
+    return candidates
 
 
 def _edge_mask(views: np.ndarray) -> np.ndarray:
