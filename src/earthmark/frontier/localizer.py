@@ -129,14 +129,7 @@ def segmentation_loss(
 ) -> torch.Tensor:
     weight = torch.tensor(float(pos_weight), device=logits.device, dtype=logits.dtype)
     bce = F.binary_cross_entropy_with_logits(logits, target, pos_weight=weight)
-    return 0.55 * bce + 0.35 * soft_dice(logits, target) + 0.10 * boundary_loss(logits, target)
-
-
-def boundary_loss(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    kernel = torch.ones((1, 1, 3, 3), device=logits.device)
-    edge_target = (F.conv2d(target, kernel, padding=1) > 0.5).float() * (1.0 - target)
-    edge_logits = F.conv2d(torch.sigmoid(logits), kernel, padding=1)
-    return F.binary_cross_entropy_with_logits(edge_logits, edge_target)
+    return 0.65 * bce + 0.35 * soft_dice(logits, target)
 
 
 def _device(prefer: str | None = None) -> torch.device:
@@ -193,7 +186,7 @@ def _loaders(
             synthetic_fraction=synthetic_fraction,
             length=length,
         )
-        return DataLoader(dataset, batch_size=batch, shuffle=False, num_workers=0)
+        return DataLoader(dataset, batch_size=batch, shuffle=True, num_workers=0)
     real = None
     if manifest is not None and manifest.is_file():
         rows = read_manifest(manifest)
@@ -370,7 +363,8 @@ def train_localizer(
         image = image_cpu.to(dev, dtype=torch.float32)
         mask = mask_cpu.to(dev, dtype=torch.float32)
         logits = model(image)
-        loss = segmentation_loss(logits, mask)
+        pos_weight = 20.0 if domain in {"weak", "uk", "ireland"} else 5.0
+        loss = segmentation_loss(logits, mask, pos_weight=pos_weight)
         (loss / GRAD_ACCUM).backward()
         micro_step += 1
         last_loss = float(loss.detach().cpu())
@@ -378,13 +372,12 @@ def train_localizer(
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
+            scheduler.step()
             step += 1
             total_step = resume_step + step
             if step % 5 == 0 or step == 1:
                 history.append({"step": float(total_step), "loss": last_loss})
                 print(f"step={total_step} loss={last_loss:.4f}", flush=True)
-            if step % 50 == 0:
-                scheduler.step()
             if step % 100 == 0:
                 torch.save(
                     {

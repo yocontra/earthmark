@@ -317,7 +317,7 @@ def evaluate_arizona_cv(
     human_ious: list[float] = []
     matched_components = 0
     predicted_components = 0
-    fp_pixels = 0.0
+    fp_area_km2 = 0.0
     area_km2 = 0.0
     fold_reports: list[dict[str, Any]] = []
     for fold in split.get("folds", []):
@@ -355,7 +355,8 @@ def evaluate_arizona_cv(
             predicted_union = np.zeros((MODEL_SIZE, MODEL_SIZE), dtype=bool)
             for component in components:
                 predicted_union |= component
-            fp_pixels += float(np.logical_and(predicted_union, ~reference_union).sum()) * mpp * mpp
+            false_pixels = float(np.logical_and(predicted_union, ~reference_union).sum())
+            fp_area_km2 += false_pixels * mpp * mpp / 1_000_000.0
             west, south, east, north = projected_bounds(meta)
             area_km2 += (east - west) * (north - south) / 1_000_000.0
         fold_reports.append(
@@ -435,7 +436,8 @@ def evaluate_arizona_cv(
         "precision_proxy": matched_components / max(predicted_components, 1),
         "matched_components": matched_components,
         "predicted_components": predicted_components,
-        "fp_per_km2_mean": fp_pixels / max(area_km2, 1e-6),
+        "fp_per_km2_mean": fp_area_km2 / max(area_km2, 1e-6),
+        "fp_unit": "false-positive area km2 per evaluated km2",
         "recall_ci": _bootstrap_ci(human_ious),
         "models": {
             "folds": [
@@ -505,6 +507,7 @@ def _evaluate_npz_holdout(
                 "tile_id": tile_id,
                 "recall": tp / max(tp + fn, 1.0),
                 "precision": tp / max(tp + fp, 1.0),
+                "predicted_fraction": float(predicted.mean()),
                 "reference_px": int(reference.sum()),
                 "predicted_px": int(predicted.sum()),
             }
@@ -518,6 +521,11 @@ def _evaluate_npz_holdout(
         "recall": recall,
         "precision": (
             float(np.mean([record["precision"] for record in records])) if records else float("nan")
+        ),
+        "predicted_fraction": (
+            float(np.mean([record["predicted_fraction"] for record in records]))
+            if records
+            else float("nan")
         ),
         "threshold": threshold,
         "localizer": str(model_path),
@@ -634,14 +642,32 @@ def gate_table(
     ireland_recall = float((ireland or {}).get("recall", float("nan")))
     uk_available = bool((uk or {}).get("available", False))
     ireland_available = bool((ireland or {}).get("available", False))
+    uk_precision = float((uk or {}).get("precision", float("nan")))
+    ireland_precision = float((ireland or {}).get("precision", float("nan")))
+    uk_fraction = float((uk or {}).get("predicted_fraction", float("nan")))
+    ireland_fraction = float((ireland or {}).get("predicted_fraction", float("nan")))
     gates.append(
         Gate(
             "uk_recall",
             uk_recall,
             0.50,
             ">=",
-            uk_available and np.isfinite(uk_recall) and uk_recall >= 0.50,
-            str((uk or {}).get("reason", "UK unavailable")),
+            uk_available
+            and np.isfinite(uk_recall)
+            and uk_recall >= 0.50
+            and np.isfinite(uk_fraction)
+            and uk_fraction <= 0.10,
+            f"predicted_fraction={uk_fraction:.3f}",
+        )
+    )
+    gates.append(
+        Gate(
+            "uk_precision",
+            uk_precision,
+            0.10,
+            ">=",
+            uk_available and np.isfinite(uk_precision) and uk_precision >= 0.10,
+            "anti-blanket guard",
         )
     )
     gates.append(
@@ -650,8 +676,22 @@ def gate_table(
             ireland_recall,
             0.40,
             ">=",
-            ireland_available and np.isfinite(ireland_recall) and ireland_recall >= 0.40,
-            str((ireland or {}).get("reason", "Ireland unavailable")),
+            ireland_available
+            and np.isfinite(ireland_recall)
+            and ireland_recall >= 0.40
+            and np.isfinite(ireland_fraction)
+            and ireland_fraction <= 0.10,
+            f"predicted_fraction={ireland_fraction:.3f}",
+        )
+    )
+    gates.append(
+        Gate(
+            "ireland_precision",
+            ireland_precision,
+            0.10,
+            ">=",
+            ireland_available and np.isfinite(ireland_precision) and ireland_precision >= 0.10,
+            "anti-blanket guard",
         )
     )
     return gates
@@ -706,9 +746,11 @@ def evaluate_all(
         chactun = _load_report(run_dir / "chactun_independent.json", "chactun")
 
     if "arizona" in requested:
-        arizona = evaluate_arizona_cv(root=root, run_dir=run_dir, device=device)
+        from .evaluate_instance import evaluate_arizona_instance_cv  # noqa: PLC0415
+
+        arizona = evaluate_arizona_instance_cv(root=root, run_dir=run_dir, device=device)
     else:
-        arizona = _load_report(run_dir / "arizona_independent.json", "arizona")
+        arizona = _load_report(run_dir / "arizona_instance_independent.json", "arizona")
 
     if "uk" in requested:
         uk = evaluate_uk_holdout(root=root, run_dir=run_dir, device=device)

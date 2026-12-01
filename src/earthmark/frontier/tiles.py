@@ -18,7 +18,7 @@ from rasterio.io import MemoryFile
 from shapely.geometry import Point
 
 from .crops import build_crop_views, crop_meta, geometry_mask
-from .views import VIEW_NAMES, derive_views
+from .views import VIEW_NAMES, derive_chactun_views
 
 CROP_SIZE: Final[int] = 1024
 IRELAND_IMAGE: Final[str] = (
@@ -259,7 +259,12 @@ def build_ireland_tiles(
             mask = _ireland_mask(group, bbox)
             if not mask.any():
                 continue
-            views = derive_views(data, resolution, valid=data > 0, fast=True)
+            normalized = np.clip(data / 255.0, 0.0, 1.0).astype(np.float32)
+            normalized[data <= 0] = 0.0
+            views = derive_chactun_views(
+                np.stack([normalized, normalized, normalized]),
+                resolution,
+            )
             index = len(written)
             tile_id = f"ie_{index:02d}"
             out = out_dir / f"{tile_id}.npz"

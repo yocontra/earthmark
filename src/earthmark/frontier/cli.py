@@ -105,6 +105,24 @@ def dataset_az_tiles(
     console.print(json.dumps(summary, indent=2, sort_keys=True))
 
 
+@dataset_app.command("az-instance-tiles")
+def dataset_az_instance_tiles(
+    root: Annotated[Path, typer.Option()] = Path(),
+    out: Annotated[Path, typer.Option()] = Path("data/frontier/raw/arizona/instance_tiles"),
+    samples: Annotated[Path, typer.Option()] = Path("data/frontier/raw/arizona/instance_samples"),
+) -> None:
+    """Build fixed-GSD instance targets for the Arizona specialist."""
+    from .instance_data import build_arizona_instance_tiles
+
+    root = root.resolve()
+    summary = build_arizona_instance_tiles(
+        root=root,
+        out_dir=(root / out).resolve(),
+        samples_dir=(root / samples).resolve(),
+    )
+    console.print(json.dumps(summary, indent=2, sort_keys=True))
+
+
 @dataset_app.command("ireland-tiles")
 def dataset_ireland_tiles(
     root: Annotated[Path, typer.Option()] = Path(),
@@ -214,6 +232,34 @@ def train_localizer_cmd(
         device=device,
         pretrained=pretrained,
         resume_path=resume,
+        exclude={item.strip() for item in exclude.split(",") if item.strip()},
+    )
+    console.print(json.dumps({key: value for key, value in metrics.items() if key != "history"}, indent=2))
+
+
+@frontier_app.command("train-instance-localizer")
+def train_instance_localizer_cmd(
+    root: Annotated[Path, typer.Option()] = Path(),
+    run_id: Annotated[str, typer.Option()] = "v4",
+    max_steps: Annotated[int, typer.Option()] = 1200,
+    batch: Annotated[int, typer.Option()] = 2,
+    device: Annotated[str | None, typer.Option()] = None,
+    pretrained: Annotated[bool, typer.Option()] = False,
+    exclude: Annotated[str, typer.Option(help="comma-separated crop stems")] = "",
+    output_name: Annotated[str, typer.Option()] = "localizer_arizona_instance",
+) -> None:
+    """Train the multi-head fixed-GSD Arizona instance localizer."""
+    from .instance_train import train_instance_localizer
+
+    root = root.resolve()
+    metrics = train_instance_localizer(
+        manifest=_manifest(root),
+        out_dir=_run_dir(root, run_id) / output_name,
+        run_id=run_id,
+        max_steps=max_steps,
+        batch=batch,
+        device=device,
+        pretrained=pretrained,
         exclude={item.strip() for item in exclude.split(",") if item.strip()},
     )
     console.print(json.dumps({key: value for key, value in metrics.items() if key != "history"}, indent=2))
@@ -496,9 +542,9 @@ def evaluate_cmd(
     if "chactun" in requested:
         required.append(run_dir / "localizer_chactun" / "best.pt")
     if "arizona" in requested:
-        required.append(run_dir / "localizer_arizona_all" / "best.pt")
+        required.append(run_dir / "localizer_arizona_instance_all" / "best.pt")
         required.extend(
-            run_dir / f"localizer_arizona_fold{fold}" / "best.pt" for fold in range(3)
+            run_dir / f"localizer_arizona_instance_fold{fold}" / "best.pt" for fold in range(3)
         )
     if "uk" in requested:
         required.append(run_dir / "localizer_uk" / "best.pt")

@@ -41,18 +41,19 @@ From the repository root:
 uv sync --extra frontier
 uv run earthmark frontier dataset fetch --source chactun
 uv run earthmark frontier dataset az-tiles --root .
+uv run earthmark frontier dataset az-instance-tiles --root .
 uv run earthmark frontier dataset ireland-tiles --root .
 uv run earthmark frontier verify-no-human --manifest data/frontier/manifest.parquet
 uv run earthmark frontier synth smoke --count 8 --seed 1 --out /tmp/omni_synth
-uv run earthmark frontier train-localizer --run-id v3 --domain chactun --pretrained
-uv run earthmark frontier train-localizer --run-id v3 --domain arizona --pretrained --device mps --max-steps 1200 --exclude heldout_03,kinishba,perry_mesa_s1 --output-name localizer_arizona_fold0
-uv run earthmark frontier train-localizer --run-id v3 --domain arizona --pretrained --device mps --max-steps 1200 --exclude perry_mesa_s2,perry_mesa_s3,perry_mesa_s4 --output-name localizer_arizona_fold1
-uv run earthmark frontier train-localizer --run-id v3 --domain arizona --pretrained --device mps --max-steps 1200 --exclude pueblo_grande_s1,tuzigoot,wupatki_s4 --output-name localizer_arizona_fold2
-uv run earthmark frontier train-localizer --run-id v3 --domain arizona --pretrained --device mps --max-steps 1200 --output-name localizer_arizona_all
-uv run earthmark frontier train-localizer --run-id v3 --domain uk --pretrained --device mps --max-steps 1200
-uv run earthmark frontier train-localizer --run-id v3 --domain ireland --pretrained --device mps --max-steps 1200
-uv run earthmark frontier evaluate --run-id v3 --suites chactun,arizona,uk,ireland --strict
-uv run earthmark frontier infer --run-id v3 --aoi circlestone --no-teacher --device mps
+uv run earthmark frontier train-instance-localizer --run-id v4 --max-steps 1200 --device mps --pretrained --exclude heldout_03,kinishba,perry_mesa_s1 --output-name localizer_arizona_instance_fold0
+uv run earthmark frontier train-instance-localizer --run-id v4 --max-steps 1200 --device mps --pretrained --exclude perry_mesa_s2,perry_mesa_s3,perry_mesa_s4 --output-name localizer_arizona_instance_fold1
+uv run earthmark frontier train-instance-localizer --run-id v4 --max-steps 1200 --device mps --pretrained --exclude pueblo_grande_s1,tuzigoot,wupatki_s4 --output-name localizer_arizona_instance_fold2
+uv run earthmark frontier train-instance-localizer --run-id v4 --max-steps 1200 --device mps --pretrained --output-name localizer_arizona_instance_all
+uv run earthmark frontier train-localizer --run-id v4 --domain arizona --pretrained --device mps --max-steps 1200 --output-name localizer_arizona_all
+uv run earthmark frontier train-localizer --run-id v4 --domain uk --pretrained --device mps --max-steps 1200
+uv run earthmark frontier train-localizer --run-id v4 --domain ireland --pretrained --device mps --max-steps 1200
+uv run earthmark frontier evaluate --run-id v4 --suites chactun,arizona,uk,ireland --strict
+uv run earthmark frontier infer --run-id v4 --aoi circlestone --no-teacher --device mps
 ```
 
 Micro-Jev can be trained on synthetic evidence for parity/smoke and on
@@ -68,7 +69,7 @@ labeling app prefers those proposals over the legacy Codex path.
 |---|---|---|---|
 | Chactún (Figshare `10.6084/m9.figshare.22202395`) | 0.5 m visualisations | CC BY 4.0 | exact building/platform/aguada masks |
 | Historic England AIM | vector; 1 m EA DTM | OGL | weak labels and retrieval |
-| Ireland SMR + GSI LiDAR | 1 m DTM; approximate points | CC BY 4.0 | weak positives; tile-held-out |
+| Ireland SMR + GSI LiDAR | 1 m multi-directional hillshade; approximate points | CC BY 4.0 | weak positives; tile-held-out |
 | G-LiHT Yucatán | 0.33–1.0 m | CC BY 4.0 | unlabeled + pseudo-labels |
 | US 3DEP QL1 | 0.5 m | public domain | unlabeled global |
 | OSM / NRHP | vector | ODbL / public domain | weak geography and hard negatives |
@@ -92,7 +93,7 @@ Gates are in `configs/frontier_omni.yaml` and are never lowered. A failed gate
 means no frontier claim. External labels and Arizona evaluation are reported
 with cluster bootstrap CIs; a missing suite is reported as unavailable.
 
-## Independent v3 protocol
+## Independent v4 protocol
 
 - Arizona: three fixed leave-crop-out folds over the nine authorized human
   crops. Fold 0 holds out `heldout_03`, `kinishba`, `perry_mesa_s1`; fold 1
@@ -105,8 +106,16 @@ with cluster bootstrap CIs; a missing suite is reported as unavailable.
 - UK: `uk_00`–`uk_27` train; `uk_28`–`uk_39` are held out.
 - Ireland: publicly available 1 m GSI tiles around SMR points; 256 m tiles at
   native 1 m, 70/30 tile-held-out split with at least four holdout tiles.
-- Evaluation reads only the detector checkpoints and the independent split
-  reports. SAM, NAIP, templates, and Micro-Jev do not gate Arizona recall.
+- Arizona supervision is rasterized at fixed **0.25 m/px** from the 0.5 m
+  annotation-aligned LiDAR window. Each human polygon contributes a foreground
+  mask, a normalized distance target, an explicit per-polygon boundary, and a
+  center heatmap. The instance decoder uses center peaks plus watershed, so
+  touching rooms and `cane_spring_a/b` remain separate objects. Evaluation uses
+  the same fixed GSD and sliding-window inference for training crops and frozen
+  samples.
+- The false-positive gate is **false-positive area / evaluated area**
+  (`km2/km2`), not a count density. It is reported as `fp_per_km2_mean` for
+  compatibility, with `fp_unit` recording the corrected unit.
 
 ## v2 measured status
 

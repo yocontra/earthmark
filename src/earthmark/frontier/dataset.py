@@ -219,7 +219,9 @@ class MixedWeakDataset(Dataset[dict[str, Any]]):
         return self.length
 
     def __getitem__(self, index: int) -> dict[str, Any]:
-        if (index % 1000) / 1000.0 < self.synthetic_fraction:
+        # Interleave sources without the old 500-synthetic/500-real blocks.
+        mixed = ((index * 2_654_435_761) % 1000) / 1000.0
+        if mixed < self.synthetic_fraction:
             return self.synthetic[index]
         return self.real[index % len(self.real)]
 

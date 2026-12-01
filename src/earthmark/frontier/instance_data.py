@@ -1,0 +1,330 @@
+"""Fixed-GSD instance targets for the Arizona specialist detector.
+
+The legacy binary masks collapse touching rooms into one connected component.
+These tiles retain per-polygon distance and boundary targets so a multi-head
+localizer can separate adjacent structures without new labels.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Final
+
+import cv2
+import geopandas as gpd
+import numpy as np
+import torch
+from scipy import ndimage as ndi
+from shapely.ops import unary_union
+from shapely.validation import make_valid
+from torch.utils.data import Dataset
+
+from .crops import (
+    build_bounds_views,
+    build_crop_views,
+    crop_meta,
+    geometry_mask,
+    geometry_mask_bounds,
+    projected_bounds,
+)
+from .views import VIEW_NAMES
+
+INSTANCE_GSD_M: Final[float] = 0.25
+INSTANCE_PATCH: Final[int] = 384
+INSTANCE_MARGIN_M: Final[float] = 20.0
+SAMPLE_PATH: Final[Path] = Path("data_hires/labels/sample_frozen.gpkg")
+HUMAN_PATH: Final[Path] = Path("data_hires/labels/human.gpkg")
+
+
+def _targets(
+    frame: gpd.GeoDataFrame,
+    *,
+    size: int,
+    mask_for: Any,
+) -> dict[str, np.ndarray]:
+    foreground = np.zeros((size, size), dtype=np.uint8)
+    distance = np.zeros((size, size), dtype=np.float32)
+    boundary = np.zeros((size, size), dtype=np.uint8)
+    center = np.zeros((size, size), dtype=np.float32)
+    instance_ids = np.zeros((size, size), dtype=np.int32)
+    grid_y, grid_x = np.ogrid[:size, :size]
+    for index, row in frame.iterrows():
+        mask = mask_for(row.geometry)
+        if not mask.any():
+            continue
+        foreground |= mask
+        instance_id = int(index) + 1
+        instance_ids[mask > 0] = instance_id
+        edt = ndi.distance_transform_edt(mask > 0).astype(np.float32)
+        peak = float(edt.max())
+        if peak > 0:
+            distance = np.maximum(distance, edt / peak)
+        center_y, center_x = ndi.center_of_mass(mask > 0)
+        gaussian = np.exp(
+            -((grid_y - center_y) ** 2 + (grid_x - center_x) ** 2) / (2.0 * 2.0**2)
+        ).astype(np.float32)
+        center = np.maximum(center, gaussian * (mask > 0))
+        edge = (mask > 0) & ~ndi.binary_erosion(mask > 0)
+        boundary[edge] = 1
+    return {
+        "views": np.empty((0, size, size), dtype=np.float32),
+        "fg": foreground.astype(np.float32),
+        "dist": distance,
+        "center": center,
+        "boundary": boundary.astype(np.float32),
+        "instance_ids": instance_ids,
+    }
+
+
+def _sample_bounds(
+    frame: gpd.GeoDataFrame,
+    *,
+    margin_m: float = INSTANCE_MARGIN_M,
+) -> tuple[float, float, float, float]:
+    geoms = [make_valid(geometry) for geometry in frame.geometry]
+    merged = unary_union(geoms)
+    west, south, east, north = merged.bounds
+    center_x, center_y = (west + east) / 2.0, (south + north) / 2.0
+    half = max(east - west, north - south) / 2.0 + margin_m
+    return (center_x - half, center_y - half, center_x + half, center_y + half)
+
+
+def build_arizona_instance_tiles(
+    *,
+    root: Path,
+    out_dir: Path,
+    samples_dir: Path,
+) -> dict[str, Any]:
+    if not HUMAN_PATH.is_file():
+        msg = f"Arizona labels missing: {HUMAN_PATH}"
+        raise FileNotFoundError(msg)
+    human = gpd.read_file(root / HUMAN_PATH, layer="features", engine="pyogrio")
+    records: list[dict[str, Any]] = []
+    for crop, group in human.groupby("crop"):
+        crop_name = str(crop)
+        meta = crop_meta(root, crop_name)
+        if not meta:
+            msg = f"annotation metadata missing for {crop_name}"
+            raise FileNotFoundError(msg)
+        bounds = projected_bounds(meta)
+        width = max(bounds[2] - bounds[0], bounds[3] - bounds[1])
+        size = max(64, round(width / INSTANCE_GSD_M))
+        views, view_meta = build_crop_views(root, crop_name, out_px=size, fast=False)
+        targets = _targets(
+            group.reset_index(drop=True),
+            size=size,
+            mask_for=lambda geometry, m=meta, n=size: geometry_mask(geometry, m, size=n),
+        )
+        out = out_dir / f"{crop_name}.npz"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            out,
+            views=views.astype(np.float32),
+            fg=targets["fg"],
+            dist=targets["dist"],
+            center=targets["center"],
+            boundary=targets["boundary"],
+            instance_ids=targets["instance_ids"],
+        )
+        records.append(
+            {
+                "crop": crop_name,
+                "path": str(out),
+                "shape": [size, size],
+                "mpp": round(width / size, 5),
+                "features": len(group),
+                "positive_px": int(targets["fg"].sum()),
+                "source": view_meta["source"],
+            }
+        )
+
+    samples: list[dict[str, Any]] = []
+    if SAMPLE_PATH.is_file():
+        sample = gpd.read_file(root / SAMPLE_PATH, layer="features", engine="pyogrio")
+        projected_sample = sample.to_crs(26912)
+        for crop, group in sample.groupby("site_id"):
+            crop_name = str(crop)
+            projected_group = projected_sample[projected_sample["site_id"] == crop]
+            bounds = _sample_bounds(projected_group)
+            width = max(bounds[2] - bounds[0], bounds[3] - bounds[1])
+            size = max(64, round(width / INSTANCE_GSD_M))
+            views, view_meta = build_bounds_views(
+                root, crop_name, bounds, out_px=size, fast=False
+            )
+            targets = _targets(
+                group.reset_index(drop=True),
+                size=size,
+                mask_for=lambda geometry, b=bounds, n=size: geometry_mask_bounds(
+                    geometry, b, size=n
+                ),
+            )
+            out = samples_dir / f"{crop_name}.npz"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(
+                out,
+                views=views.astype(np.float32),
+                fg=targets["fg"],
+                dist=targets["dist"],
+                center=targets["center"],
+                boundary=targets["boundary"],
+                instance_ids=targets["instance_ids"],
+            )
+            samples.append(
+                {
+                    "crop": crop_name,
+                    "path": str(out),
+                    "shape": [size, size],
+                    "mpp": round(width / size, 5),
+                    "features": len(group),
+                    "positive_px": int(targets["fg"].sum()),
+                    "bounds": list(bounds),
+                    "source": view_meta["source"],
+                }
+            )
+    summary = {
+        "protocol": "fixed-gsd-instance",
+        "gsd_m": INSTANCE_GSD_M,
+        "views": list(VIEW_NAMES),
+        "tiles": records,
+        "samples": samples,
+    }
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    (out_dir.parent / "instance_manifest.json").write_text(
+        json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return summary
+
+
+class InstancePatchDataset(Dataset[dict[str, torch.Tensor]]):
+    """Polygon-balanced fixed-GSD patches for a multi-head instance localizer."""
+
+    def __init__(
+        self,
+        tile_paths: list[Path],
+        *,
+        patch: int = INSTANCE_PATCH,
+        length: int = 4096,
+        seed: int = 42,
+    ) -> None:
+        self.tiles: list[dict[str, np.ndarray]] = []
+        for path in sorted(tile_paths):
+            if not path.is_file():
+                continue
+            with np.load(path) as data:
+                self.tiles.append({key: data[key] for key in data.files})
+        if not self.tiles:
+            msg = "no instance tiles for training"
+            raise ValueError(msg)
+        self.patch = patch
+        self.length = length
+        self.seed = seed
+
+    def __len__(self) -> int:
+        return self.length
+
+    def _patch(self, tile: dict[str, np.ndarray], rng: np.random.Generator) -> tuple[Any, ...]:
+        views = tile["views"]
+        height, width = views.shape[1:]
+        labels = np.unique(tile["instance_ids"])
+        labels = labels[labels > 0]
+        if len(labels) and rng.random() < 0.5:
+            label = labels[int(rng.integers(len(labels)))]
+            ys, xs = np.where(tile["instance_ids"] == label)
+            center_y = int(round(float(ys.mean())))
+            center_x = int(round(float(xs.mean())))
+            jitter = max(1, self.patch // 16)
+            center_y += int(rng.integers(-jitter, jitter + 1))
+            center_x += int(rng.integers(-jitter, jitter + 1))
+        else:
+            center_y = int(rng.integers(height))
+            center_x = int(rng.integers(width))
+        half = self.patch // 2
+        y0, y1 = center_y - half, center_y + half
+        x0, x1 = center_x - half, center_x + half
+        top, bottom = max(0, -y0), max(0, y1 - height)
+        left, right = max(0, -x0), max(0, x1 - width)
+        pad_3d = ((0, 0), (top, bottom), (left, right))
+        pad_2d = ((top, bottom), (left, right))
+        arrays = []
+        for key in ("views", "fg", "dist", "center", "boundary", "instance_ids"):
+            array = tile[key]
+            if top or bottom or left or right:
+                array = np.pad(
+                    array,
+                    pad_3d if key == "views" else pad_2d,
+                    mode="constant",
+                )
+            start_y, start_x = y0 + top, x0 + left
+            if key == "views":
+                arrays.append(
+                    array[
+                        :,
+                        start_y : start_y + self.patch,
+                        start_x : start_x + self.patch,
+                    ]
+                )
+            else:
+                arrays.append(
+                    array[
+                        start_y : start_y + self.patch,
+                        start_x : start_x + self.patch,
+                    ]
+                )
+        return tuple(arrays)
+
+    def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
+        rng = np.random.default_rng(self.seed + index)
+        tile = self.tiles[int(rng.integers(len(self.tiles)))]
+        views, fg, dist, center, boundary, ids = self._patch(tile, rng)
+        views = views.astype(np.float32)
+        fg = fg.astype(np.float32)
+        dist = dist.astype(np.float32)
+        center = center.astype(np.float32)
+        boundary = boundary.astype(np.float32)
+        if rng.random() < 0.5:
+            views = views[:, :, ::-1]
+            fg, dist, center, boundary, ids = (
+                fg[:, ::-1],
+                dist[:, ::-1],
+                center[:, ::-1],
+                boundary[:, ::-1],
+                ids[:, ::-1],
+            )
+        angle = float(rng.uniform(-180.0, 180.0))
+        scale = float(rng.uniform(0.75, 1.35))
+        rotation_center = (self.patch / 2.0 - 0.5, self.patch / 2.0 - 0.5)
+        matrix = cv2.getRotationMatrix2D(rotation_center, angle, scale)
+        warped_views = np.stack(
+            [
+                cv2.warpAffine(
+                    band,
+                    matrix,
+                    (self.patch, self.patch),
+                    flags=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=0,
+                )
+                for band in views
+            ]
+        )
+        warped_masks = [
+            cv2.warpAffine(
+                array,
+                matrix,
+                (self.patch, self.patch),
+                flags=cv2.INTER_NEAREST,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0,
+            )
+            for array in (fg, dist, center, boundary, ids)
+        ]
+        fg, dist, center, boundary, ids = warped_masks
+        return {
+            "image": torch.from_numpy(warped_views[:6].astype(np.float32)),
+            "fg": torch.from_numpy(fg[None]),
+            "dist": torch.from_numpy(dist[None]),
+            "center": torch.from_numpy(center[None]),
+            "boundary": torch.from_numpy(boundary[None]),
+            "instance_ids": torch.from_numpy(ids.astype(np.int32)),
+        }

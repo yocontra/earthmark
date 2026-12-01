@@ -99,26 +99,74 @@ def _from_dem(
     path: Path,
     crop: str,
     out_px: int,
+    *,
+    fast: bool,
+    bounds: tuple[float, float, float, float] | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     meta = crop_meta(root, crop)
     if not meta:
         msg = f"annotation metadata missing for {crop!r}"
         raise FileNotFoundError(msg)
-    bounds = projected_bounds(meta)
-    dem, resolution = _read_window(path, bounds)
+    crop_bounds = projected_bounds(meta) if bounds is None else bounds
+    dem, resolution = _read_window(path, crop_bounds)
     if not np.isfinite(dem).any():
         msg = f"annotation crop {crop!r} has no valid pixels in {path}"
         raise ValueError(msg)
-    views = resize_views(derive_views(dem, resolution, fast=True), out_px)
+    views = resize_views(derive_views(dem, resolution, fast=fast), out_px)
     return views, {
         "aoi": crop,
         "source": str(path),
         "source_kind": "annotation_lidar_dem",
         "resolution_m": resolution,
-        "bounds_projected": list(bounds),
-        "fov_m": float(max(bounds[2] - bounds[0], bounds[3] - bounds[1])),
+        "bounds_projected": list(crop_bounds),
+        "fov_m": float(max(crop_bounds[2] - crop_bounds[0], crop_bounds[3] - crop_bounds[1])),
         "views": list(VIEW_NAMES),
     }
+
+
+def build_bounds_views(
+    root: Path,
+    crop: str,
+    bounds: tuple[float, float, float, float],
+    *,
+    out_px: int,
+    fast: bool = False,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Build views from an explicit projected window, e.g. frozen sample bounds."""
+    for path in (
+        root / "data_hires" / "lidar_hi" / crop / "dem_0p5m.tif",
+        root / "data_hires" / "derived" / crop / "dem_1m.tif",
+    ):
+        if not path.is_file():
+            continue
+        probe, _ = _read_window(path, bounds)
+        if not np.isfinite(probe).any() or np.isfinite(probe).mean() < 0.8:
+            continue
+        try:
+            return _from_dem(root, path, crop, out_px, fast=fast, bounds=bounds)
+        except ValueError:
+            continue
+    msg = f"no terrain source covers explicit bounds for {crop!r}"
+    raise FileNotFoundError(msg)
+
+
+def geometry_mask_bounds(
+    geometry: Any,
+    bounds: tuple[float, float, float, float],
+    *,
+    size: int,
+) -> np.ndarray:
+    """Rasterize a WGS84 polygon into an explicit projected window."""
+    transformer = Transformer.from_crs(GEOGRAPHIC_CRS, TARGET_CRS, always_xy=True)
+    projected = transform_geometry(transformer.transform, geometry)
+    transform = rasterio.transform.from_bounds(*bounds, size, size)
+    return rasterize(
+        [(projected, 1)],
+        out_shape=(size, size),
+        transform=transform,
+        fill=0,
+        dtype="uint8",
+    )
 
 
 def _from_image(
@@ -126,6 +174,8 @@ def _from_image(
     path: Path,
     crop: str,
     out_px: int,
+    *,
+    fast: bool,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     image = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
     if image is None:
@@ -134,7 +184,7 @@ def _from_image(
     meta = crop_meta(root, crop)
     resolution = crop_mpp(meta, size=image.shape[1]) if meta else 0.5
     gray = cv2.resize(image.astype(np.float32) / 255.0, (out_px, out_px))
-    views = derive_views(gray, max(resolution, 0.05), fast=True)
+    views = derive_views(gray, max(resolution, 0.05), fast=fast)
     return views, {
         "aoi": crop,
         "source": str(path),
@@ -150,6 +200,7 @@ def build_crop_views(
     crop: str,
     *,
     out_px: int = CROP_SIZE,
+    fast: bool = True,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Build views from the source clipped to the annotation bounds.
 
@@ -163,12 +214,12 @@ def build_crop_views(
         raise FileNotFoundError(msg)
     lidar = root / "data_hires" / "lidar_hi" / crop / "dem_0p5m.tif"
     if lidar.is_file():
-        return _from_dem(root, lidar, crop, out_px)
+        return _from_dem(root, lidar, crop, out_px, fast=fast)
     derived = root / "data_hires" / "derived" / crop / "dem_1m.tif"
     if derived.is_file():
-        return _from_dem(root, derived, crop, out_px)
+        return _from_dem(root, derived, crop, out_px, fast=fast)
     image = root / "data_hires" / "annotation_crops" / f"{crop}.png"
     if image.is_file():
-        return _from_image(root, image, crop, out_px)
+        return _from_image(root, image, crop, out_px, fast=fast)
     msg = f"no annotation-aligned terrain for {crop!r}"
     raise FileNotFoundError(msg)
