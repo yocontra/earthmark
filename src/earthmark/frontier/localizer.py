@@ -35,6 +35,10 @@ PIXEL_AREA_M2: Final[float] = 0.25
 DEFAULT_THRESHOLD: Final[float] = 0.45
 DEFAULT_STEPS_PER_EPOCH: Final[int] = 128
 GRAD_ACCUM: Final[int] = 4
+NPZ_DOMAINS: Final[frozenset[str]] = frozenset({"weak", "arizona", "uk", "ireland"})
+LOCALIZER_DOMAINS: Final[frozenset[str]] = frozenset(
+    {"terrain", "chactun", "weak", "arizona", "uk", "ireland"}
+)
 
 
 class ConvNextUNet(nn.Module):
@@ -139,6 +143,25 @@ def _device(prefer: str | None = None) -> torch.device:
     return resolve_device(prefer)
 
 
+def _tile_dir(manifest: Path | None, domain: str) -> Path | None:
+    if manifest is None:
+        return None
+    subdir = {"weak": "uk", "uk": "uk", "arizona": "arizona", "ireland": "ireland"}[domain]
+    return manifest.parent / "raw" / subdir / "tiles"
+
+
+def _split_holdout(manifest: Path | None, domain: str) -> set[str]:
+    if manifest is None or domain not in {"weak", "uk", "ireland"}:
+        return set()
+    subdir = "uk" if domain in {"weak", "uk"} else "ireland"
+    path = manifest.parent / "raw" / subdir / "split.json"
+    if not path.is_file():
+        msg = f"{domain} split contract missing: {path}"
+        raise FileNotFoundError(msg)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    return {str(name) for name in payload.get("holdout", [])}
+
+
 def _loaders(
     manifest: Path | None,
     *,
@@ -147,21 +170,22 @@ def _loaders(
     synthetic_fraction: float = 0.5,
     length: int = 4096,
     seed: int = 42,
+    exclude: set[str] | None = None,
 ) -> DataLoader[dict[str, Any]]:
-    if domain not in {"terrain", "chactun", "weak", "arizona"}:
+    if domain not in LOCALIZER_DOMAINS:
         msg = f"unknown domain {domain!r}"
         raise ValueError(msg)
-    if domain in {"weak", "arizona"}:
-        tile_subdir = Path("uk") if domain == "weak" else Path("arizona")
-        tile_dir = (
-            manifest.parent / "raw" / tile_subdir / "tiles" if manifest is not None else None
-        )
+    if domain in NPZ_DOMAINS:
+        tile_dir = _tile_dir(manifest, domain)
         if tile_dir is None:
             msg = f"{domain} domain requires a manifest-adjacent tile directory"
             raise ValueError(msg)
+        blocked = set(exclude or ())
+        blocked |= _split_holdout(manifest, domain)
         real = NpzLocalizerDataset(
             list(tile_dir.glob("*.npz")) if tile_dir.is_dir() else [],
             size=512,
+            exclude=blocked,
         )
         dataset = MixedWeakDataset(
             synthetic=SyntheticDataset(seed=seed, length=length),
@@ -233,12 +257,25 @@ def select_threshold(
     domain: str,
     device: str | None = None,
     limit: int = 96,
+    tile_dir: Path | None = None,
+    exclude: set[str] | None = None,
 ) -> float:
-    """Choose the threshold maximizing pixel F1 at IoU 0.5 on validation."""
-    if not rows:
+    """Choose the threshold maximizing pixel F1 on training-only tiles."""
+    if domain in NPZ_DOMAINS:
+        if tile_dir is None or not tile_dir.is_dir():
+            return DEFAULT_THRESHOLD
+        try:
+            dataset = NpzLocalizerDataset(
+                list(tile_dir.glob("*.npz")),
+                limit=limit,
+                size=512,
+                exclude=exclude,
+            )
+        except ValueError:
+            return DEFAULT_THRESHOLD
+    elif not rows:
         return DEFAULT_THRESHOLD
-    dataset: Any
-    if domain == "chactun":
+    elif domain == "chactun":
         dataset = ChactunLocalizerDataset(rows[:limit])
     else:
         dataset = ChactunDataset(rows[:limit], view_mode="terrain")
@@ -281,9 +318,10 @@ def train_localizer(
     device: str | None = None,
     pretrained: bool = False,
     resume_path: Path | None = None,
+    exclude: set[str] | None = None,
 ) -> dict[str, Any]:
     """Train one localizer domain, optionally continuing a checkpoint."""
-    if domain not in {"terrain", "chactun", "weak", "arizona"}:
+    if domain not in LOCALIZER_DOMAINS:
         msg = f"unknown domain {domain!r}"
         raise ValueError(msg)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -304,6 +342,7 @@ def train_localizer(
         batch=batch,
         seed=seed,
         length=256 if smoke else 4096,
+        exclude=exclude,
     )
     iterator = iter(loader)
     step = 0
@@ -371,13 +410,18 @@ def train_localizer(
     total_steps = resume_step + step
     if not history or history[-1]["step"] != float(total_steps):
         history.append({"step": float(total_steps), "loss": last_loss})
-    model.load_state_dict(best_state)
+    if domain not in NPZ_DOMAINS:
+        model.load_state_dict(best_state)
     model.eval()
     val_rows = _validation_rows(manifest)
-    threshold = (
-        select_threshold(model, val_rows, domain=domain, device=device)
-        if domain != "weak"
-        else DEFAULT_THRESHOLD
+    threshold_exclude = set(exclude or ()) | _split_holdout(manifest, domain)
+    threshold = select_threshold(
+        model,
+        val_rows,
+        domain=domain,
+        device=device,
+        tile_dir=_tile_dir(manifest, domain) if domain in NPZ_DOMAINS else None,
+        exclude=threshold_exclude,
     )
     positive_image = None
     positive_mask = None
@@ -430,6 +474,7 @@ def train_localizer(
         "last_loss": last,
         "loss_reduction": first - last,
         "threshold": threshold,
+        "selection": "last" if domain in NPZ_DOMAINS else "best_train_loss",
         "smoke_positive_pixels": positive,
         "smoke_predicted_pixels": predicted,
         "smoke_nonempty": predicted > 0,

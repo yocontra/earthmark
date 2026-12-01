@@ -11,6 +11,7 @@ advice; downstream redistributors must verify the current upstream terms.
 | Historic England Aerial Investigation Mapping | Open Government Licence (OGL) | weak labels, retrieval |
 | Environment Agency LiDAR Composite DTM | OGL | UK terrain backdrop |
 | Ireland Sites and Monuments Record | CC BY 4.0 | weak points/zones; no exact masks |
+| Geological Survey Ireland LiDAR DTM | CC BY 4.0 | 1 m public terrain tiles; weak training only |
 | G-LiHT Yucatán East/West, OpenTopography DOI `10.5069/G9Z899N1`, `10.5069/G9TH8JX9` | CC BY 4.0 | unlabeled terrain and pseudo-labels |
 | USGS 3DEP | public domain | unlabeled terrain |
 | OpenStreetMap | ODbL | weak geography and hard negatives |

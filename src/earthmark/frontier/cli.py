@@ -87,6 +87,44 @@ def dataset_fetch(
     console.print(json.dumps(summary, indent=2, sort_keys=True))
 
 
+@dataset_app.command("az-tiles")
+def dataset_az_tiles(
+    root: Annotated[Path, typer.Option()] = Path(),
+    labels: Annotated[Path, typer.Option()] = Path("data_hires/labels/human.gpkg"),
+    out: Annotated[Path, typer.Option()] = Path("data/frontier/raw/arizona/tiles"),
+) -> None:
+    """Rebuild Arizona tiles on annotation-aligned terrain views."""
+    from .tiles import build_arizona_tiles
+
+    root = root.resolve()
+    summary = build_arizona_tiles(
+        root=root,
+        labels_path=(root / labels).resolve(),
+        out_dir=(root / out).resolve(),
+    )
+    console.print(json.dumps(summary, indent=2, sort_keys=True))
+
+
+@dataset_app.command("ireland-tiles")
+def dataset_ireland_tiles(
+    root: Annotated[Path, typer.Option()] = Path(),
+    labels: Annotated[Path, typer.Option()] = Path("data/frontier/raw/ireland/SMR.geojson"),
+    out: Annotated[Path, typer.Option()] = Path("data/frontier/raw/ireland/tiles"),
+    select: Annotated[int, typer.Option()] = 20,
+) -> None:
+    """Fetch valid 1 m GSI LiDAR tiles around public SMR points."""
+    from .tiles import build_ireland_tiles
+
+    root = root.resolve()
+    summary = build_ireland_tiles(
+        root=root,
+        labels_path=(root / labels).resolve(),
+        out_dir=(root / out).resolve(),
+        select=select,
+    )
+    console.print(json.dumps(summary, indent=2, sort_keys=True))
+
+
 @dataset_app.command("manifest")
 def dataset_manifest(
     root: Annotated[Path, typer.Option()] = Path(),
@@ -152,6 +190,8 @@ def train_localizer_cmd(
     device: Annotated[str | None, typer.Option()] = None,
     pretrained: Annotated[bool, typer.Option()] = False,
     resume: Annotated[Path | None, typer.Option()] = None,
+    exclude: Annotated[str, typer.Option(help="comma-separated tile stems")] = "",
+    output_name: Annotated[str, typer.Option(help="checkpoint directory name")] = "",
 ) -> None:
     """Train or continue a recall-first ConvNeXt-T localizer domain."""
     from .localizer import train_localizer
@@ -162,7 +202,7 @@ def train_localizer_cmd(
         max_steps = 20
     metrics = train_localizer(
         manifest=_manifest(root.resolve()),
-        out_dir=run_dir / f"localizer_{domain}",
+        out_dir=run_dir / (output_name or f"localizer_{domain}"),
         run_id=run_id,
         domain=domain,
         epochs=int(cfg.localizer.get("epochs", 20)),
@@ -174,6 +214,7 @@ def train_localizer_cmd(
         device=device,
         pretrained=pretrained,
         resume_path=resume,
+        exclude={item.strip() for item in exclude.split(",") if item.strip()},
     )
     console.print(json.dumps({key: value for key, value in metrics.items() if key != "history"}, indent=2))
 
@@ -440,7 +481,7 @@ def evaluate_cmd(
     config: Annotated[Path, typer.Option()] = DEFAULT_CONFIG,
     root: Annotated[Path, typer.Option()] = Path(),
     run_id: Annotated[str, typer.Option()] = "omni1",
-    suites: Annotated[str, typer.Option()] = "chactun,uk,ireland,gliht,arizona",
+    suites: Annotated[str, typer.Option()] = "chactun,arizona,uk,ireland",
     limit: Annotated[int | None, typer.Option()] = None,
     device: Annotated[str | None, typer.Option()] = None,
     strict: Annotated[bool, typer.Option()] = False,
@@ -450,9 +491,20 @@ def evaluate_cmd(
 
     cfg = load_config(config)
     run_dir = _run_dir(root.resolve(), run_id)
-    chactun_localizer = run_dir / "localizer_chactun" / "best.pt"
-    terrain_localizer = run_dir / "localizer_terrain" / "best.pt"
-    for path in (chactun_localizer, terrain_localizer):
+    requested = {item.strip() for item in suites.split(",") if item.strip()}
+    required: list[Path] = []
+    if "chactun" in requested:
+        required.append(run_dir / "localizer_chactun" / "best.pt")
+    if "arizona" in requested:
+        required.append(run_dir / "localizer_arizona_all" / "best.pt")
+        required.extend(
+            run_dir / f"localizer_arizona_fold{fold}" / "best.pt" for fold in range(3)
+        )
+    if "uk" in requested:
+        required.append(run_dir / "localizer_uk" / "best.pt")
+    if "ireland" in requested:
+        required.append(run_dir / "localizer_ireland" / "best.pt")
+    for path in required:
         if not path.is_file():
             console.print(f"[red]localizer missing: {path}[/red]")
             raise typer.Exit(2)
@@ -460,17 +512,11 @@ def evaluate_cmd(
         root=root.resolve(),
         run_dir=run_dir,
         config=cfg,
-        localizer_chactun=chactun_localizer,
-        localizer_terrain=terrain_localizer,
+        localizer_chactun=run_dir / "localizer_chactun" / "best.pt",
         manifest=_manifest(root.resolve()),
         chactun_limit=limit,
         device=device,
-    )
-    requested = {item.strip() for item in suites.split(",") if item.strip()}
-    result["requested_suites"] = sorted(requested)
-    result["unsupported_suites"] = sorted(requested - {"chactun", "arizona"})
-    (run_dir / "metrics.json").write_text(
-        json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        suites=requested,
     )
     console.print(json.dumps(result["gates"], indent=2, sort_keys=True))
     if strict and not result["passed"]:
@@ -496,6 +542,8 @@ def infer_cmd(
     if not localizer_path.is_file():
         console.print(f"[red]localizer missing: {localizer_path}[/red]")
         raise typer.Exit(2)
+    arizona_localizer = run_dir / "localizer_arizona_all" / "best.pt"
+    arizona_crops = {"circlestone", "cane_spring", "queen_valley"}
     micro = run_dir / "micro_jev.bin"
     world = run_dir / "world_model" / "jepa_predictor.pt"
     if crops == "all":
@@ -506,9 +554,14 @@ def infer_cmd(
             world_path=world if world.is_file() else None,
             device=device,
             use_teacher=teacher,
+            localizer_arizona=arizona_localizer if arizona_localizer.is_file() else None,
+            arizona_crops=arizona_crops,
         )
     else:
         target = crops or aoi
+        use_arizona = target in arizona_crops and arizona_localizer.is_file()
+        if use_arizona:
+            localizer_path = arizona_localizer
         result = infer_aoi(
             root=root.resolve(),
             crop=target,
@@ -517,5 +570,6 @@ def infer_cmd(
             world_path=world if world.is_file() else None,
             device=device,
             use_teacher=teacher,
+            arizona=use_arizona,
         )
     console.print(json.dumps(result, indent=2, sort_keys=True))

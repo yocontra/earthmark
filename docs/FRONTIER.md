@@ -17,9 +17,13 @@ Micro-Jev: typed calibrated decision, INT8, 4 recurrent steps
 
 ## Hard contracts
 
-- Arizona human labels (`data_hires/labels/human.gpkg`), the four frozen sample
-  polygons, Codex outputs, and `review_hires` are **evaluation only**. The
-  manifest writer and `earthmark frontier verify-no-human` reject them.
+- Arizona human labels (`data_hires/labels/human.gpkg`) are **training-only**
+  under a fixed leave-crop-out protocol: three folds of six train / three
+  holdout crops. The four frozen sample polygons
+  (`data_hires/labels/sample_frozen.gpkg`) are **evaluation only** and never
+  enter training, retrieval, or threshold selection. Codex outputs and
+  `review_hires` remain forbidden. The manifest writer and
+  `earthmark frontier verify-no-human` reject them.
 - Foundation weights (Qwen3-VL, V-JEPA 2, SAM 3/2.1, Jev) are frozen. Only the
   localizer, masked-view predictor, retrieval projection, and Micro-Jev train.
 - Archaeoscape is excluded from training and released weights because its
@@ -36,20 +40,19 @@ From the repository root:
 ```bash
 uv sync --extra frontier
 uv run earthmark frontier dataset fetch --source chactun
+uv run earthmark frontier dataset az-tiles --root .
+uv run earthmark frontier dataset ireland-tiles --root .
 uv run earthmark frontier verify-no-human --manifest data/frontier/manifest.parquet
 uv run earthmark frontier synth smoke --count 8 --seed 1 --out /tmp/omni_synth
-uv run earthmark frontier train-localizer --run-id v2 --domain chactun --pretrained
-uv run earthmark frontier train-localizer --run-id v2 --domain terrain --pretrained
-uv run earthmark frontier build-world-model --run-id v2 --limit 2000 --prefer-vjepa
-uv run earthmark frontier qwen-smoke --run-id v2 --limit 3 --backend mlx
-uv run earthmark frontier build-external-jev --run-id v2 --limit 2000 --no-qwen
-uv run earthmark frontier train-micro-jev --run-id v2 --epochs 24 --qat --data runs/omni/v2/jev_external.npz
-uv run earthmark frontier calibrate-micro-jev --run-id v2 --data runs/omni/v2/jev_external.npz --scope external_public
-uv run earthmark frontier quantize-micro-jev --run-id v2 --data runs/omni/v2/jev_external.npz
-uv run earthmark frontier parity-micro-jev --run-id v2 --vectors 500 --data runs/omni/v2/jev_external.npz
-uv run earthmark frontier self-play --run-id v2 --rounds 3
-uv run earthmark frontier evaluate --run-id v2 --suites chactun,uk,ireland,gliht,arizona --strict
-uv run earthmark frontier infer --run-id v2 --aoi circlestone
+uv run earthmark frontier train-localizer --run-id v3 --domain chactun --pretrained
+uv run earthmark frontier train-localizer --run-id v3 --domain arizona --pretrained --device mps --max-steps 1200 --exclude heldout_03,kinishba,perry_mesa_s1 --output-name localizer_arizona_fold0
+uv run earthmark frontier train-localizer --run-id v3 --domain arizona --pretrained --device mps --max-steps 1200 --exclude perry_mesa_s2,perry_mesa_s3,perry_mesa_s4 --output-name localizer_arizona_fold1
+uv run earthmark frontier train-localizer --run-id v3 --domain arizona --pretrained --device mps --max-steps 1200 --exclude pueblo_grande_s1,tuzigoot,wupatki_s4 --output-name localizer_arizona_fold2
+uv run earthmark frontier train-localizer --run-id v3 --domain arizona --pretrained --device mps --max-steps 1200 --output-name localizer_arizona_all
+uv run earthmark frontier train-localizer --run-id v3 --domain uk --pretrained --device mps --max-steps 1200
+uv run earthmark frontier train-localizer --run-id v3 --domain ireland --pretrained --device mps --max-steps 1200
+uv run earthmark frontier evaluate --run-id v3 --suites chactun,arizona,uk,ireland --strict
+uv run earthmark frontier infer --run-id v3 --aoi circlestone --no-teacher --device mps
 ```
 
 Micro-Jev can be trained on synthetic evidence for parity/smoke and on
@@ -65,7 +68,7 @@ labeling app prefers those proposals over the legacy Codex path.
 |---|---|---|---|
 | Chactún (Figshare `10.6084/m9.figshare.22202395`) | 0.5 m visualisations | CC BY 4.0 | exact building/platform/aguada masks |
 | Historic England AIM | vector; 1 m EA DTM | OGL | weak labels and retrieval |
-| Ireland SMR | approximate points/zones | CC BY 4.0 | weak positives only |
+| Ireland SMR + GSI LiDAR | 1 m DTM; approximate points | CC BY 4.0 | weak positives; tile-held-out |
 | G-LiHT Yucatán | 0.33–1.0 m | CC BY 4.0 | unlabeled + pseudo-labels |
 | US 3DEP QL1 | 0.5 m | public domain | unlabeled global |
 | OSM / NRHP | vector | ODbL / public domain | weak geography and hard negatives |
@@ -88,6 +91,22 @@ labeling app prefers those proposals over the legacy Codex path.
 Gates are in `configs/frontier_omni.yaml` and are never lowered. A failed gate
 means no frontier claim. External labels and Arizona evaluation are reported
 with cluster bootstrap CIs; a missing suite is reported as unavailable.
+
+## Independent v3 protocol
+
+- Arizona: three fixed leave-crop-out folds over the nine authorized human
+  crops. Fold 0 holds out `heldout_03`, `kinishba`, `perry_mesa_s1`; fold 1
+  holds out `perry_mesa_s2/s3/s4`; fold 2 holds out `pueblo_grande_s1`,
+  `tuzigoot`, `wupatki_s4`. All three out-of-fold predictions contribute to the
+  102-feature recall, precision, and false-positive-area gate.
+- Arizona samples: `localizer_arizona_all` is trained on all nine human crops
+  but none of `circlestone`, `cane_spring`, or `queen_valley`. Sample labels are
+  read only by the evaluator.
+- UK: `uk_00`–`uk_27` train; `uk_28`–`uk_39` are held out.
+- Ireland: publicly available 1 m GSI tiles around SMR points; 256 m tiles at
+  native 1 m, 70/30 tile-held-out split with at least four holdout tiles.
+- Evaluation reads only the detector checkpoints and the independent split
+  reports. SAM, NAIP, templates, and Micro-Jev do not gate Arizona recall.
 
 ## v2 measured status
 

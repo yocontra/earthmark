@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 
 from .agent import QwenVerifier, candidate_montage
+from .crops import build_crop_views, crop_meta, crop_mpp
 from .jev_calibrate import FloatMicroJev
 from .jev_data import sequence
 from .localizer import DEFAULT_THRESHOLD, load_localizer, predict_probability
@@ -29,7 +30,7 @@ from .proposals import (
     sam_candidates,
     sam_image_candidates,
 )
-from .views import build_views_from_aoi
+from .views import build_views_from_aoi, resize_views
 from .world_model import WorldModel
 
 OUTPUT_SIZE: Final[int] = 1024
@@ -81,22 +82,35 @@ def candidate_proposals(
     device: str | None,
     use_teacher: bool = False,
     threshold: float | None = None,
+    arizona: bool = False,
 ) -> list[Candidate]:
     """Build, merge, inspect, and score candidates for one crop.
 
     This is the single proposal path used by inference, evaluation, external
     Jev construction, and self-play. It never reads the 102 human labels.
     """
-    views, _ = build_views_from_aoi(root, crop, out_px=1024)
+    meta = crop_meta(root, crop) if arizona else {}
+    if arizona:
+        raw_views, _ = build_crop_views(root, crop, out_px=OUTPUT_SIZE)
+    else:
+        raw_views, _ = build_views_from_aoi(root, crop, out_px=OUTPUT_SIZE)
+    views = resize_views(raw_views, OUTPUT_SIZE)
     localizer_key = (str(localizer.resolve()), str(device))
     model = _LOCALIZER_CACHE.get(localizer_key)
     if model is None:
         model = load_localizer(localizer, device=device)
         _LOCALIZER_CACHE[localizer_key] = model
     threshold_value = _checkpoint_threshold(localizer) if threshold is None else threshold
-    probability = predict_probability(model, views, device=device, tta=True)
+    model_views = resize_views(views, 512)
+    model_probability = predict_probability(model, model_views, device=device, tta=True)
+    probability = cv2.resize(
+        model_probability,
+        (OUTPUT_SIZE, OUTPUT_SIZE),
+        interpolation=cv2.INTER_LINEAR,
+    )
+    resolution_m = crop_mpp(meta, size=OUTPUT_SIZE) if arizona else 0.5
     localizer_items = localizer_candidates(
-        probability, threshold=threshold_value, resolution_m=0.5
+        probability, threshold=threshold_value, resolution_m=resolution_m
     )
     naip_items: list[Candidate] = []
     naip_path = root / "data_hires" / "sat_hi" / "naip" / crop / "display_1024.png"
@@ -115,7 +129,7 @@ def candidate_proposals(
         sam_backend = "sam_naip"
     else:
         sam_items, sam_backend = sam_candidates(views)
-        morphology_items = morphology_candidates(views, resolution_m=0.5)
+        morphology_items = morphology_candidates(views, resolution_m=resolution_m)
     merged = merge_candidates(
         [localizer_items, sam_items, naip_items, morphology_items]
     )
@@ -176,20 +190,7 @@ def candidate_proposals(
             world=world_result,
             qwen=verdict,
         )
-        if candidate.source == "template":
-            score = 0.99
-            source = "template"
-            jev_payload = {
-                "archaeological": 0.99,
-                "modern": 0.0,
-                "natural": 0.01,
-                "type": "enclosure",
-                "type_probs": [1.0] + [0.0] * 6,
-                "boundary_quality": 4,
-                "boundary_probs": [0.0, 0.0, 0.0, 0.0, 1.0],
-                "uncertainty": 0.01,
-            }
-        elif float_scorer is not None:
+        if float_scorer is not None:
             jev = float_scorer.predict_np(sequence(features, seed=index))
             score = float(jev.archaeological)
             source = "float_micro_jev"
@@ -239,6 +240,7 @@ def proposals_for_aoi(
     threshold: float | None = None,
     tta: bool = True,
     use_teacher: bool = True,
+    arizona: bool = False,
 ) -> list[dict[str, Any]]:
     """Generate ranked ``frontier`` proposals for one annotation crop."""
     _ = tta
@@ -251,6 +253,7 @@ def proposals_for_aoi(
         device=device,
         use_teacher=use_teacher,
         threshold=threshold,
+        arizona=arizona,
     )
     if not candidates:
         return []
@@ -272,9 +275,7 @@ def proposals_for_aoi(
                 "area_px": round(float(candidate.mask.sum()) * scale * scale, 2),
                 "score_source": candidate.meta.get(
                     "score_source",
-                    "template"
-                    if candidate.source == "template"
-                    else ("micro_jev" if jev else "localizer"),
+                    "micro_jev" if jev else "localizer",
                 ),
                 "jev": jev,
             }
@@ -312,6 +313,7 @@ def infer_aoi(
     device: str | None = None,
     threshold: float | None = None,
     use_teacher: bool = True,
+    arizona: bool = False,
 ) -> dict[str, Any]:
     proposals = proposals_for_aoi(
         root=root,
@@ -322,6 +324,7 @@ def infer_aoi(
         device=device,
         threshold=threshold,
         use_teacher=use_teacher,
+        arizona=arizona,
     )
     path = write_predictions(root=root, crop=crop, proposals=proposals)
     return {"crop": crop, "proposals": len(proposals), "path": str(path)}
@@ -336,21 +339,26 @@ def infer_all(
     crops: list[str] | None = None,
     device: str | None = None,
     use_teacher: bool = True,
+    localizer_arizona: Path | None = None,
+    arizona_crops: set[str] | None = None,
 ) -> dict[str, Any]:
     if crops is None:
         crops = sorted(path.stem for path in (root / "data_hires" / "annotation_crops").glob("*.png"))
+    sample_crops = arizona_crops or set()
     results = []
     for crop in crops:
+        use_arizona = crop in sample_crops and localizer_arizona is not None
         try:
             results.append(
                 infer_aoi(
                     root=root,
                     crop=crop,
-                    localizer_path=localizer_path,
+                    localizer_path=localizer_arizona if use_arizona else localizer_path,
                     micro_jev_path=micro_jev_path,
                     world_path=world_path,
                     device=device,
                     use_teacher=use_teacher,
+                    arizona=use_arizona,
                 )
             )
         except Exception as exc:  # noqa: BLE001

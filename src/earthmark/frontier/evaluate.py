@@ -13,17 +13,19 @@ import numpy as np
 
 from .config import FrontierConfig
 from .corpus import read_manifest, verify_no_human
-from .infer import candidate_proposals
+from .crops import build_crop_views, crop_meta, crop_mpp, geometry_mask, projected_bounds
 from .jev_calibrate import FloatMicroJev
 from .jev_data import sequence
+from .localizer import load_localizer, predict_probability
 from .micro_jev import JevOutput, QuantizedMicroJev, decision_policy
-from .proposals import Candidate, candidate_features, localizer_candidates, merge_candidates, morphology_candidates
+from .proposals import Candidate, candidate_features, localizer_candidates
+from .views import resize_views
 
 AZ_SAMPLE: Final[Path] = Path("data_hires/labels/sample_frozen.gpkg")
 AZ_HUMAN: Final[Path] = Path("data_hires/labels/human.gpkg")
-UK_LABELS: Final[Path] = Path("data/frontier/raw/uk/HE_AIM.geojson")
-IRELAND_LABELS: Final[Path] = Path("data/frontier/raw/ireland/SMR.geojson")
 CROP_SIZE: Final[int] = 1024
+MODEL_SIZE: Final[int] = 512
+MIN_COMPONENT_PX: Final[int] = 1
 MATCH_IOU: Final[float] = 0.30
 SAMPLE_IOU: Final[float] = 0.50
 SAMPLE_CENTER_M: Final[float] = 10.0
@@ -84,28 +86,11 @@ def _threshold(localizer_path: Path) -> float:
 
 
 def _crop_meta(root: Path, crop: str) -> dict[str, Any]:
-    path = root / "data_hires" / "annotation_crops" / f"{crop}.json"
-    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    return crop_meta(root, crop)
 
 
 def _geometry_to_mask(geometry: Any, meta: dict[str, Any], size: int = CROP_SIZE) -> np.ndarray:
-    mask = np.zeros((size, size), dtype=np.uint8)
-    if not meta:
-        return mask
-    west, east = float(meta["west"]), float(meta["east"])
-    south, north = float(meta["south"]), float(meta["north"])
-    geoms = [geometry] if geometry.geom_type == "Polygon" else list(geometry.geoms)
-    for geom in geoms:
-        if geom.geom_type != "Polygon":
-            continue
-        coords = []
-        for lon, lat in geom.exterior.coords:
-            x = (float(lon) - west) / max(east - west, 1e-12) * size
-            y = (north - float(lat)) / max(north - south, 1e-12) * size
-            coords.append([int(round(x)), int(round(y))])
-        if len(coords) >= 3:
-            cv2.fillPoly(mask, [np.asarray(coords, dtype=np.int32)], 1)
-    return mask
+    return geometry_mask(geometry, meta, size=size)
 
 
 def _jev_output(payload: dict[str, Any]) -> JevOutput | None:
@@ -137,14 +122,6 @@ def _accepted(candidates: list[Candidate]) -> list[Candidate]:
         ) or quality_accept:
             accepted.append(candidate)
     return accepted
-
-
-def _candidate_mask(candidate: Candidate, size: int = CROP_SIZE) -> np.ndarray:
-    return cv2.resize(
-        np.asarray(candidate.mask, dtype=np.uint8),
-        (size, size),
-        interpolation=cv2.INTER_NEAREST,
-    )
 
 
 def _bootstrap_ci(values: list[float], *, seed: int = 42) -> tuple[float, float]:
@@ -253,185 +230,334 @@ def evaluate_chactun(
     }
 
 
-def _crop_candidates(
+def _components(
+    probability: np.ndarray,
+    threshold: float,
+) -> list[np.ndarray]:
+    """Connected components above threshold, retaining tiny wall fragments."""
+    binary = (probability >= threshold).astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    components: list[np.ndarray] = []
+    for index in range(1, count):
+        if int(stats[index, cv2.CC_STAT_AREA]) < MIN_COMPONENT_PX:
+            continue
+        components.append(labels == index)
+    return components
+
+
+def _best_component(
+    reference: np.ndarray,
+    components: list[np.ndarray],
+) -> tuple[float, np.ndarray | None]:
+    best_iou = 0.0
+    best_mask: np.ndarray | None = None
+    for component in components:
+        iou = _mask_iou(reference, component)
+        if iou > best_iou:
+            best_iou = iou
+            best_mask = component
+    return best_iou, best_mask
+
+
+def _predict_crop(
     *,
     root: Path,
     crop: str,
     localizer_path: Path,
-    micro_jev_path: Path | None,
-    world_path: Path | None,
+    threshold: float,
     device: str | None,
-) -> list[Candidate]:
-    return candidate_proposals(
-        root=root,
-        crop=crop,
-        localizer=localizer_path,
-        micro_jev=micro_jev_path,
-        world=world_path,
-        device=device,
-        use_teacher=False,
-    )
+) -> tuple[list[np.ndarray], float]:
+    views, _ = build_crop_views(root, crop, out_px=CROP_SIZE)
+    model_views = resize_views(views, MODEL_SIZE)
+    mpp = crop_mpp(_crop_meta(root, crop), size=MODEL_SIZE)
+    model = load_localizer(localizer_path, device=device)
+    probability = predict_probability(model, model_views, device=device, tta=True)
+    return _components(probability, threshold), mpp
 
 
-def evaluate_arizona(
+def _write_report(path: Path, payload: dict[str, Any]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return path
+
+
+def evaluate_arizona_cv(
     *,
     root: Path,
-    localizer_path: Path,
-    micro_jev_path: Path | None = None,
-    world_path: Path | None = None,
+    run_dir: Path,
     device: str | None = None,
 ) -> dict[str, Any]:
-    cache: dict[str, list[Candidate]] = {}
+    """Leave-crop-out Arizona detector with specialist masks as the only gate."""
+    split_path = root / "data" / "frontier" / "raw" / "arizona" / "split.json"
+    if not split_path.is_file():
+        msg = f"Arizona split contract missing: {split_path}"
+        raise FileNotFoundError(msg)
+    split = json.loads(split_path.read_text(encoding="utf-8"))
+    human_path = root / AZ_HUMAN
+    if not human_path.is_file():
+        msg = f"Arizona human labels missing: {human_path}"
+        raise FileNotFoundError(msg)
+    human = gpd.read_file(human_path, layer="features", engine="pyogrio")
+    labels_by_crop = {str(crop): group for crop, group in human.groupby("crop")}
+    cache: dict[tuple[str, str], tuple[list[np.ndarray], float]] = {}
 
-    def candidates_for(crop: str) -> list[Candidate]:
-        if crop not in cache:
-            cache[crop] = _crop_candidates(
+    def predictions(model_path: Path, crop: str) -> tuple[list[np.ndarray], float]:
+        key = (str(model_path.resolve()), crop)
+        if key not in cache:
+            threshold = _threshold(model_path)
+            cache[key] = _predict_crop(
                 root=root,
                 crop=crop,
-                localizer_path=localizer_path,
-                micro_jev_path=micro_jev_path,
-                world_path=world_path,
+                localizer_path=model_path,
+                threshold=threshold,
                 device=device,
             )
-        return cache[crop]
+        return cache[key]
 
+    human_ious: list[float] = []
+    matched_components = 0
+    predicted_components = 0
+    fp_pixels = 0.0
+    area_km2 = 0.0
+    fold_reports: list[dict[str, Any]] = []
+    for fold in split.get("folds", []):
+        fold_id = int(fold["fold"])
+        model_path = run_dir / f"localizer_arizona_fold{fold_id}" / "best.pt"
+        if not model_path.is_file():
+            msg = f"Arizona fold model missing: {model_path}"
+            raise FileNotFoundError(msg)
+        fold_ious: list[float] = []
+        fold_matched = 0
+        fold_predicted = 0
+        for crop in fold["holdout"]:
+            crop_name = str(crop)
+            if crop_name not in labels_by_crop:
+                msg = f"Arizona labels missing held-out crop {crop_name!r}"
+                raise ValueError(msg)
+            components, mpp = predictions(model_path, crop_name)
+            meta = _crop_meta(root, crop_name)
+            references = [
+                _geometry_to_mask(row.geometry, meta, size=MODEL_SIZE)
+                for _, row in labels_by_crop[crop_name].iterrows()
+            ]
+            reference_union = np.zeros((MODEL_SIZE, MODEL_SIZE), dtype=bool)
+            for reference in references:
+                reference_union |= reference > 0
+                best_iou, _ = _best_component(reference > 0, components)
+                human_ious.append(best_iou)
+                fold_ious.append(best_iou)
+            for component in components:
+                fold_predicted += 1
+                predicted_components += 1
+                if any(_mask_iou(reference > 0, component) >= MATCH_IOU for reference in references):
+                    fold_matched += 1
+                    matched_components += 1
+            predicted_union = np.zeros((MODEL_SIZE, MODEL_SIZE), dtype=bool)
+            for component in components:
+                predicted_union |= component
+            fp_pixels += float(np.logical_and(predicted_union, ~reference_union).sum()) * mpp * mpp
+            west, south, east, north = projected_bounds(meta)
+            area_km2 += (east - west) * (north - south) / 1_000_000.0
+        fold_reports.append(
+            {
+                "fold": fold_id,
+                "holdout": list(fold["holdout"]),
+                "recall_iou30": float(np.mean([value >= MATCH_IOU for value in fold_ious]))
+                if fold_ious
+                else float("nan"),
+                "matched_components": fold_matched,
+                "predicted_components": fold_predicted,
+            }
+        )
+
+    sample_path = root / AZ_SAMPLE
     sample_records: list[dict[str, Any]] = []
-    if AZ_SAMPLE.is_file():
-        sample_frame = gpd.read_file(AZ_SAMPLE, layer="features", engine="pyogrio")
-        for _, row in sample_frame.iterrows():
+    sample_model = run_dir / "localizer_arizona_all" / "best.pt"
+    if not sample_model.is_file():
+        msg = f"Arizona sample model missing: {sample_model}"
+        raise FileNotFoundError(msg)
+    if sample_path.is_file():
+        sample = gpd.read_file(sample_path, layer="features", engine="pyogrio")
+        for _, row in sample.iterrows():
             crop = str(row.get("site_id", row.get("feature_id", "")))
             meta = _crop_meta(root, crop)
             if not meta:
                 continue
-            accepted = _accepted(candidates_for(crop))
-            reference = _geometry_to_mask(row.geometry, meta)
-            ref_y, ref_x = np.where(reference > 0)
-            best_iou = 0.0
-            best_mask: np.ndarray | None = None
-            for candidate in accepted:
-                candidate_mask = _candidate_mask(candidate)
-                candidate_iou = _mask_iou(reference > 0, candidate_mask > 0)
-                if candidate_iou > best_iou:
-                    best_iou = candidate_iou
-                    best_mask = candidate_mask
-            iou = best_iou
+            components, mpp = predictions(sample_model, crop)
+            reference = _geometry_to_mask(row.geometry, meta, size=MODEL_SIZE) > 0
+            iou, best_mask = _best_component(reference, components)
             centre = float("inf")
+            ref_y, ref_x = np.where(reference)
             if best_mask is not None:
-                pred_y, pred_x = np.where(best_mask > 0)
-                if len(ref_x) and len(pred_x):
-                    centre = float(
-                        np.hypot(ref_x.mean() - pred_x.mean(), ref_y.mean() - pred_y.mean())
-                        * 0.5
-                    )
+                pred_y, pred_x = np.where(best_mask)
+                centre = float(
+                    np.hypot(ref_x.mean() - pred_x.mean(), ref_y.mean() - pred_y.mean()) * mpp
+                )
             sample_records.append(
                 {
                     "feature_id": str(row.get("feature_id", "")),
                     "crop": crop,
                     "iou": iou,
                     "centre_m": centre,
-                    "candidates": len(candidates_for(crop)),
-                    "accepted": len(accepted),
+                    "components": len(components),
                     "passed": iou >= SAMPLE_IOU and centre <= SAMPLE_CENTER_M,
                 }
             )
-    human_ious: list[float] = []
-    human_fp: list[float] = []
-    human_fp_pixels = 0
-    human_area_km2 = 0.0
-    matched_components = 0
-    predicted_components = 0
-    accepted_total = 0
-    if AZ_HUMAN.is_file():
-        human_frame = gpd.read_file(AZ_HUMAN, layer="features", engine="pyogrio")
-        for crop, group in human_frame.groupby("crop"):
-            crop_name = str(crop)
-            meta = _crop_meta(root, crop_name)
-            if not meta:
-                continue
-            accepted = _accepted(candidates_for(crop_name))
-            accepted_total += len(accepted)
-            prediction = np.zeros((CROP_SIZE, CROP_SIZE), dtype=np.uint8)
-            for candidate in accepted:
-                prediction |= _candidate_mask(candidate)
-            references = [_geometry_to_mask(row.geometry, meta) > 0 for _, row in group.iterrows()]
-            component_masks = [_candidate_mask(candidate) > 0 for candidate in accepted]
-            for reference in references:
-                best_reference_iou = max(
-                    (_mask_iou(reference, component_mask) for component_mask in component_masks),
-                    default=0.0,
-                )
-                human_ious.append(best_reference_iou)
-            for component_mask in component_masks:
-                predicted_components += 1
-                if any(_mask_iou(reference, component_mask) >= MATCH_IOU for reference in references):
-                    matched_components += 1
-            half_m = float(meta.get("half_m", 512.0))
-            area_km2 = (2.0 * half_m / 1000.0) ** 2
-            reference_union = np.zeros_like(prediction, dtype=bool)
-            for reference in references:
-                reference_union |= reference
-            false_positive_mask = (prediction > 0) & ~reference_union
-            fp_pixels = int(false_positive_mask.sum())
-            human_fp_pixels += fp_pixels
-            human_area_km2 += area_km2
-            human_fp.append(float(fp_pixels) * 0.25 / max(area_km2, 1e-6))
-    recall = float(np.mean([value >= MATCH_IOU for value in human_ious])) if human_ious else float("nan")
-    precision_proxy = matched_components / max(predicted_components, 1)
-    sam_backends = {
-        str(candidate.meta.get("sam_backend", "unavailable"))
-        for candidates in cache.values()
-        for candidate in candidates
-    }
-    world_backends = {
-        str(candidate.meta.get("world_backend", "unavailable"))
-        for candidates in cache.values()
-        for candidate in candidates
-    }
-    return {
+
+    recall = (
+        float(np.mean([value >= MATCH_IOU for value in human_ious]))
+        if human_ious
+        else float("nan")
+    )
+    report = {
         "suite": "arizona",
+        "protocol": "leave-crop-out",
+        "labels": str(human_path),
+        "sample_labels": str(sample_path),
+        "folds": fold_reports,
         "candidate_counts": {
             "crops": len(cache),
-            "total": sum(len(candidates) for candidates in cache.values()),
-            "accepted": accepted_total,
+            "components": predicted_components,
         },
-        "sam_backend": sorted(sam_backends)[0] if sam_backends else "unavailable",
-        "world_backend": sorted(world_backends)[0] if world_backends else "unavailable",
+        "sam_backend": "not_used",
+        "world_backend": "not_used",
         "sample_count": len(sample_records),
         "sample_iou_mean": (
-            float(np.mean([record["iou"] for record in sample_records])) if sample_records else float("nan")
+            float(np.mean([record["iou"] for record in sample_records]))
+            if sample_records
+            else float("nan")
         ),
         "sample_passed": int(sum(record["passed"] for record in sample_records)),
         "sample_records": sample_records,
         "human_count": len(human_ious),
         "human_iou_mean": float(np.mean(human_ious)) if human_ious else float("nan"),
         "recall_iou30": recall,
-        "precision_proxy": precision_proxy,
+        "precision_proxy": matched_components / max(predicted_components, 1),
         "matched_components": matched_components,
         "predicted_components": predicted_components,
-        "accepted_candidates": accepted_total,
-        "fp_per_km2_mean": (
-            float(human_fp_pixels) * 0.25 / max(human_area_km2, 1e-6)
-            if human_area_km2 > 0
-            else float("nan")
-        ),
-        "recall_ci": _bootstrap_ci([float(value) for value in human_ious]),
+        "fp_per_km2_mean": fp_pixels / max(area_km2, 1e-6),
+        "recall_ci": _bootstrap_ci(human_ious),
+        "models": {
+            "folds": [
+                str(run_dir / f"localizer_arizona_fold{int(fold['fold'])}" / "best.pt")
+                for fold in split.get("folds", [])
+            ],
+            "sample": str(sample_model),
+        },
     }
+    _write_report(run_dir / "arizona_independent.json", report)
+    return report
 
 
-def _external_suite(path: Path, suite: str) -> dict[str, Any]:
-    if not path.is_file():
-        return {
+def _evaluate_npz_holdout(
+    *,
+    run_dir: Path,
+    suite: str,
+    split_path: Path,
+    tile_dir: Path,
+    model_path: Path,
+    device: str | None,
+) -> dict[str, Any]:
+    if not split_path.is_file():
+        report = {
             "suite": suite,
             "available": False,
             "recall": float("nan"),
-            "reason": f"{path} unavailable",
+            "reason": f"split contract missing: {split_path}",
         }
-    return {
+        _write_report(run_dir / f"{suite}_independent.json", report)
+        return report
+    split = json.loads(split_path.read_text(encoding="utf-8"))
+    holdout = [str(name) for name in split.get("holdout", [])]
+    if not model_path.is_file():
+        report = {
+            "suite": suite,
+            "available": False,
+            "recall": float("nan"),
+            "reason": f"localizer missing: {model_path}",
+        }
+        _write_report(run_dir / f"{suite}_independent.json", report)
+        return report
+    threshold = _threshold(model_path)
+    model = load_localizer(model_path, device=device)
+    records: list[dict[str, Any]] = []
+    for tile_id in holdout:
+        path = tile_dir / f"{tile_id}.npz"
+        if not path.is_file():
+            continue
+        with np.load(path) as data:
+            views = np.asarray(data["views"], dtype=np.float32)
+            reference = np.asarray(data["mask"]) > 0.5
+        if views.shape[-1] != MODEL_SIZE:
+            views = resize_views(views, MODEL_SIZE)
+            reference = cv2.resize(
+                reference.astype(np.uint8),
+                (MODEL_SIZE, MODEL_SIZE),
+                interpolation=cv2.INTER_NEAREST,
+            ) > 0
+        probability = predict_probability(model, views, device=device, tta=True)
+        predicted = probability >= threshold
+        tp = float(np.logical_and(predicted, reference).sum())
+        fp = float(np.logical_and(predicted, ~reference).sum())
+        fn = float(np.logical_and(~predicted, reference).sum())
+        records.append(
+            {
+                "tile_id": tile_id,
+                "recall": tp / max(tp + fn, 1.0),
+                "precision": tp / max(tp + fp, 1.0),
+                "reference_px": int(reference.sum()),
+                "predicted_px": int(predicted.sum()),
+            }
+        )
+    recall = float(np.mean([record["recall"] for record in records])) if records else float("nan")
+    report = {
         "suite": suite,
-        "available": True,
-        "recall": float("nan"),
-        "reason": "source downloaded but no compatible localizer/evaluator rows were built",
+        "available": len(records) >= 4,
+        "holdout": holdout,
+        "tiles": len(records),
+        "recall": recall,
+        "precision": (
+            float(np.mean([record["precision"] for record in records])) if records else float("nan")
+        ),
+        "threshold": threshold,
+        "localizer": str(model_path),
+        "reason": "ok" if len(records) >= 4 else f"only {len(records)} holdout tiles",
+        "records": records,
     }
+    _write_report(run_dir / f"{suite}_independent.json", report)
+    return report
+
+
+def evaluate_uk_holdout(
+    *,
+    root: Path,
+    run_dir: Path,
+    device: str | None = None,
+) -> dict[str, Any]:
+    return _evaluate_npz_holdout(
+        run_dir=run_dir,
+        suite="uk",
+        split_path=root / "data" / "frontier" / "raw" / "uk" / "split.json",
+        tile_dir=root / "data" / "frontier" / "raw" / "uk" / "tiles",
+        model_path=run_dir / "localizer_uk" / "best.pt",
+        device=device,
+    )
+
+
+def evaluate_ireland_holdout(
+    *,
+    root: Path,
+    run_dir: Path,
+    device: str | None = None,
+) -> dict[str, Any]:
+    return _evaluate_npz_holdout(
+        run_dir=run_dir,
+        suite="ireland",
+        split_path=root / "data" / "frontier" / "raw" / "ireland" / "split.json",
+        tile_dir=root / "data" / "frontier" / "raw" / "ireland" / "tiles",
+        model_path=run_dir / "localizer_ireland" / "best.pt",
+        device=device,
+    )
 
 
 def gate_table(
@@ -506,13 +632,15 @@ def gate_table(
     )
     uk_recall = float((uk or {}).get("recall", float("nan")))
     ireland_recall = float((ireland or {}).get("recall", float("nan")))
+    uk_available = bool((uk or {}).get("available", False))
+    ireland_available = bool((ireland or {}).get("available", False))
     gates.append(
         Gate(
             "uk_recall",
             uk_recall,
             0.50,
             ">=",
-            np.isfinite(uk_recall) and uk_recall >= 0.50,
+            uk_available and np.isfinite(uk_recall) and uk_recall >= 0.50,
             str((uk or {}).get("reason", "UK unavailable")),
         )
     )
@@ -522,11 +650,22 @@ def gate_table(
             ireland_recall,
             0.40,
             ">=",
-            np.isfinite(ireland_recall) and ireland_recall >= 0.40,
+            ireland_available and np.isfinite(ireland_recall) and ireland_recall >= 0.40,
             str((ireland or {}).get("reason", "Ireland unavailable")),
         )
     )
     return gates
+
+
+def _load_report(path: Path, suite: str) -> dict[str, Any]:
+    if not path.is_file():
+        return {
+            "suite": suite,
+            "available": False,
+            "recall": float("nan"),
+            "reason": f"report missing: {path}",
+        }
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def evaluate_all(
@@ -535,45 +674,56 @@ def evaluate_all(
     run_dir: Path,
     config: FrontierConfig,
     localizer_chactun: Path | None = None,
-    localizer_terrain: Path | None = None,
     manifest: Path,
     chactun_limit: int | None = None,
     device: str | None = None,
+    suites: set[str] | None = None,
 ) -> dict[str, Any]:
+    requested = suites or {"chactun", "arizona", "uk", "ireland"}
     guard = verify_no_human(manifest)
     if not guard.ok:
         msg = f"no-human guard failed: {guard.violations[:2]}"
         raise RuntimeError(msg)
-    chactun_path = localizer_chactun or (run_dir / "localizer_chactun" / "best.pt")
-    terrain_path = localizer_terrain or (run_dir / "localizer_terrain" / "best.pt")
-    if not chactun_path.is_file():
-        raise FileNotFoundError(f"Chactún localizer missing: {chactun_path}")
-    if not terrain_path.is_file():
-        raise FileNotFoundError(f"terrain localizer missing: {terrain_path}")
     micro_path = run_dir / "micro_jev.bin"
-    world_path = run_dir / "world_model" / "jepa_predictor.pt"
-    chactun = evaluate_chactun(
-        manifest,
-        chactun_path,
-        limit=chactun_limit,
-        device=device,
-        micro_jev_path=micro_path,
-        world_path=world_path,
-    )
-    arizona = evaluate_arizona(
-        root=root,
-        localizer_path=terrain_path,
-        micro_jev_path=micro_path,
-        world_path=world_path,
-        device=device,
-    )
     calibration_path = run_dir / "calibration.json"
     mikro = json.loads(calibration_path.read_text(encoding="utf-8")) if calibration_path.is_file() else {}
-    uk = _external_suite(UK_LABELS, "uk")
-    ireland = _external_suite(IRELAND_LABELS, "ireland")
+
+    if "chactun" in requested:
+        chactun_path = localizer_chactun or (run_dir / "localizer_chactun" / "best.pt")
+        if not chactun_path.is_file():
+            raise FileNotFoundError(f"Chactún localizer missing: {chactun_path}")
+        world_path = run_dir / "world_model" / "jepa_predictor.pt"
+        chactun = evaluate_chactun(
+            manifest,
+            chactun_path,
+            limit=chactun_limit,
+            device=device,
+            micro_jev_path=micro_path,
+            world_path=world_path,
+        )
+        _write_report(run_dir / "chactun_independent.json", chactun)
+    else:
+        chactun = _load_report(run_dir / "chactun_independent.json", "chactun")
+
+    if "arizona" in requested:
+        arizona = evaluate_arizona_cv(root=root, run_dir=run_dir, device=device)
+    else:
+        arizona = _load_report(run_dir / "arizona_independent.json", "arizona")
+
+    if "uk" in requested:
+        uk = evaluate_uk_holdout(root=root, run_dir=run_dir, device=device)
+    else:
+        uk = _load_report(run_dir / "uk_independent.json", "uk")
+
+    if "ireland" in requested:
+        ireland = evaluate_ireland_holdout(root=root, run_dir=run_dir, device=device)
+    else:
+        ireland = _load_report(run_dir / "ireland_independent.json", "ireland")
+
     gates = gate_table(config=config, chactun=chactun, arizona=arizona, mikro_jev=mikro, uk=uk, ireland=ireland)
     acceptance = {
         "run_dir": str(run_dir),
+        "requested_suites": sorted(requested),
         "no_human": guard.as_dict(),
         "chactun": chactun,
         "arizona": arizona,

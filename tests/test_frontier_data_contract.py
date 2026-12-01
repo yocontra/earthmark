@@ -76,3 +76,23 @@ def test_sam_missing_checkpoint_is_explicitly_unavailable(tmp_path: Path) -> Non
     candidates, backend = sam_candidates(views, checkpoint=tmp_path / "missing.pth")
     assert candidates == []
     assert backend == "unavailable"
+
+
+def test_npz_localizer_excludes_and_keeps_mask_channels(tmp_path: Path) -> None:
+    from earthmark.frontier.dataset import NpzLocalizerDataset
+
+    for name in ("keep", "drop"):
+        np.savez_compressed(
+            tmp_path / f"{name}.npz",
+            views=np.zeros((8, 32, 32), dtype=np.float32),
+            mask=np.zeros((32, 32), dtype=np.float32),
+        )
+    dataset = NpzLocalizerDataset(
+        list(tmp_path.glob("*.npz")),
+        size=16,
+        exclude={"drop"},
+    )
+    assert [path.stem for path in dataset.paths] == ["keep"]
+    sample = dataset[0]
+    assert sample["image"].shape == (6, 16, 16)
+    assert sample["mask"].shape == (1, 16, 16)

@@ -1,0 +1,174 @@
+"""Annotation-crop geometry shared by Arizona training, evaluation, and UI.
+
+The annotation crops are stored in WGS84 bounds while the LiDAR products are
+metric UTM rasters.  Resizing a whole terrain stack to 1024 pixels changes the
+field of view and silently misaligns every label.  These helpers crop every
+source to the annotation bounds first, then derive the metric views.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Final
+
+import cv2
+import numpy as np
+import rasterio
+from pyproj import Transformer
+from rasterio.features import rasterize
+from rasterio.windows import from_bounds
+from shapely.ops import transform as transform_geometry
+
+from .views import NODATA_FLOOR, VIEW_NAMES, derive_views, resize_views
+
+CROP_SIZE: Final[int] = 1024
+TARGET_CRS: Final[str] = "EPSG:26912"
+GEOGRAPHIC_CRS: Final[str] = "EPSG:4326"
+
+
+def crop_meta(root: Path, crop: str) -> dict[str, Any]:
+    """Read one annotation crop's WGS84 bounds and display size."""
+    path = root / "data_hires" / "annotation_crops" / f"{crop}.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+
+def projected_bounds(meta: dict[str, Any]) -> tuple[float, float, float, float]:
+    """Project the annotation WGS84 bounds to the metre grid used by LiDAR."""
+    transformer = Transformer.from_crs(GEOGRAPHIC_CRS, TARGET_CRS, always_xy=True)
+    west, east = float(meta["west"]), float(meta["east"])
+    south, north = float(meta["south"]), float(meta["north"])
+    corners = [
+        transformer.transform(west, south),
+        transformer.transform(west, north),
+        transformer.transform(east, south),
+        transformer.transform(east, north),
+    ]
+    xs = [point[0] for point in corners]
+    ys = [point[1] for point in corners]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def crop_mpp(meta: dict[str, Any], *, size: int = CROP_SIZE) -> float:
+    """Metres per annotation-crop pixel from the projected bounds."""
+    west, south, east, north = projected_bounds(meta)
+    return float(((east - west) + (north - south)) / (2.0 * size))
+
+
+def geometry_mask(
+    geometry: Any,
+    meta: dict[str, Any],
+    *,
+    size: int = CROP_SIZE,
+) -> np.ndarray:
+    """Rasterize a WGS84 polygon into the annotation crop's metre grid."""
+    if not meta:
+        return np.zeros((size, size), dtype=np.uint8)
+    transformer = Transformer.from_crs(GEOGRAPHIC_CRS, TARGET_CRS, always_xy=True)
+    projected = transform_geometry(transformer.transform, geometry)
+    west, south, east, north = projected_bounds(meta)
+    transform = rasterio.transform.from_bounds(west, south, east, north, size, size)
+    return rasterize(
+        [(projected, 1)],
+        out_shape=(size, size),
+        transform=transform,
+        fill=0,
+        dtype="uint8",
+    )
+
+
+def _read_window(path: Path, bounds: tuple[float, float, float, float]) -> tuple[np.ndarray, float]:
+    with rasterio.open(path) as ds:
+        window = from_bounds(*bounds, transform=ds.transform)
+        data = ds.read(
+            1,
+            window=window,
+            boundless=True,
+            fill_value=np.nan,
+        ).astype(np.float32)
+        resolution = float(abs(ds.transform.a))
+        nodata = ds.nodata
+    if nodata is not None:
+        data[data == nodata] = np.nan
+    data[~np.isfinite(data) | (data <= NODATA_FLOOR)] = np.nan
+    return data, max(resolution, 1e-6)
+
+
+def _from_dem(
+    root: Path,
+    path: Path,
+    crop: str,
+    out_px: int,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    meta = crop_meta(root, crop)
+    if not meta:
+        msg = f"annotation metadata missing for {crop!r}"
+        raise FileNotFoundError(msg)
+    bounds = projected_bounds(meta)
+    dem, resolution = _read_window(path, bounds)
+    if not np.isfinite(dem).any():
+        msg = f"annotation crop {crop!r} has no valid pixels in {path}"
+        raise ValueError(msg)
+    views = resize_views(derive_views(dem, resolution, fast=True), out_px)
+    return views, {
+        "aoi": crop,
+        "source": str(path),
+        "source_kind": "annotation_lidar_dem",
+        "resolution_m": resolution,
+        "bounds_projected": list(bounds),
+        "fov_m": float(max(bounds[2] - bounds[0], bounds[3] - bounds[1])),
+        "views": list(VIEW_NAMES),
+    }
+
+
+def _from_image(
+    root: Path,
+    path: Path,
+    crop: str,
+    out_px: int,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    image = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    if image is None:
+        msg = f"cannot read annotation image {path}"
+        raise FileNotFoundError(msg)
+    meta = crop_meta(root, crop)
+    resolution = crop_mpp(meta, size=image.shape[1]) if meta else 0.5
+    gray = cv2.resize(image.astype(np.float32) / 255.0, (out_px, out_px))
+    views = derive_views(gray, max(resolution, 0.05), fast=True)
+    return views, {
+        "aoi": crop,
+        "source": str(path),
+        "source_kind": "annotation_crop_gray",
+        "resolution_m": resolution,
+        "fov_m": resolution * out_px,
+        "views": list(VIEW_NAMES),
+    }
+
+
+def build_crop_views(
+    root: Path,
+    crop: str,
+    *,
+    out_px: int = CROP_SIZE,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Build views from the source clipped to the annotation bounds.
+
+    Preference is a 0.5 m LiDAR DEM, then the 1 m derived DEM, then the
+    annotation hillshade.  No source is stretched across a larger terrain
+    stack, so labels and views share the same field of view.
+    """
+    meta = crop_meta(root, crop)
+    if not meta:
+        msg = f"annotation metadata missing for {crop!r}"
+        raise FileNotFoundError(msg)
+    lidar = root / "data_hires" / "lidar_hi" / crop / "dem_0p5m.tif"
+    if lidar.is_file():
+        return _from_dem(root, lidar, crop, out_px)
+    derived = root / "data_hires" / "derived" / crop / "dem_1m.tif"
+    if derived.is_file():
+        return _from_dem(root, derived, crop, out_px)
+    image = root / "data_hires" / "annotation_crops" / f"{crop}.png"
+    if image.is_file():
+        return _from_image(root, image, crop, out_px)
+    msg = f"no annotation-aligned terrain for {crop!r}"
+    raise FileNotFoundError(msg)

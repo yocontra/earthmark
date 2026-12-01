@@ -57,3 +57,23 @@ def test_candidate_acceptance_and_iou_semantics() -> None:
     outside = np.zeros((16, 16), dtype=np.uint8)
     outside[12:, 12:] = 1
     assert _mask_iou(reference > 0, outside > 0) == 0.0
+
+
+def test_external_gates_require_available_suite() -> None:
+    config = FrontierConfig.load()
+    gates = gate_table(
+        config=config,
+        chactun={"mask_ap_mean": 0.9, "mask_iou_mean": 0.9},
+        arizona={
+            "recall_iou30": 0.9,
+            "fp_per_km2_mean": 0.0,
+            "sample_passed": 4,
+            "precision_proxy": 0.9,
+        },
+        mikro_jev={"after": {"ece": 0.01, "brier": 0.01}, "calibration_scope": "external_public"},
+        uk={"recall": 1.0, "available": False, "reason": "missing"},
+        ireland={"recall": 1.0, "available": False, "reason": "missing"},
+    )
+    values = {gate.name: gate for gate in gates}
+    assert not values["uk_recall"].passed
+    assert not values["ireland_recall"].passed
