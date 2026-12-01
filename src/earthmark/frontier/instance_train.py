@@ -44,14 +44,17 @@ def train_instance_localizer(
     paths = [
         path for path in sorted(tile_dir.glob("*.npz")) if path.stem not in blocked
     ]
+    synthetic_dir = tile_dir.parent / "instance_synthetic"
+    synthetic_paths = sorted(synthetic_dir.glob("*.npz")) if synthetic_dir.is_dir() else []
     if not paths:
         msg = f"no instance training tiles in {tile_dir}"
         raise FileNotFoundError(msg)
+    training_paths = paths + synthetic_paths
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed)
     np.random.seed(seed)
     dev = resolve_device(device)
-    dataset = InstancePatchDataset(paths, length=4096, seed=seed)
+    dataset = InstancePatchDataset(training_paths, length=4096, seed=seed)
     loader = DataLoader(dataset, batch_size=batch, shuffle=True, num_workers=0)
     model = build_instance_localizer(pretrained=pretrained).to(dev)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
@@ -145,6 +148,7 @@ def train_instance_localizer(
         "device": str(dev),
         "steps": total_steps,
         "tiles": len(paths),
+        "synthetic_tiles": len(synthetic_paths),
         "first_loss": history[0]["loss"] if history else float("nan"),
         "last_loss": last_loss,
         "best_loss": best_loss,

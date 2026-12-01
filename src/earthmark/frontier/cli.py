@@ -123,6 +123,24 @@ def dataset_az_instance_tiles(
     console.print(json.dumps(summary, indent=2, sort_keys=True))
 
 
+@dataset_app.command("az-synthetic-instance")
+def dataset_az_synthetic_instance(
+    root: Annotated[Path, typer.Option()] = Path(),
+    out: Annotated[Path, typer.Option()] = Path("data/frontier/raw/arizona/instance_synthetic"),
+    count: Annotated[int, typer.Option()] = 32,
+) -> None:
+    """Paste synthetic room complexes onto unlabeled Arizona terrain."""
+    from .instance_synthetic import build_synthetic_instance_tiles
+
+    root = root.resolve()
+    summary = build_synthetic_instance_tiles(
+        root=root,
+        out_dir=(root / out).resolve(),
+        count=count,
+    )
+    console.print(json.dumps(summary, indent=2, sort_keys=True))
+
+
 @dataset_app.command("ireland-tiles")
 def dataset_ireland_tiles(
     root: Annotated[Path, typer.Option()] = Path(),

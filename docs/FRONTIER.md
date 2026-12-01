@@ -42,6 +42,7 @@ uv sync --extra frontier
 uv run earthmark frontier dataset fetch --source chactun
 uv run earthmark frontier dataset az-tiles --root .
 uv run earthmark frontier dataset az-instance-tiles --root .
+uv run earthmark frontier dataset az-synthetic-instance --root . --count 32
 uv run earthmark frontier dataset ireland-tiles --root .
 uv run earthmark frontier verify-no-human --manifest data/frontier/manifest.parquet
 uv run earthmark frontier synth smoke --count 8 --seed 1 --out /tmp/omni_synth
