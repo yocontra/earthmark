@@ -1,0 +1,171 @@
+"""High-resolution multi-head ConvNeXt instance localizer."""
+
+from __future__ import annotations
+
+from typing import Any, Final
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from .config import LOCALIZER_BANDS
+
+IN_CHANNELS: Final[int] = len(LOCALIZER_BANDS)
+DEFAULT_THRESHOLDS: Final[dict[str, float]] = {
+    "fg": 0.50,
+    "peak": 0.30,
+    "min_distance": 2.0,
+}
+
+
+class ConvNextInstanceUNet(nn.Module):
+    """ConvNeXt-T U-Net with stride-1/2 skips and instance heads."""
+
+    def __init__(self, *, in_channels: int = IN_CHANNELS, pretrained: bool = False) -> None:
+        super().__init__()
+        import timm  # noqa: PLC0415
+
+        self.encoder = timm.create_model(
+            "convnext_tiny",
+            pretrained=pretrained,
+            features_only=True,
+            out_indices=(0, 1, 2, 3),
+        )
+        if in_channels != 3:
+            conv = self.encoder.stem_0
+            stem = nn.Conv2d(
+                in_channels,
+                conv.out_channels,
+                kernel_size=conv.kernel_size,
+                stride=conv.stride,
+                padding=conv.padding,
+                bias=conv.bias is not None,
+            )
+            with torch.no_grad():
+                stem.weight.copy_(conv.weight.mean(dim=1, keepdim=True).repeat(1, in_channels, 1, 1))
+                if stem.bias is not None and conv.bias is not None:
+                    stem.bias.copy_(conv.bias)
+            self.encoder.stem_0 = stem
+
+        self.stem1 = nn.Sequential(
+            nn.Conv2d(in_channels, 32, 3, padding=1),
+            nn.GroupNorm(8, 32),
+            nn.GELU(),
+        )
+        self.stem2 = nn.Sequential(
+            nn.Conv2d(32, 64, 3, stride=2, padding=1),
+            nn.GroupNorm(8, 64),
+            nn.GELU(),
+        )
+        channels = list(self.encoder.feature_info.channels())
+        self.reduce = nn.Conv2d(channels[-1], 128, 1)
+        self.decoders = nn.ModuleList(
+            [
+                self._decoder(128 + channels[-2], 128),
+                self._decoder(128 + channels[-3], 64),
+                self._decoder(64 + channels[-4], 32),
+                self._decoder(32 + 64, 32),
+                self._decoder(32 + 32, 32),
+            ]
+        )
+        self.fg = nn.Conv2d(32, 1, 1)
+        self.dist = nn.Conv2d(32, 1, 1)
+        self.center = nn.Conv2d(32, 1, 1)
+        self.boundary = nn.Conv2d(32, 1, 1)
+
+    @staticmethod
+    def _decoder(in_channels: int, out_channels: int) -> nn.Sequential:
+        return nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, 3, padding=1),
+            nn.GroupNorm(8, out_channels),
+            nn.GELU(),
+            nn.Conv2d(out_channels, out_channels, 3, padding=1),
+            nn.GELU(),
+        )
+
+    def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
+        stem1 = self.stem1(x)
+        stem2 = self.stem2(stem1)
+        features = self.encoder(x)
+        out = self.reduce(features[-1])
+        for decoder, skip in zip(self.decoders[:3], features[-2::-1], strict=True):
+            out = F.interpolate(out, size=skip.shape[-2:], mode="bilinear", align_corners=False)
+            out = decoder(torch.cat([out, skip], dim=1))
+        out = F.interpolate(out, size=stem2.shape[-2:], mode="bilinear", align_corners=False)
+        out = self.decoders[3](torch.cat([out, stem2], dim=1))
+        out = F.interpolate(out, size=stem1.shape[-2:], mode="bilinear", align_corners=False)
+        out = self.decoders[4](torch.cat([out, stem1], dim=1))
+        return {
+            "fg": self.fg(out),
+            "dist": self.dist(out),
+            "center": self.center(out),
+            "boundary": self.boundary(out),
+        }
+
+
+def build_instance_localizer(*, in_channels: int = IN_CHANNELS, pretrained: bool = False) -> ConvNextInstanceUNet:
+    return ConvNextInstanceUNet(in_channels=in_channels, pretrained=pretrained)
+
+
+def focal_bce(logits: torch.Tensor, target: torch.Tensor, *, alpha: float = 0.75, gamma: float = 2.0) -> torch.Tensor:
+    target = target.clamp(0.0, 1.0)
+    bce = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
+    probability = torch.sigmoid(logits)
+    p_t = probability * target + (1.0 - probability) * (1.0 - target)
+    alpha_t = alpha * target + (1.0 - alpha) * (1.0 - target)
+    return (alpha_t * (1.0 - p_t).pow(gamma) * bce).mean()
+
+
+def batch_focal_tversky(
+    logits: torch.Tensor,
+    target: torch.Tensor,
+    *,
+    alpha: float = 0.3,
+    beta: float = 0.7,
+    gamma: float = 0.75,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    probability = torch.sigmoid(logits)
+    target = target.clamp(0.0, 1.0)
+    dims = (0, 2, 3)
+    tp = (probability * target).sum(dim=dims)
+    fp = (probability * (1.0 - target)).sum(dim=dims)
+    fn = ((1.0 - probability) * target).sum(dim=dims)
+    score = (tp + eps) / (tp + alpha * fp + beta * fn + eps)
+    return (1.0 - score).pow(gamma).mean()
+
+
+def instance_loss(
+    output: dict[str, torch.Tensor],
+    fg: torch.Tensor,
+    dist: torch.Tensor,
+    center: torch.Tensor,
+    boundary: torch.Tensor,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    fg_loss = 0.5 * focal_bce(output["fg"], fg) + 0.5 * batch_focal_tversky(output["fg"], fg)
+    dist_probability = torch.sigmoid(output["dist"])
+    dist_weight = 1.0 + 4.0 * fg
+    dist_loss = (F.smooth_l1_loss(dist_probability, dist, reduction="none") * dist_weight).mean()
+    center_loss = F.binary_cross_entropy_with_logits(
+        output["center"],
+        center,
+        pos_weight=torch.tensor(50.0, device=output["center"].device),
+    )
+    boundary_loss = focal_bce(output["boundary"], boundary, alpha=0.8, gamma=2.0)
+    total = fg_loss + 1.0 * dist_loss + 2.0 * center_loss + 0.5 * boundary_loss
+    return total, {
+        "fg": float(fg_loss.detach().cpu()),
+        "dist": float(dist_loss.detach().cpu()),
+        "center": float(center_loss.detach().cpu()),
+        "boundary": float(boundary_loss.detach().cpu()),
+    }
+
+
+def load_instance_localizer(path: Any, *, device: str | None = None) -> ConvNextInstanceUNet:
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    config = checkpoint.get("config", {})
+    model = build_instance_localizer(in_channels=int(config.get("in_channels", IN_CHANNELS)))
+    model.load_state_dict(checkpoint["model"])
+    device_name = device or ("mps" if torch.backends.mps.is_available() else "cpu")
+    model.eval().to(device_name)
+    return model
