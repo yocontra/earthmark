@@ -67,6 +67,7 @@ def evaluate_arizona_instance_cv(
     run_dir: Path,
     device: str | None = None,
     oracle: bool = False,
+    loo: bool = True,
 ) -> dict[str, Any]:
     split_path = root / "data" / "frontier" / "raw" / "arizona" / "split.json"
     if not split_path.is_file():
@@ -85,12 +86,11 @@ def evaluate_arizona_instance_cv(
     fp_area_km2 = 0.0
     area_km2 = 0.0
     fold_reports: list[dict[str, Any]] = []
+    model_paths: list[Path] = []
     for fold in split.get("folds", []):
         fold_id = int(fold["fold"])
-        model_path = run_dir / f"localizer_arizona_instance_fold{fold_id}" / "best.pt"
-        if not oracle and not model_path.is_file():
-            raise FileNotFoundError(model_path)
         fold_ious: list[float] = []
+        fold_predictions: list[str] = []
         fold_matched = 0
         fold_predicted = 0
         for crop in fold["holdout"]:
@@ -101,6 +101,15 @@ def evaluate_arizona_instance_cv(
             tile_path = tile_dir / f"{crop_name}.npz"
             tile = load_instance_tile(tile_path)
             views = np.asarray(tile["views"], dtype=np.float32)
+            if loo:
+                model_path = run_dir / f"localizer_arizona_instance_loo_{crop_name}" / "best.pt"
+            else:
+                model_path = run_dir / f"localizer_arizona_instance_fold{fold_id}" / "best.pt"
+            if not oracle and not model_path.is_file():
+                raise FileNotFoundError(model_path)
+            if not oracle:
+                model_paths.append(model_path)
+                fold_predictions.append(str(model_path))
             instances = (
                 _oracle_instances(np.asarray(tile["instance_ids"]))
                 if oracle
@@ -149,6 +158,7 @@ def evaluate_arizona_instance_cv(
                 else float("nan"),
                 "matched_instances": fold_matched,
                 "predicted_instances": fold_predicted,
+                "models": fold_predictions,
             }
         )
 
@@ -201,8 +211,9 @@ def evaluate_arizona_instance_cv(
     )
     report = {
         "suite": "arizona",
-        "protocol": "fixed-gsd-instance-leave-crop-out",
+        "protocol": "fixed-gsd-instance-leave-one-crop-out" if loo else "fixed-gsd-instance-three-fold",
         "oracle": oracle,
+        "loo": loo,
         "folds": fold_reports,
         "sample_count": len(sample_records),
         "sample_iou_mean": (
@@ -222,10 +233,7 @@ def evaluate_arizona_instance_cv(
         "fp_unit": "false-positive area km2 per evaluated km2",
         "recall_ci": _bootstrap_ci(human_ious),
         "models": {
-            "folds": [
-                str(run_dir / f"localizer_arizona_instance_fold{int(fold['fold'])}" / "best.pt")
-                for fold in split.get("folds", [])
-            ],
+            "folds": [str(path) for path in model_paths],
             "sample": str(sample_model),
         },
     }
