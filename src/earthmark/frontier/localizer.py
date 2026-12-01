@@ -148,15 +148,21 @@ def _loaders(
     length: int = 4096,
     seed: int = 42,
 ) -> DataLoader[dict[str, Any]]:
-    if domain not in {"terrain", "chactun", "weak"}:
+    if domain not in {"terrain", "chactun", "weak", "arizona"}:
         msg = f"unknown domain {domain!r}"
         raise ValueError(msg)
-    if domain == "weak":
-        tile_dir = (manifest.parent / "raw" / "uk" / "tiles") if manifest is not None else None
+    if domain in {"weak", "arizona"}:
+        tile_subdir = Path("uk") if domain == "weak" else Path("arizona")
+        tile_dir = (
+            manifest.parent / "raw" / tile_subdir / "tiles" if manifest is not None else None
+        )
         if tile_dir is None:
-            msg = "weak domain requires a manifest-adjacent UK tile directory"
+            msg = f"{domain} domain requires a manifest-adjacent tile directory"
             raise ValueError(msg)
-        real = NpzLocalizerDataset(list(tile_dir.glob("*.npz")) if tile_dir.is_dir() else [])
+        real = NpzLocalizerDataset(
+            list(tile_dir.glob("*.npz")) if tile_dir.is_dir() else [],
+            size=512,
+        )
         dataset = MixedWeakDataset(
             synthetic=SyntheticDataset(seed=seed, length=length),
             real=real,
@@ -277,7 +283,7 @@ def train_localizer(
     resume_path: Path | None = None,
 ) -> dict[str, Any]:
     """Train one localizer domain, optionally continuing a checkpoint."""
-    if domain not in {"terrain", "chactun", "weak"}:
+    if domain not in {"terrain", "chactun", "weak", "arizona"}:
         msg = f"unknown domain {domain!r}"
         raise ValueError(msg)
     out_dir.mkdir(parents=True, exist_ok=True)

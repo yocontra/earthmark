@@ -149,10 +149,17 @@ class ChactunLocalizerDataset(ChactunDataset):
 class NpzLocalizerDataset(Dataset[dict[str, Any]]):
     """Weak external tiles stored as ``views``/``mask`` NPZ files."""
 
-    def __init__(self, paths: list[Path], *, limit: int | None = None) -> None:
+    def __init__(
+        self,
+        paths: list[Path],
+        *,
+        limit: int | None = None,
+        size: int | None = None,
+    ) -> None:
         self.paths = [path for path in sorted(paths) if path.is_file()][:limit] if limit else [
             path for path in sorted(paths) if path.is_file()
         ]
+        self.size = size
         if not self.paths:
             msg = "no weak external NPZ tiles"
             raise ValueError(msg)
@@ -164,6 +171,18 @@ class NpzLocalizerDataset(Dataset[dict[str, Any]]):
         with np.load(self.paths[index]) as data:
             views = data["views"].astype(np.float32)
             mask = data["mask"].astype(np.float32)
+        if self.size is not None and views.shape[-1] != self.size:
+            views = np.stack(
+                [
+                    cv2.resize(band, (self.size, self.size), interpolation=cv2.INTER_AREA)
+                    for band in views
+                ]
+            )
+            mask = cv2.resize(
+                mask,
+                (self.size, self.size),
+                interpolation=cv2.INTER_NEAREST,
+            )[None]
         return {
             "image": torch.from_numpy(views[: len(LOCALIZER_BANDS)]),
             "mask": torch.from_numpy(mask[None]),
