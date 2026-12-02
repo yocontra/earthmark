@@ -325,6 +325,7 @@ class LabelStore:
         self.crops_dir = self.root / "data_hires" / "annotation_crops"
         self.lidar_dir = self.root / "data_hires" / "lidar_crops"
         self.lidar_hi_dir = self.root / "data_hires" / "lidar_hi"
+        self.lidar_registered_dir = self.root / "data_hires" / "lidar_registered"
         self.human_dir = self.root / "data_hires" / "human_labels"
         self.labels_dir = self.root / "data_hires" / "labels"
         self.config_path = self.root / "configs" / "regions" / "az_hires.yaml"
@@ -379,6 +380,9 @@ class LabelStore:
         high_res = self.lidar_hi_dir / crop / "lrm_0p5m.png"
         if high_res.is_file():
             return high_res
+        registered = self.lidar_registered_dir / f"{crop}.png"
+        if registered.is_file():
+            return registered
         # Never show an unregistered legacy raster: its extent is not the
         # annotation extent and labels would visibly shift between views.
         return None
@@ -534,6 +538,8 @@ class LabelStore:
                 lidar_label = f"Lidar {quality} · interpolated 0.5 m"
             else:
                 lidar_label = f"Lidar {quality} · 0.5 m"
+        elif lidar_path is not None and lidar_path.parent.name == "lidar_registered":
+            lidar_label = "Lidar terrain · registered 1 m"
         elif lidar_path is not None:
             lidar_label = "Lidar 1 m preview"
         return {
