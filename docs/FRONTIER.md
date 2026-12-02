@@ -189,3 +189,9 @@ references), produced:
 This is an AI bootstrap, not human fine-tuning, and it does not pass the v1
 Arizona gates. The model and inference must not be promoted until the
 operator's fine-tuned labels are available.
+
+The clean compatible v6 retrain (center loss restored, 28 bootstrap tiles,
+1000 steps/fold, min-area 5 m²) then measured **0.0179 recall / 0.0083
+precision** on the 56 references and **0/4** samples. The SAM-snapped
+`cane_spring` diagnostic was not a gate result. AI bootstrap alone is not
+sufficient; the next step is operator fine-tuning of `ai_bootstrap.gpkg`.
