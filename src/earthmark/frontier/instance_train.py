@@ -52,7 +52,6 @@ def train_instance_localizer(
         msg = f"no instance training tiles in {tile_dir}"
         raise FileNotFoundError(msg)
     training_paths = list(paths)
-    val_paths = list(paths)
     if include_bootstrap:
         boot_dir = manifest.parent / "raw" / "arizona" / "bootstrap_tiles"
         if not boot_dir.is_dir():
@@ -61,16 +60,9 @@ def train_instance_localizer(
         boot_train_paths = [
             path
             for path in sorted(boot_dir.glob("*.npz"))
-            if path.stem not in blocked and path.stem not in INTERNAL_VAL_BOOTSTRAP
-        ]
-        boot_val_paths = [
-            path
-            for path in sorted(boot_dir.glob("*.npz"))
-            if path.stem in INTERNAL_VAL_BOOTSTRAP and path.stem not in blocked
+            if path.stem not in blocked
         ]
         training_paths.extend(boot_train_paths)
-        if boot_val_paths:
-            val_paths = boot_val_paths
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -162,7 +154,7 @@ def train_instance_localizer(
         },
         out_dir / "best.pt",
     )
-    thresholds = select_instance_thresholds(model, val_paths, device=str(dev))
+    thresholds = select_instance_thresholds(model, paths, device=str(dev))
     (out_dir / "instance_thresholds.json").write_text(
         json.dumps(thresholds, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -211,8 +203,8 @@ def select_instance_thresholds(
         ]
         maps.append(({"fg": fg, "dist": dist, "center": center, "boundary": boundary}, references))
     best = (-1.0, -1.0, dict(DEFAULT_THRESHOLDS))
-    for fg_threshold in (0.25, 0.35, 0.45, 0.55):
-        for peak_threshold in (0.15, 0.25, 0.35):
+    for fg_threshold in (0.30, 0.35, 0.40, 0.45):
+        for peak_threshold in (0.20, 0.30, 0.40):
             for min_distance in (3, 5):
                 tp = fp = fn = 0
                 for decoded, references in maps:
