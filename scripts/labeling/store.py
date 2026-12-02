@@ -504,7 +504,7 @@ class LabelStore:
                 crops.append(crop)
         return crops
 
-    def task(self, crop: str) -> Json:
+    def task(self, crop: str) -> Json:  # noqa: PLR0912
         meta = self.meta(crop)
         if not (self.crops_dir / f"{crop}.png").is_file():
             raise CropNotFoundError(crop)
@@ -550,12 +550,15 @@ class LabelStore:
                     audit = {"status": "unverified", **payload[crop]}
             except (OSError, json.JSONDecodeError):
                 pass
+        image_path = self.crops_dir / f"{crop}.png"
+        image_version = int(image_path.stat().st_mtime) if image_path.is_file() else 0
+        lidar_version = int(lidar_path.stat().st_mtime) if lidar_path is not None else 0
         return {
             "crop": crop,
             "half_m": meta.get("half_m"),
             "audit": audit,
-            "image": f"/images/{crop}.png",
-            "lidar": f"/lidar/{crop}.png" if lidar_path is not None else "",
+            "image": f"/images/{crop}.png?v={image_version}",
+            "lidar": f"/lidar/{crop}.png?v={lidar_version}" if lidar_path is not None else "",
             "lidar_label": lidar_label,
             "satellite_label": (
                 "Satellite NAIP · 0.3 m"
