@@ -156,6 +156,8 @@ class NpzLocalizerDataset(Dataset[dict[str, Any]]):
         limit: int | None = None,
         size: int | None = None,
         exclude: set[str] | None = None,
+        patch_size: int | None = None,
+        positive_center: float = 0.0,
     ) -> None:
         blocked = exclude or set()
         available = [
@@ -163,6 +165,8 @@ class NpzLocalizerDataset(Dataset[dict[str, Any]]):
         ]
         self.paths = available[:limit] if limit else available
         self.size = size
+        self.patch_size = patch_size
+        self.positive_center = positive_center
         if not self.paths:
             msg = "no weak external NPZ tiles"
             raise ValueError(msg)
@@ -174,6 +178,25 @@ class NpzLocalizerDataset(Dataset[dict[str, Any]]):
         with np.load(self.paths[index]) as data:
             views = data["views"].astype(np.float32)
             mask = data["mask"].astype(np.float32)
+        if self.patch_size is not None and views.shape[-1] > self.patch_size:
+            side = self.patch_size
+            fg = np.argwhere(mask > 0.5)
+            if fg.size and np.random.rand() < self.positive_center:
+                y, x = fg[int(np.random.randint(len(fg)))]
+                jitter = side // 4
+                y += int(np.random.randint(-jitter, jitter + 1))
+                x += int(np.random.randint(-jitter, jitter + 1))
+            else:
+                y = int(np.random.randint(0, views.shape[-2] - side + 1))
+                x = int(np.random.randint(0, views.shape[-1] - side + 1))
+            y = int(np.clip(y - side // 2, 0, views.shape[-2] - side))
+            x = int(np.clip(x - side // 2, 0, views.shape[-1] - side))
+            views = views[:, y : y + side, x : x + side]
+            mask = mask[y : y + side, x : x + side]
+        if views.shape[0] < len(LOCALIZER_BANDS):
+            views = np.concatenate(
+                [views, np.zeros((len(LOCALIZER_BANDS) - views.shape[0], *views.shape[1:]), dtype=np.float32)]
+            )
         if self.size is not None and views.shape[-1] != self.size:
             interpolation = (
                 cv2.INTER_AREA if views.shape[-1] >= self.size else cv2.INTER_LINEAR

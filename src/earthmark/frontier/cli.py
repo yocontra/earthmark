@@ -227,6 +227,8 @@ def train_localizer_cmd(
     pretrained: Annotated[bool, typer.Option()] = False,
     resume: Annotated[Path | None, typer.Option()] = None,
     exclude: Annotated[str, typer.Option(help="comma-separated tile stems")] = "",
+    patch_size: Annotated[int | None, typer.Option()] = None,
+    positive_center: Annotated[float, typer.Option()] = 0.0,
     output_name: Annotated[str, typer.Option(help="checkpoint directory name")] = "",
 ) -> None:
     """Train or continue a recall-first ConvNeXt-T localizer domain."""
@@ -251,6 +253,8 @@ def train_localizer_cmd(
         pretrained=pretrained,
         resume_path=resume,
         exclude={item.strip() for item in exclude.split(",") if item.strip()},
+        patch_size=patch_size,
+        positive_center=positive_center,
     )
     console.print(json.dumps({key: value for key, value in metrics.items() if key != "history"}, indent=2))
 

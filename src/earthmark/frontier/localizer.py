@@ -164,6 +164,8 @@ def _loaders(
     length: int = 4096,
     seed: int = 42,
     exclude: set[str] | None = None,
+    patch_size: int | None = None,
+    positive_center: float = 0.0,
 ) -> DataLoader[dict[str, Any]]:
     if domain not in LOCALIZER_DOMAINS:
         msg = f"unknown domain {domain!r}"
@@ -175,15 +177,19 @@ def _loaders(
             raise ValueError(msg)
         blocked = set(exclude or ())
         blocked |= _split_holdout(manifest, domain)
+        npz_size = 256 if domain in {"uk", "ireland"} else 512
         real = NpzLocalizerDataset(
             list(tile_dir.glob("*.npz")) if tile_dir.is_dir() else [],
-            size=512,
+            size=npz_size,
             exclude=blocked,
+            patch_size=patch_size,
+            positive_center=positive_center,
         )
+        domain_fraction = 0.0 if domain in {"uk", "ireland"} else synthetic_fraction
         dataset = MixedWeakDataset(
             synthetic=SyntheticDataset(seed=seed, length=length),
             real=real,
-            synthetic_fraction=synthetic_fraction,
+            synthetic_fraction=domain_fraction,
             length=length,
         )
         return DataLoader(dataset, batch_size=batch, shuffle=True, num_workers=0)
@@ -261,7 +267,7 @@ def select_threshold(
             dataset = NpzLocalizerDataset(
                 list(tile_dir.glob("*.npz")),
                 limit=limit,
-                size=512,
+                size=256 if domain in {"uk", "ireland"} else 512,
                 exclude=exclude,
             )
         except ValueError:
@@ -312,6 +318,8 @@ def train_localizer(
     pretrained: bool = False,
     resume_path: Path | None = None,
     exclude: set[str] | None = None,
+    patch_size: int | None = None,
+    positive_center: float = 0.0,
 ) -> dict[str, Any]:
     """Train one localizer domain, optionally continuing a checkpoint."""
     if domain not in LOCALIZER_DOMAINS:
@@ -336,6 +344,8 @@ def train_localizer(
         seed=seed,
         length=256 if smoke else 4096,
         exclude=exclude,
+        patch_size=patch_size,
+        positive_center=positive_center,
     )
     iterator = iter(loader)
     step = 0
