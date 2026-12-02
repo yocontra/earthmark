@@ -24,6 +24,7 @@ def _predict_maps(
     *,
     device: str | None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    runtime_device = torch.device(device) if device else next(model.parameters()).device
     height, width = views.shape[1:]
     pad_h = max(INSTANCE_PATCH, ((height + STRIDE - 1) // STRIDE) * STRIDE)
     pad_w = max(INSTANCE_PATCH, ((width + STRIDE - 1) // STRIDE) * STRIDE)
@@ -36,7 +37,7 @@ def _predict_maps(
         for y in range(0, pad_h - INSTANCE_PATCH + 1, STRIDE):
             for x in range(0, pad_w - INSTANCE_PATCH + 1, STRIDE):
                 patch = canvas[:10, y : y + INSTANCE_PATCH, x : x + INSTANCE_PATCH]
-                tensor = torch.from_numpy(patch[None]).to(device or "cpu")
+                tensor = torch.from_numpy(patch[None]).to(runtime_device)
                 rotated = torch.stack(
                     [torch.rot90(tensor[0], turns, dims=(1, 2)) for turns in range(4)]
                 )

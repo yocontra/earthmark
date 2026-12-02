@@ -194,7 +194,12 @@ def load_instance_localizer(path: Any, *, device: str | None = None) -> ConvNext
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
     config = checkpoint.get("config", {})
     model = build_instance_localizer(in_channels=int(config.get("in_channels", IN_CHANNELS)))
-    model.load_state_dict(checkpoint["model"])
+    state = {
+        key: value
+        for key, value in checkpoint["model"].items()
+        if not key.endswith((".running_mean", ".running_var", ".num_batches_tracked"))
+    }
+    model.load_state_dict(state)
     device_name = device or ("mps" if torch.backends.mps.is_available() else "cpu")
     model.eval().to(device_name)
     return model

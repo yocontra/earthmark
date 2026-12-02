@@ -43,10 +43,11 @@ def _predict(
     if sibling.is_file():
         thresholds.update(json.loads(sibling.read_text(encoding="utf-8")))
     model = load_model(model_path, device=device)
+    runtime_device = device or str(next(model.parameters()).device)
     return predict_instances(
         model,
         views,
-        device=device,
+        device=runtime_device,
         fg_threshold=float(thresholds["fg"]),
         peak_threshold=float(thresholds["peak"]),
         min_distance=round(float(thresholds["min_distance"])),
@@ -71,7 +72,7 @@ def evaluate_arizona_instance_cv(
     run_dir: Path,
     device: str | None = None,
     oracle: bool = False,
-    loo: bool = True,
+    loo: bool = False,
 ) -> dict[str, Any]:
     split_path = root / "data" / "frontier" / "raw" / "arizona" / "split.json"
     if not split_path.is_file():
