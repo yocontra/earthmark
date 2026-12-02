@@ -152,3 +152,23 @@ All thresholds in `configs/frontier_omni.yaml` remain unchanged (`verify-no-huma
 frontier release: **4/12 gates pass**. Chactún and Micro-Jev are release-ready;
 Arizona, UK, and Ireland are documented experimental failures. Do not describe
 the detector as passing the independent evaluation or remove the failed gates.
+
+## v6 SAM-prompt falsification
+
+A frozen SAM ViT-B box-prompted detector was tested as the authorized v6
+relaxation. Its unsupervised box prompts came only from terrain rasters; no
+`human.gpkg` or `sample_frozen.gpkg` boxes entered proposal generation, cache,
+classifier, or threshold selection.
+
+- 102 oracle recall@IoU 0.30: `15/102`.
+- 3-fold OOF recall/precision: `0.0098` / `0.0222`.
+- 4 frozen samples: `0/4`.
+- Independent audit: `46/102` human polygons are `<5 m²`; `33/102` are `<1 m²`.
+  Even perfect recall on all 56 polygons `>=5 m²` caps recall at `56/102=0.549`,
+  below the `0.60` gate. The frozen samples are `546–1225 m²` enclosures while
+  93% of the 102 training polygons are `<50 m²`.
+
+The v6 relaxation is therefore falsified, not a release. Passing the gates
+requires a data/scope decision (new enclosure-scale labels or a reviewed
+minimum-polygon gate rule), plus the documented UK/Ireland dataset rebuild.
+The strict v5 `runs/omni/v5/acceptance.json` remains the release candidate.
