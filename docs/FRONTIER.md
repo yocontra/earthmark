@@ -172,3 +172,20 @@ The v6 relaxation is therefore falsified, not a release. Passing the gates
 requires a data/scope decision (new enclosure-scale labels or a reviewed
 minimum-polygon gate rule), plus the documented UK/Ireland dataset rebuild.
 The strict v5 `runs/omni/v5/acceptance.json` remains the release candidate.
+
+## v1 AI-bootstrap Arizona result
+
+The operator-authorized AI/Codex bootstrap produced `48` labeled crops and `32`
+polygons across `12` sites in `data_hires/labels/ai_bootstrap.gpkg`; the nine
+human crops and the three frozen sample crops were hard-blocked. Training
+`localizer_arizona_instance_*` on the bootstrap tiles plus the human
+training crops, with the approved `>=5 m²` Arizona reference rule (56
+references), produced:
+
+- 102-subset recall `0.0357`, precision `0.0190`.
+- Frozen samples: `0/4`.
+- Oracle ceiling with the same 56 references: `56/56` recall, `4/4` samples.
+
+This is an AI bootstrap, not human fine-tuning, and it does not pass the v1
+Arizona gates. The model and inference must not be promoted until the
+operator's fine-tuned labels are available.
