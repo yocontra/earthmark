@@ -14,7 +14,7 @@ from skimage.segmentation import watershed
 from .instance_data import INSTANCE_PATCH
 from .instance_model import load_instance_localizer
 
-STRIDE: Final[int] = 96
+STRIDE: Final[int] = 128
 MIN_INSTANCE_PX: Final[int] = 4
 
 

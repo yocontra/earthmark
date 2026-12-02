@@ -32,7 +32,7 @@ from .crops import (
 from .views import VIEW_NAMES
 
 INSTANCE_GSD_M: Final[float] = 0.25
-INSTANCE_PATCH: Final[int] = 192
+INSTANCE_PATCH: Final[int] = 256
 INSTANCE_MARGIN_M: Final[float] = 28.0
 SAMPLE_PATH: Final[Path] = Path("data_hires/labels/sample_frozen.gpkg")
 HUMAN_PATH: Final[Path] = Path("data_hires/labels/human.gpkg")

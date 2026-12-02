@@ -88,6 +88,8 @@ class ConvNextInstanceUNet(nn.Module):
         self.dist = nn.Conv2d(32, 1, 1)
         self.center = nn.Conv2d(32, 1, 1)
         self.boundary = nn.Conv2d(32, 1, 1)
+        nn.init.constant_(self.fg.bias, -2.94)
+        nn.init.constant_(self.boundary.bias, -2.94)
         nn.init.constant_(self.center.bias, -2.19)
 
     @staticmethod
@@ -161,15 +163,23 @@ def instance_loss(
     center: torch.Tensor,
     boundary: torch.Tensor,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    fg_loss = 0.5 * focal_bce(output["fg"], fg) + 0.5 * batch_focal_tversky(output["fg"], fg)
+    pos_weight = torch.tensor(4.0, device=output["fg"].device)
+    fg_loss = 0.5 * F.binary_cross_entropy_with_logits(
+        output["fg"], fg, pos_weight=pos_weight
+    ) + 0.5 * batch_focal_tversky(
+        output["fg"], fg, alpha=0.5, beta=0.5, gamma=1.0
+    )
     dist_probability = torch.sigmoid(output["dist"])
     dist_weight = 1.0 + 4.0 * fg
     dist_loss = (F.smooth_l1_loss(dist_probability, dist, reduction="none") * dist_weight).mean()
-    center_loss = F.binary_cross_entropy_with_logits(
-        output["center"],
-        center,
-        pos_weight=torch.tensor(20.0, device=output["center"].device),
+    probability = torch.sigmoid(output["center"]).clamp(1e-6, 1.0 - 1e-6)
+    positive = (center >= 0.85).float()
+    negative = 1.0 - positive
+    positive_loss = -((1.0 - probability) ** 2) * torch.log(probability) * positive
+    negative_loss = (
+        -((1.0 - center) ** 4) * (probability**2) * torch.log(1.0 - probability) * negative
     )
+    center_loss = ((positive_loss.sum() + negative_loss.sum()) / positive.sum().clamp(min=1.0)).clamp(max=1.0)
     boundary_loss = focal_bce(output["boundary"], boundary, alpha=0.8, gamma=2.0)
     total = fg_loss + 1.0 * dist_loss + 1.0 * center_loss + 0.5 * boundary_loss
     return total, {
