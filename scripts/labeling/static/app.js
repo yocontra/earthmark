@@ -506,11 +506,11 @@ function renderProgress() {
 
 function renderQueue() {
   if (!els.queueList) return;
-  const rows = state.tasks.filter((t) => taskStatus(t) === 'unreviewed');
+  const rows = state.tasks.filter((t) => taskStatus(t) === 'unreviewed' && !!t.lidar);
   els.queueCount.textContent = String(rows.length);
   els.queueHint.textContent = rows.length
-    ? 'Next unreviewed crop · ' + rows.length + ' left'
-    : 'All crops reviewed.';
+    ? 'Next unreviewed crop with both views · ' + rows.length + ' left'
+    : 'No unreviewed crops with both views.';
   els.queueList.replaceChildren();
   if (!rows.length) {
     els.queueList.append(el('div', 'list-empty', 'Nothing left to review.'));
@@ -537,7 +537,7 @@ function loadCropNextOpen() {
   const start = Math.max(0, tasks.findIndex((t) => t.crop === state.crop));
   for (let offset = 1; offset <= tasks.length; offset += 1) {
     const task = tasks[(start + offset) % tasks.length];
-    if (task.crop !== state.crop && taskStatus(task) === 'unreviewed') {
+    if (task.crop !== state.crop && taskStatus(task) === 'unreviewed' && !!task.lidar) {
       loadCrop(task.crop);
       return;
     }
@@ -551,7 +551,7 @@ function advanceToNextUnreviewed() {
   const start = Math.max(0, tasks.findIndex((t) => t.crop === state.crop));
   for (let offset = 1; offset <= tasks.length; offset += 1) {
     const task = tasks[(start + offset) % tasks.length];
-    if (task.crop !== state.crop && taskStatus(task) === 'unreviewed') {
+    if (task.crop !== state.crop && taskStatus(task) === 'unreviewed' && !!task.lidar) {
       loadCrop(task.crop);
       return;
     }
