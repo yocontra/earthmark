@@ -71,7 +71,7 @@ def evaluate_arizona_instance_cv(
     run_dir: Path,
     device: str | None = None,
     oracle: bool = False,
-    loo: bool = False,
+    loo: bool = True,
 ) -> dict[str, Any]:
     split_path = root / "data" / "frontier" / "raw" / "arizona" / "split.json"
     if not split_path.is_file():

@@ -563,9 +563,11 @@ def evaluate_cmd(
         required.append(run_dir / "localizer_arizona_instance_all" / "best.pt")
         split_path = root.resolve() / "data" / "frontier" / "raw" / "arizona" / "split.json"
         split = json.loads(split_path.read_text(encoding="utf-8"))
+        split_path = root.resolve() / "data" / "frontier" / "raw" / "arizona" / "split.json"
+        split = json.loads(split_path.read_text(encoding="utf-8"))
         required.extend(
-            run_dir / f"localizer_arizona_instance_fold{fold}" / "best.pt"
-            for fold in range(3)
+            run_dir / f"localizer_arizona_instance_loo_{crop}" / "best.pt"
+            for crop in split["all_crops"]
         )
     if "uk" in requested:
         required.append(run_dir / "localizer_uk" / "best.pt")
