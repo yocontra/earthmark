@@ -330,6 +330,7 @@ class LabelStore:
         self.config_path = self.root / "configs" / "regions" / "az_hires.yaml"
         self.gpkg_path = self.labels_dir / "human.gpkg"
         self.geojson_path = self.labels_dir / "human.geojson"
+        self.audit_path = self.root / "data_hires" / "audit" / "crop_audit.json"
         self._locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
         self._export_lock = threading.Lock()
@@ -541,9 +542,18 @@ class LabelStore:
             lidar_label = "Lidar terrain · registered 1 m"
         elif lidar_path is not None:
             lidar_label = "Lidar 1 m preview"
+        audit: dict[str, Any] = {"status": "unverified"}
+        if self.audit_path.is_file():
+            try:
+                payload = json.loads(self.audit_path.read_text(encoding="utf-8"))
+                if isinstance(payload, dict) and isinstance(payload.get(crop), dict):
+                    audit = {"status": "unverified", **payload[crop]}
+            except (OSError, json.JSONDecodeError):
+                pass
         return {
             "crop": crop,
             "half_m": meta.get("half_m"),
+            "audit": audit,
             "image": f"/images/{crop}.png",
             "lidar": f"/lidar/{crop}.png" if lidar_path is not None else "",
             "lidar_label": lidar_label,
