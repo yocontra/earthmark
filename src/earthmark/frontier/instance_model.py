@@ -98,7 +98,6 @@ class ConvNextInstanceUNet(nn.Module):
             nn.Conv2d(in_channels, out_channels, 3, padding=1),
             nn.GroupNorm(8, out_channels),
             nn.GELU(),
-            nn.Dropout2d(0.10),
             nn.Conv2d(out_channels, out_channels, 3, padding=1),
             nn.GELU(),
         )
