@@ -323,7 +323,6 @@ class LabelStore:
     def __init__(self, root: Path | str | None = None) -> None:
         self.root = Path(root).resolve() if root is not None else ROOT
         self.crops_dir = self.root / "data_hires" / "annotation_crops"
-        self.lidar_dir = self.root / "data_hires" / "lidar_crops"
         self.lidar_hi_dir = self.root / "data_hires" / "lidar_hi"
         self.lidar_registered_dir = self.root / "data_hires" / "lidar_registered"
         self.human_dir = self.root / "data_hires" / "human_labels"

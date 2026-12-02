@@ -2,9 +2,9 @@
 
 Run::
 
-    uv run python -m scripts.labeling.app --port 8766
+    uv run python -m scripts.labeling.app --port 8765
 
-Then open http://127.0.0.1:8766/.
+Then open http://127.0.0.1:8765/.
 """
 
 from __future__ import annotations
@@ -135,7 +135,7 @@ def export_geojson() -> FileResponse:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the Earthmark labeling harness")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args(argv)
     uvicorn.run(app, host=args.host, port=args.port)
     return 0

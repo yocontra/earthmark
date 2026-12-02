@@ -1,38 +1,95 @@
+"""Render aligned LiDAR previews from each annotation crop's terrain raster.
+
+Native ``lidar_hi`` previews are already registered. This script fills the
+remaining crops from ``derived/<crop>/hillshade_315.tif`` by cropping the DEM
+window to the annotation bounds. Crops with only a same-extent legacy preview
+are copied verbatim. Output: ``data_hires/lidar_registered/<crop>.png``.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
 from pathlib import Path
-import json, shutil, cv2, numpy as np, rasterio
+from typing import Final
+
+import cv2
+import numpy as np
+import rasterio
 from pyproj import Transformer
-ROOT = Path(__file__).resolve().parents[2]
-out = ROOT / 'data_hires' / 'lidar_registered'
-out.mkdir(exist_ok=True)
-tr=Transformer.from_crs('EPSG:4326','EPSG:26912',always_xy=True)
-count=0
-for meta_path in sorted((ROOT / 'data_hires' / 'annotation_crops').glob('*.json')):
-    crop=meta_path.stem; meta=json.loads(meta_path.read_text())
-    src_path = ROOT / 'data_hires' / 'derived' / crop / 'hillshade_315.tif'
-    if not src_path.is_file():
-        legacy_png = ROOT / 'data_hires' / 'lidar_crops' / f'{crop}.png'
-        legacy_meta = ROOT / 'data_hires' / 'lidar_crops' / f'{crop}.json'
-        if legacy_png.is_file() and legacy_meta.is_file():
-            old = json.loads(legacy_meta.read_text())
-            keys = ('west', 'south', 'east', 'north', 'half_m')
-            if all(old.get(k) == meta.get(k) for k in keys):
-                shutil.copy2(legacy_png, out / f'{crop}.png')
-                count += 1
-                print(crop, 'legacy same-extent', flush=True)
-        continue
-    west,south,east,north=meta['west'],meta['south'],meta['east'],meta['north']
-    xs,ys=tr.transform([west,east],[south,north])
-    left,right=min(xs),max(xs); bottom,top=min(ys),max(ys)
-    with rasterio.open(src_path) as src:
-        win=rasterio.windows.from_bounds(left,bottom,right,top,transform=src.transform)
-        win=win.round_offsets().round_lengths()
-        arr=src.read(1,window=win)
-        if arr.size==0: continue
-        lo,hi=np.percentile(arr[np.isfinite(arr)],[2,98]) if np.isfinite(arr).any() else (0,1)
-        if hi<=lo: hi=lo+1
-        img=np.clip((arr-lo)/(hi-lo)*255,0,255).astype(np.uint8)
-        img=cv2.resize(img,(1024,1024),interpolation=cv2.INTER_CUBIC)
-        cv2.imwrite(str(out/f'{crop}.png'),img)
-        count+=1
-        print(crop,src.shape,win,flush=True)
-print('wrote',count)
+from rasterio.windows import from_bounds
+
+ROOT: Final[Path] = Path(__file__).resolve().parents[2]
+OUT: Final[Path] = ROOT / "data_hires" / "lidar_registered"
+ANNOTATION_DIR: Final[Path] = ROOT / "data_hires" / "annotation_crops"
+DERIVED_DIR: Final[Path] = ROOT / "data_hires" / "derived"
+LEGACY_DIR: Final[Path] = ROOT / "data_hires" / "lidar_crops"
+SIZE: Final[int] = 1024
+EXTENT_KEYS: Final[tuple[str, ...]] = ("west", "south", "east", "north", "half_m")
+
+
+def _render_derived(
+    crop: str,
+    meta: dict[str, object],
+    transformer: Transformer,
+) -> np.ndarray | None:
+    source = DERIVED_DIR / crop / "hillshade_315.tif"
+    if not source.is_file():
+        return None
+    bounds = [float(meta[key]) for key in ("west", "south", "east", "north")]
+    xs, ys = transformer.transform([bounds[0], bounds[2]], [bounds[1], bounds[3]])
+    left, right = min(xs), max(xs)
+    bottom, top = min(ys), max(ys)
+    with rasterio.open(source) as dataset:
+        window = from_bounds(left, bottom, right, top, transform=dataset.transform)
+        window = window.round_offsets().round_lengths()
+        array = dataset.read(1, window=window)
+    if array.size == 0:
+        return None
+    finite = array[np.isfinite(array)]
+    if not finite.size:
+        return None
+    low, high = np.percentile(finite, [2.0, 98.0])
+    if high <= low:
+        high = low + 1.0
+    image = np.clip((array - low) / (high - low) * 255.0, 0.0, 255.0).astype(np.uint8)
+    return cv2.resize(image, (SIZE, SIZE), interpolation=cv2.INTER_CUBIC)
+
+
+def _legacy_same_extent(crop: str, meta: dict[str, object]) -> Path | None:
+    png = LEGACY_DIR / f"{crop}.png"
+    sidecar = LEGACY_DIR / f"{crop}.json"
+    if not png.is_file() or not sidecar.is_file():
+        return None
+    old = json.loads(sidecar.read_text(encoding="utf-8"))
+    if not isinstance(old, dict):
+        return None
+    if all(old.get(key) == meta.get(key) for key in EXTENT_KEYS):
+        return png
+    return None
+
+
+def main() -> int:
+    OUT.mkdir(parents=True, exist_ok=True)
+    transformer = Transformer.from_crs("EPSG:4326", "EPSG:26912", always_xy=True)
+    written = 0
+    for meta_path in sorted(ANNOTATION_DIR.glob("*.json")):
+        crop = meta_path.stem
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict):
+            continue
+        image = _render_derived(crop, meta, transformer)
+        if image is not None:
+            cv2.imwrite(str(OUT / f"{crop}.png"), image)
+            written += 1
+            continue
+        legacy = _legacy_same_extent(crop, meta)
+        if legacy is not None:
+            shutil.copy2(legacy, OUT / f"{crop}.png")
+            written += 1
+    print(f"wrote {written} registered LiDAR previews to {OUT}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
