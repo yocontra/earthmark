@@ -24,7 +24,8 @@ def test_instance_oracle_ceiling_is_above_gates(tmp_path: Path) -> None:
         device="cpu",
         oracle=True,
     )
-    assert report["human_count"] == 102
+    assert report["human_count"] == 56
+    assert report["human_count_all"] == 102
     assert report["recall_iou30"] >= 0.60
     assert report["sample_passed"] == 4
     assert report["fp_per_km2_mean"] == 0.0

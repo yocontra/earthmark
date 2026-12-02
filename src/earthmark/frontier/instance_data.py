@@ -36,6 +36,26 @@ INSTANCE_PATCH: Final[int] = 256
 INSTANCE_MARGIN_M: Final[float] = 28.0
 SAMPLE_PATH: Final[Path] = Path("data_hires/labels/sample_frozen.gpkg")
 HUMAN_PATH: Final[Path] = Path("data_hires/labels/human.gpkg")
+BOOTSTRAP_PATH: Final[Path] = Path("data_hires/labels/ai_bootstrap.gpkg")
+SAMPLE_CROPS: Final[frozenset[str]] = frozenset({"circlestone", "cane_spring", "queen_valley"})
+BOOTSTRAP_NEGATIVES: Final[tuple[str, ...]] = (
+    "besh_ba_gowah",
+    "elden_pueblo",
+    "flagstaff",
+    "gila_basin",
+    "homolovi",
+    "mercer",
+    "pueblo_grande",
+    "wupatki_pueblo",
+    "heldout_01",
+    "heldout_02",
+    "heldout_04",
+    "heldout_05",
+    "heldout_06",
+    "heldout_07",
+    "heldout_08",
+    "heldout_11",
+)
 
 
 def _targets(
@@ -105,14 +125,18 @@ def build_arizona_instance_tiles(
     root: Path,
     out_dir: Path,
     samples_dir: Path,
+    min_area_m2: float = 5.0,
 ) -> dict[str, Any]:
-    if not HUMAN_PATH.is_file():
+    if not (root / HUMAN_PATH).is_file():
         msg = f"Arizona labels missing: {HUMAN_PATH}"
         raise FileNotFoundError(msg)
     human = gpd.read_file(root / HUMAN_PATH, layer="features", engine="pyogrio")
+    all_crops = sorted(str(crop) for crop in human["crop"].unique())
+    human_area = human.to_crs(26912).area
+    human_filtered = human.loc[human_area >= float(min_area_m2)].copy()
     records: list[dict[str, Any]] = []
-    for crop, group in human.groupby("crop"):
-        crop_name = str(crop)
+    for crop_name in all_crops:
+        group = human_filtered[human_filtered["crop"].astype(str) == crop_name]
         meta = crop_meta(root, crop_name)
         if not meta:
             msg = f"annotation metadata missing for {crop_name}"
@@ -201,12 +225,100 @@ def build_arizona_instance_tiles(
     summary = {
         "protocol": "fixed-gsd-instance",
         "gsd_m": INSTANCE_GSD_M,
+        "min_area_m2": float(min_area_m2),
         "views": list(VIEW_NAMES),
         "tiles": records,
         "samples": samples,
     }
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     (out_dir.parent / "instance_manifest.json").write_text(
+        json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return summary
+
+
+def build_bootstrap_instance_tiles(
+    *,
+    root: Path,
+    out_dir: Path,
+    min_area_m2: float = 5.0,
+) -> dict[str, Any]:
+    """Build fixed-GSD instance tiles from AI-bootstrap and negative crops (zero human/sample leak)."""
+    human_path = root / HUMAN_PATH
+    bootstrap_path = root / BOOTSTRAP_PATH
+    if not human_path.is_file():
+        raise FileNotFoundError(human_path)
+    if not bootstrap_path.is_file():
+        raise FileNotFoundError(bootstrap_path)
+
+    human = gpd.read_file(human_path, layer="features", engine="pyogrio")
+    forbidden = set(SAMPLE_CROPS) | {str(crop) for crop in human["crop"].unique()}
+
+    bootstrap = gpd.read_file(bootstrap_path, layer="features", engine="pyogrio")
+    boot_crops = {str(crop) for crop in bootstrap["crop"].unique()} if len(bootstrap) else set()
+    overlap = sorted(boot_crops & forbidden)
+    if overlap:
+        msg = f"Bootstrap labels overlap forbidden human/sample crops: {overlap}"
+        raise ValueError(msg)
+
+    boot_area = bootstrap.to_crs(26912).area if len(bootstrap) else gpd.GeoSeries(dtype=float)
+    bootstrap_filtered = (
+        bootstrap.loc[boot_area >= float(min_area_m2)].copy() if len(bootstrap) else bootstrap
+    )
+    target_crops = sorted(
+        (boot_crops | {c for c in BOOTSTRAP_NEGATIVES if c not in forbidden})
+    )
+    records: list[dict[str, Any]] = []
+    for crop_name in target_crops:
+        if crop_name in forbidden:
+            continue
+        meta = crop_meta(root, crop_name)
+        if not meta:
+            continue
+        bounds = projected_bounds(meta)
+        width = max(bounds[2] - bounds[0], bounds[3] - bounds[1])
+        size = max(64, round(width / INSTANCE_GSD_M))
+        terrain, view_meta = build_crop_views(root, crop_name, out_px=size, fast=False)
+        views = np.concatenate(
+            [terrain[:6], build_naip_bands(root, crop_name, bounds, size=size)], axis=0
+        )
+        group = bootstrap_filtered[bootstrap_filtered["crop"].astype(str) == crop_name]
+        targets = _targets(
+            group.reset_index(drop=True),
+            size=size,
+            mask_for=lambda geometry, m=meta, n=size: geometry_mask(geometry, m, size=n),
+        )
+        out = out_dir / f"{crop_name}.npz"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            out,
+            views=views.astype(np.float32),
+            fg=targets["fg"],
+            dist=targets["dist"],
+            center=targets["center"],
+            boundary=targets["boundary"],
+            instance_ids=targets["instance_ids"],
+        )
+        records.append(
+            {
+                "crop": crop_name,
+                "path": str(out),
+                "shape": [size, size],
+                "mpp": round(width / size, 5),
+                "features": len(group),
+                "positive_px": int(targets["fg"].sum()),
+                "source": view_meta["source"],
+            }
+        )
+    summary = {
+        "protocol": "fixed-gsd-bootstrap",
+        "gsd_m": INSTANCE_GSD_M,
+        "min_area_m2": float(min_area_m2),
+        "forbidden_overlap": [],
+        "tiles": records,
+    }
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    (out_dir.parent / "bootstrap_manifest.json").write_text(
         json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     return summary
@@ -322,7 +434,7 @@ class InstancePatchDataset(Dataset[dict[str, torch.Tensor]]):
                 ids[:, ::-1],
             )
         angle = float(rng.uniform(-180.0, 180.0))
-        scale = float(rng.uniform(0.75, 1.35))
+        scale = float(rng.uniform(0.40, 1.30))
         rotation_center = (self.patch / 2.0 - 0.5, self.patch / 2.0 - 0.5)
         matrix = cv2.getRotationMatrix2D(rotation_center, angle, scale)
         warped_views = np.stack(

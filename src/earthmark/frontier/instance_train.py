@@ -20,6 +20,9 @@ from .instance_model import (
 )
 
 GRAD_ACCUM: Final[int] = 1
+INTERNAL_VAL_BOOTSTRAP: Final[frozenset[str]] = frozenset(
+    {"casa_grande", "lomaki", "wupatki_s2"}
+)
 
 
 def train_instance_localizer(
@@ -35,19 +38,39 @@ def train_instance_localizer(
     device: str | None = None,
     pretrained: bool = False,
     exclude: set[str] | None = None,
+    include_bootstrap: bool = False,
 ) -> dict[str, Any]:
     if domain != "arizona_instance":
         msg = f"unsupported instance domain {domain!r}"
         raise ValueError(msg)
     tile_dir = manifest.parent / "raw" / "arizona" / "instance_tiles"
-    blocked = set(exclude or ())
+    blocked = set(exclude or ()) | {"circlestone", "cane_spring", "queen_valley"}
     paths = [
         path for path in sorted(tile_dir.glob("*.npz")) if path.stem not in blocked
     ]
     if not paths:
         msg = f"no instance training tiles in {tile_dir}"
         raise FileNotFoundError(msg)
-    training_paths = paths
+    training_paths = list(paths)
+    val_paths = list(paths)
+    if include_bootstrap:
+        boot_dir = manifest.parent / "raw" / "arizona" / "bootstrap_tiles"
+        if not boot_dir.is_dir():
+            msg = f"bootstrap tiles missing: {boot_dir}"
+            raise FileNotFoundError(msg)
+        boot_train_paths = [
+            path
+            for path in sorted(boot_dir.glob("*.npz"))
+            if path.stem not in blocked and path.stem not in INTERNAL_VAL_BOOTSTRAP
+        ]
+        boot_val_paths = [
+            path
+            for path in sorted(boot_dir.glob("*.npz"))
+            if path.stem in INTERNAL_VAL_BOOTSTRAP and path.stem not in blocked
+        ]
+        training_paths.extend(boot_train_paths)
+        if boot_val_paths:
+            val_paths = boot_val_paths
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -55,7 +78,7 @@ def train_instance_localizer(
     dataset = InstancePatchDataset(training_paths, length=4096, seed=seed)
     loader = DataLoader(dataset, batch_size=batch, shuffle=True, num_workers=0)
     model = build_instance_localizer(pretrained=pretrained).to(dev)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-3)
     warmup = 30
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer,
@@ -139,7 +162,7 @@ def train_instance_localizer(
         },
         out_dir / "best.pt",
     )
-    thresholds = dict(DEFAULT_THRESHOLDS)
+    thresholds = select_instance_thresholds(model, val_paths, device=str(dev))
     (out_dir / "instance_thresholds.json").write_text(
         json.dumps(thresholds, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -149,7 +172,9 @@ def train_instance_localizer(
         "domain": domain,
         "device": str(dev),
         "steps": total_steps,
-        "tiles": len(paths),
+        "tiles": len(training_paths),
+        "human_tiles": len(paths),
+        "bootstrap_tiles": len(training_paths) - len(paths),
         "first_loss": history[0]["loss"] if history else float("nan"),
         "last_loss": last_loss,
 
@@ -172,8 +197,9 @@ def select_instance_thresholds(
     *,
     device: str | None = None,
 ) -> dict[str, float]:
-    """Choose decoder thresholds on training tiles only (never holdout)."""
-    from .instance_eval import _predict_maps, best_instance, decode_instances, load_instance_tile
+    """Choose decoder thresholds on human training tiles only (never holdout/samples)."""
+    from .evaluate_instance import greedy_match_instances
+    from .instance_eval import _predict_maps, decode_instances, load_instance_tile
 
     maps: list[tuple[dict[str, np.ndarray], list[np.ndarray]]] = []
     for path in tile_paths:
@@ -184,10 +210,10 @@ def select_instance_thresholds(
             ids == label for label in np.unique(ids) if int(label) > 0 and int((ids == label).sum()) > 0
         ]
         maps.append(({"fg": fg, "dist": dist, "center": center, "boundary": boundary}, references))
-    best = (-1.0, 0.0, dict(DEFAULT_THRESHOLDS))
-    for fg_threshold in (0.3, 0.4, 0.5):
-        for peak_threshold in (0.15, 0.2, 0.25, 0.3):
-            for min_distance in (1, 2, 3):
+    best = (-1.0, -1.0, dict(DEFAULT_THRESHOLDS))
+    for fg_threshold in (0.25, 0.35, 0.45, 0.55):
+        for peak_threshold in (0.15, 0.25, 0.35):
+            for min_distance in (3, 5):
                 tp = fp = fn = 0
                 for decoded, references in maps:
                     instances = decode_instances(
@@ -199,23 +225,17 @@ def select_instance_thresholds(
                         peak_threshold=peak_threshold,
                         min_distance=min_distance,
                     )
-                    hits = sum(
-                        1
-                        for reference in references
-                        if best_instance(reference, instances)[0] >= 0.30
+                    ref_ious, matched = greedy_match_instances(
+                        references, instances, iou_threshold=0.30
                     )
-                    matched = sum(
-                        1
-                        for instance in instances
-                        if any(best_instance(reference, [instance])[0] >= 0.30 for reference in references)
-                    )
+                    hits = sum(iou >= 0.30 for iou in ref_ious)
                     tp += hits
                     fn += len(references) - hits
-                    fp += len(instances) - matched
+                    fp += max(0, len(instances) - matched)
                 precision = tp / max(tp + fp, 1)
                 recall = tp / max(tp + fn, 1)
                 f1 = 2.0 * precision * recall / max(precision + recall, 1e-9)
-                candidate = (f1, precision, {"fg": fg_threshold, "peak": peak_threshold, "min_distance": float(min_distance)})
+                candidate = (f1, recall, {"fg": fg_threshold, "peak": peak_threshold, "min_distance": float(min_distance)})
                 if candidate[:2] > best[:2]:
                     best = candidate
     return best[2]

@@ -123,6 +123,22 @@ def dataset_az_instance_tiles(
     console.print(json.dumps(summary, indent=2, sort_keys=True))
 
 
+@dataset_app.command("az-bootstrap-tiles")
+def dataset_az_bootstrap_tiles(
+    root: Annotated[Path, typer.Option()] = Path(),
+    out: Annotated[Path, typer.Option()] = Path("data/frontier/raw/arizona/bootstrap_tiles"),
+) -> None:
+    """Build fixed-GSD instance targets from AI-bootstrap and negative Arizona crops."""
+    from .instance_data import build_bootstrap_instance_tiles
+
+    root = root.resolve()
+    summary = build_bootstrap_instance_tiles(
+        root=root,
+        out_dir=(root / out).resolve(),
+    )
+    console.print(json.dumps(summary, indent=2, sort_keys=True))
+
+
 @dataset_app.command("az-synthetic-instance")
 def dataset_az_synthetic_instance(
     root: Annotated[Path, typer.Option()] = Path(),
@@ -267,6 +283,7 @@ def train_instance_localizer_cmd(
     batch: Annotated[int, typer.Option()] = 2,
     device: Annotated[str | None, typer.Option()] = None,
     pretrained: Annotated[bool, typer.Option()] = False,
+    bootstrap: Annotated[bool, typer.Option()] = False,
     exclude: Annotated[str, typer.Option(help="comma-separated crop stems")] = "",
     output_name: Annotated[str, typer.Option()] = "localizer_arizona_instance",
 ) -> None:
@@ -283,6 +300,7 @@ def train_instance_localizer_cmd(
         device=device,
         pretrained=pretrained,
         exclude={item.strip() for item in exclude.split(",") if item.strip()},
+        include_bootstrap=bootstrap,
     )
     console.print(json.dumps({key: value for key, value in metrics.items() if key != "history"}, indent=2))
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Final
 
+import cv2
 import numpy as np
 import torch
 from scipy import ndimage as ndi
@@ -15,10 +16,10 @@ from .instance_data import INSTANCE_PATCH
 from .instance_model import load_instance_localizer
 
 STRIDE: Final[int] = 128
-MIN_INSTANCE_PX: Final[int] = 4
+MIN_INSTANCE_PX: Final[int] = 36
 
 
-def _predict_maps(
+def _predict_maps_single_scale(
     model: torch.nn.Module,
     views: np.ndarray,
     *,
@@ -68,6 +69,32 @@ def _predict_maps(
         accum[2, :height, :width],
         accum[3, :height, :width],
     )
+
+
+def _predict_maps(
+    model: torch.nn.Module,
+    views: np.ndarray,
+    *,
+    device: str | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    fine = _predict_maps_single_scale(model, views, device=device)
+    height, width = views.shape[1:]
+    if min(height, width) < 256:
+        return fine
+    half_h = max(64, round(height * 0.5))
+    half_w = max(64, round(width * 0.5))
+    coarse_views = np.stack(
+        [
+            cv2.resize(views[c], (half_w, half_h), interpolation=cv2.INTER_AREA)
+            for c in range(views.shape[0])
+        ],
+        axis=0,
+    )
+    coarse = _predict_maps_single_scale(model, coarse_views, device=device)
+    return tuple(
+        0.5 * f_map + 0.5 * cv2.resize(c_map, (width, height), interpolation=cv2.INTER_LINEAR)
+        for f_map, c_map in zip(fine, coarse, strict=True)
+    )  # type: ignore[return-value]
 
 
 def decode_instances(

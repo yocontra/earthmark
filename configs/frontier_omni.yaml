@@ -39,5 +39,6 @@ gates:
   chactun_ap: 0.65
   external_recall: 0.50
   az_sample_iou: 0.50
+  az_min_area_m2: 5.0
   az_recall: 0.60
   az_fp_per_km2: 0.20

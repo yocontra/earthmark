@@ -250,25 +250,40 @@ def build_naip_bands(
     )
     output = np.zeros((4, size, size), dtype=np.float32)
     if path is None:
-        return output
-    transform = rasterio.transform.from_bounds(*bounds, size, size)
-    with rasterio.open(path) as dataset:
-        for index in range(1, min(4, dataset.count) + 1):
-            reproject(
-                source=rasterio.band(dataset, index),
-                destination=output[index - 1],
-                dst_transform=transform,
-                dst_crs=TARGET_CRS,
-                resampling=Resampling.bilinear,
-                dst_nodata=np.nan,
-            )
-    valid = np.isfinite(output[0]) & (output[0] > 0)
-    if float(valid.mean()) < 0.95:
-        msg = f"NAIP coverage for {crop!r} is only {valid.mean():.3f} valid"
-        raise ValueError(msg)
-    if not valid.all():
-        nearest = ndi.distance_transform_edt(~valid, return_distances=False, return_indices=True)
-        output = output[:, nearest[0], nearest[1]]
+        png_path = root / "data_hires" / "annotation_crops" / f"{crop}.png"
+        if not png_path.is_file():
+            return output
+        bgr = cv2.imread(str(png_path), cv2.IMREAD_COLOR)
+        if bgr is None:
+            return output
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32)
+        if rgb.shape[:2] != (size, size):
+            interp = cv2.INTER_AREA if rgb.shape[0] >= size else cv2.INTER_LINEAR
+            rgb = cv2.resize(rgb, (size, size), interpolation=interp)
+        output[0] = rgb[:, :, 0]
+        output[1] = rgb[:, :, 1]
+        output[2] = rgb[:, :, 2]
+        output[3] = 0.299 * output[0] + 0.587 * output[1] + 0.114 * output[2]
+        valid = np.isfinite(output[0])
+    else:
+        transform = rasterio.transform.from_bounds(*bounds, size, size)
+        with rasterio.open(path) as dataset:
+            for index in range(1, min(4, dataset.count) + 1):
+                reproject(
+                    source=rasterio.band(dataset, index),
+                    destination=output[index - 1],
+                    dst_transform=transform,
+                    dst_crs=TARGET_CRS,
+                    resampling=Resampling.bilinear,
+                    dst_nodata=np.nan,
+                )
+        valid = np.isfinite(output[0]) & (output[0] > 0)
+        if float(valid.mean()) < 0.95:
+            msg = f"NAIP coverage for {crop!r} is only {valid.mean():.3f} valid"
+            raise ValueError(msg)
+        if not valid.all():
+            nearest = ndi.distance_transform_edt(~valid, return_distances=False, return_indices=True)
+            output = output[:, nearest[0], nearest[1]]
     for index in range(4):
         band = output[index]
         values = band[np.isfinite(band)]

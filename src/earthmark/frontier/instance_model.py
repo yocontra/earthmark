@@ -50,7 +50,7 @@ class ConvNextInstanceUNet(nn.Module):
                     stem.bias.copy_(conv.bias)
             self.encoder.stem_0 = stem
         for name, parameter in self.encoder.named_parameters():
-            if name.startswith(("stages_0", "stages_1")):
+            if name.startswith("stages_0"):
                 parameter.requires_grad_(False)
 
         self.terrain_stem1 = nn.Sequential(
@@ -98,6 +98,7 @@ class ConvNextInstanceUNet(nn.Module):
             nn.Conv2d(in_channels, out_channels, 3, padding=1),
             nn.GroupNorm(8, out_channels),
             nn.GELU(),
+            nn.Dropout2d(0.10),
             nn.Conv2d(out_channels, out_channels, 3, padding=1),
             nn.GELU(),
         )
@@ -172,14 +173,15 @@ def instance_loss(
     dist_probability = torch.sigmoid(output["dist"])
     dist_weight = 1.0 + 4.0 * fg
     dist_loss = (F.smooth_l1_loss(dist_probability, dist, reduction="none") * dist_weight).mean()
-    probability = torch.sigmoid(output["center"]).clamp(1e-6, 1.0 - 1e-6)
-    positive = (center >= 0.85).float()
-    negative = 1.0 - positive
-    positive_loss = -((1.0 - probability) ** 2) * torch.log(probability) * positive
-    negative_loss = (
-        -((1.0 - center) ** 4) * (probability**2) * torch.log(1.0 - probability) * negative
+    center_target = center.clamp(0.0, 1.0)
+    center_prob = torch.sigmoid(output["center"])
+    center_weight = 1.0 + 15.0 * center_target
+    center_bce = F.binary_cross_entropy_with_logits(
+        output["center"], center_target, reduction="none"
     )
-    center_loss = ((positive_loss.sum() + negative_loss.sum()) / positive.sum().clamp(min=1.0)).clamp(max=1.0)
+    center_loss = (center_bce * center_weight).mean() + 0.5 * (
+        ((center_prob - center_target) ** 2) * center_weight
+    ).mean()
     boundary_loss = focal_bce(output["boundary"], boundary, alpha=0.8, gamma=2.0)
     total = fg_loss + 1.0 * dist_loss + 1.0 * center_loss + 0.5 * boundary_loss
     return total, {

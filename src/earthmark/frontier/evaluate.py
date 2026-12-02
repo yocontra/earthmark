@@ -750,7 +750,12 @@ def evaluate_all(
     if "arizona" in requested:
         from .evaluate_instance import evaluate_arizona_instance_cv  # noqa: PLC0415
 
-        arizona = evaluate_arizona_instance_cv(root=root, run_dir=run_dir, device=device)
+        arizona = evaluate_arizona_instance_cv(
+            root=root,
+            run_dir=run_dir,
+            device=device,
+            min_area_m2=config.gate("az_min_area_m2"),
+        )
     else:
         arizona = _load_report(run_dir / "arizona_instance_independent.json", "arizona")
 

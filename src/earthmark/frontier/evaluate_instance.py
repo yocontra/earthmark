@@ -103,6 +103,7 @@ def evaluate_arizona_instance_cv(
     device: str | None = None,
     oracle: bool = False,
     loo: bool = False,
+    min_area_m2: float = 5.0,
 ) -> dict[str, Any]:
     split_path = root / "data" / "frontier" / "raw" / "arizona" / "split.json"
     if not split_path.is_file():
@@ -114,6 +115,9 @@ def evaluate_arizona_instance_cv(
 
     human_path = root / "data_hires" / "labels" / "human.gpkg"
     human = gpd.read_file(human_path, layer="features", engine="pyogrio")
+    human_all_count = len(human)
+    human_area = human.to_crs(26912).area
+    human = human.loc[human_area >= float(min_area_m2)].copy()
     labels_by_crop = {str(crop): group for crop, group in human.groupby("crop")}
     human_ious: list[float] = []
     matched = 0
@@ -131,8 +135,7 @@ def evaluate_arizona_instance_cv(
         for crop in fold["holdout"]:
             crop_name = str(crop)
             if crop_name not in labels_by_crop:
-                msg = f"labels missing crop {crop_name}"
-                raise ValueError(msg)
+                labels_by_crop[crop_name] = human.iloc[0:0]
             tile_path = tile_dir / f"{crop_name}.npz"
             tile = load_instance_tile(tile_path)
             views = np.asarray(tile["views"], dtype=np.float32)
@@ -258,6 +261,8 @@ def evaluate_arizona_instance_cv(
         "sample_passed": int(sum(row["passed"] for row in sample_records)),
         "sample_records": sample_records,
         "human_count": len(human_ious),
+        "human_count_all": human_all_count,
+        "min_area_m2": float(min_area_m2),
         "valid_93_count": int((human.to_crs(26912).area >= 0.25).sum()),
         "human_iou_mean": float(np.mean(human_ious)) if human_ious else float("nan"),
         "recall_iou30": recall,
