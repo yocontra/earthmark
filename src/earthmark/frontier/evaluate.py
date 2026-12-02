@@ -490,11 +490,12 @@ def _evaluate_npz_holdout(
         with np.load(path) as data:
             views = np.asarray(data["views"], dtype=np.float32)
             reference = np.asarray(data["mask"]) > 0.5
-        if views.shape[-1] != MODEL_SIZE:
-            views = resize_views(views, MODEL_SIZE)
+        eval_size = 256 if suite in {"uk", "ireland"} else MODEL_SIZE
+        if views.shape[-1] != eval_size:
+            views = resize_views(views, eval_size)
             reference = cv2.resize(
                 reference.astype(np.uint8),
-                (MODEL_SIZE, MODEL_SIZE),
+                (eval_size, eval_size),
                 interpolation=cv2.INTER_NEAREST,
             ) > 0
         probability = predict_probability(model, views, device=device, tta=True)
@@ -505,6 +506,7 @@ def _evaluate_npz_holdout(
         records.append(
             {
                 "tile_id": tile_id,
+                "eval_size": eval_size,
                 "recall": tp / max(tp + fn, 1.0),
                 "precision": tp / max(tp + fp, 1.0),
                 "predicted_fraction": float(predicted.mean()),

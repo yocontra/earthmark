@@ -143,5 +143,12 @@ All thresholds in `configs/frontier_omni.yaml` remain unchanged (`verify-no-huma
 - Arizona 102 (3-fold leave-crop-out, 10-ch terrain+NAIP `ConvNextInstanceUNet`): recall `0.0196` (< `0.60`), precision `0.0036` (< `0.41`), FP area `0.028 km²/km²` (<= `0.20`): fail.
 - Arizona frozen samples: `0/4` (< `4/4`): fail.
 - No-SAM proposal/probe confirmation: frozen DINOv2 probe (`heldout_03` `0/4`), Grounding DINO-tiny (`circlestone` box IoU `0.15`, whole-window boxes), Qwen3-VL-4B (wrong location, IoU `0.0`), and frozen SAM ViT-B encoder linear probe (`circlestone` ROC-AUC `0.429`). Under zero new human labels, ~8 leave-crop-out training sites, and no automatic SAM gating, no viable no-SAM proposal model passes the Arizona gates.
-- UK (`uk_28..39`, `runs/omni/v5/acceptance.json`): recall `0.0039`, precision `0.0012` (`predicted_fraction=0.003`): fail.
-- Ireland (`ie_08..11`): `null` / pending in `runs/omni/v5/acceptance.json`: fail.
+- UK (`uk_28..39`, native 256 inference, `runs/omni/v5/acceptance.json`): recall `0.4698` (< `0.50`), precision `0.0059` (< `0.10`), predicted fraction `0.2311` (> `0.10`): fail.
+- Ireland (`ie_08..11`, native 256 inference): recall `0.0` (< `0.40`), precision `0.0` (< `0.10`), predicted fraction `0.0096`: fail.
+
+### Release scope
+
+`runs/omni/v5/acceptance.json` is a scoped release candidate, not a passing
+frontier release: **4/12 gates pass**. Chactún and Micro-Jev are release-ready;
+Arizona, UK, and Ireland are documented experimental failures. Do not describe
+the detector as passing the independent evaluation or remove the failed gates.
