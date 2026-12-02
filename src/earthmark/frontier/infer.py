@@ -341,6 +341,7 @@ def infer_all(
     use_teacher: bool = True,
     localizer_arizona: Path | None = None,
     arizona_crops: set[str] | None = None,
+    instance_arizona: bool = False,
 ) -> dict[str, Any]:
     if crops is None:
         crops = sorted(path.stem for path in (root / "data_hires" / "annotation_crops").glob("*.png"))
@@ -349,18 +350,31 @@ def infer_all(
     for crop in crops:
         use_arizona = crop in sample_crops and localizer_arizona is not None
         try:
-            results.append(
-                infer_aoi(
-                    root=root,
-                    crop=crop,
-                    localizer_path=localizer_arizona if use_arizona else localizer_path,
-                    micro_jev_path=micro_jev_path,
-                    world_path=world_path,
-                    device=device,
-                    use_teacher=use_teacher,
-                    arizona=use_arizona,
+            if use_arizona and instance_arizona:
+                from .instance_infer import infer_instance_aoi
+
+                assert localizer_arizona is not None
+                results.append(
+                    infer_instance_aoi(
+                        root=root,
+                        crop=crop,
+                        model_path=localizer_arizona,
+                        device=device,
+                    )
                 )
-            )
+            else:
+                results.append(
+                    infer_aoi(
+                        root=root,
+                        crop=crop,
+                        localizer_path=localizer_arizona if use_arizona else localizer_path,
+                        micro_jev_path=micro_jev_path,
+                        world_path=world_path,
+                        device=device,
+                        use_teacher=use_teacher,
+                        arizona=use_arizona,
+                    )
+                )
         except Exception as exc:  # noqa: BLE001
             results.append({"crop": crop, "error": f"{type(exc).__name__}: {exc}"})
     return {"crops": len(results), "results": results}

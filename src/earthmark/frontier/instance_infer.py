@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -10,7 +11,7 @@ import numpy as np
 
 from .crops import build_crop_views, build_naip_bands, crop_meta, projected_bounds
 from .infer import write_predictions
-from .instance_eval import predict_instances
+from .instance_eval import _predict_maps, decode_instances
 from .instance_model import DEFAULT_THRESHOLDS, load_instance_localizer
 
 
@@ -21,6 +22,7 @@ def infer_instance_aoi(
     model_path: Path,
     device: str | None = None,
 ) -> dict[str, Any]:
+    """Run the 10-channel instance localizer on one crop and write UI proposals."""
     meta = crop_meta(root, crop)
     if not meta:
         msg = f"annotation metadata missing for {crop!r}"
@@ -31,18 +33,27 @@ def infer_instance_aoi(
     terrain, _ = build_crop_views(root, crop, out_px=size, fast=False)
     naip = build_naip_bands(root, crop, bounds, size=size)
     views = np.concatenate([terrain[:6], naip], axis=0)
+    thresholds = dict(DEFAULT_THRESHOLDS)
+    sibling = model_path.parent / "instance_thresholds.json"
+    if sibling.is_file():
+        thresholds.update(json.loads(sibling.read_text(encoding="utf-8")))
     model = load_instance_localizer(model_path, device=device)
-    masks = predict_instances(
-        model,
-        views,
-        device=device,
-        fg_threshold=DEFAULT_THRESHOLDS["fg"],
-        peak_threshold=DEFAULT_THRESHOLDS["peak"],
-        min_distance=int(DEFAULT_THRESHOLDS["min_distance"]),
+    fg, dist, center, boundary = _predict_maps(model, views, device=device)
+    masks = decode_instances(
+        fg,
+        dist,
+        center,
+        boundary,
+        fg_threshold=float(thresholds["fg"]),
+        peak_threshold=float(thresholds["peak"]),
+        min_distance=round(float(thresholds["min_distance"])),
     )
-    scale = 1024.0 / size
+    out_size = float(meta.get("size", [1024, 1024])[0])
+    scale = out_size / float(size)
     proposals: list[dict[str, Any]] = []
     for index, mask in enumerate(masks):
+        prob = float(fg[mask].mean()) if mask.any() else 0.0
+        score = round(prob, 4)
         contours, _ = cv2.findContours(
             mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
         )
@@ -62,7 +73,7 @@ def infer_instance_aoi(
                     "source": "frontier",
                     "name": f"{crop} frontier {len(proposals) + 1}",
                     "points": points,
-                    "score": round(min(0.99, 0.5 + area / 20000.0), 4),
+                    "score": score,
                     "area_px": round(area, 2),
                     "score_source": "instance_localizer",
                     "jev": {},
@@ -70,5 +81,20 @@ def infer_instance_aoi(
             )
     proposals.sort(key=lambda item: (-item["score"], -item["area_px"]))
     proposals = proposals[:50]
-    path = write_predictions(root=root, crop=crop, proposals=proposals)
-    return {"crop": crop, "proposals": len(proposals), "path": str(path)}
+    path = write_predictions(
+        root=root,
+        crop=crop,
+        proposals=proposals,
+        extra={
+            "model": str(model_path),
+            "detector": "instance_localizer",
+            "thresholds": thresholds,
+            "sam_used": False,
+        },
+    )
+    return {
+        "crop": crop,
+        "proposals": len(proposals),
+        "path": str(path),
+        "detector": "instance_localizer",
+    }

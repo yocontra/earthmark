@@ -606,20 +606,26 @@ def infer_cmd(
     """Write frontier proposals consumed by the labeling app."""
     from .infer import infer_all, infer_aoi
 
-    run_dir = _run_dir(root.resolve(), run_id)
+    resolved_root = root.resolve()
+    run_dir = _run_dir(resolved_root, run_id)
     localizer_path = run_dir / "localizer_terrain" / "best.pt"
     if not localizer_path.is_file():
         localizer_path = run_dir / "localizer" / "best.pt"
-    if not localizer_path.is_file():
-        console.print(f"[red]localizer missing: {localizer_path}[/red]")
-        raise typer.Exit(2)
     arizona_localizer = run_dir / "localizer_arizona_instance_all" / "best.pt"
     arizona_crops = {"circlestone", "cane_spring", "queen_valley"}
+    split_path = resolved_root / "data" / "frontier" / "raw" / "arizona" / "split.json"
+    if split_path.is_file():
+        split = json.loads(split_path.read_text(encoding="utf-8"))
+        for fold in split.get("folds", []):
+            arizona_crops.update(str(crop) for crop in fold.get("holdout", []))
     micro = run_dir / "micro_jev.bin"
     world = run_dir / "world_model" / "jepa_predictor.pt"
     if crops == "all":
+        if not localizer_path.is_file() and not arizona_localizer.is_file():
+            console.print(f"[red]localizer missing: {localizer_path}[/red]")
+            raise typer.Exit(2)
         result = infer_all(
-            root=root.resolve(),
+            root=resolved_root,
             localizer_path=localizer_path,
             micro_jev_path=micro if micro.is_file() else None,
             world_path=world if world.is_file() else None,
@@ -627,6 +633,7 @@ def infer_cmd(
             use_teacher=teacher,
             localizer_arizona=arizona_localizer if arizona_localizer.is_file() else None,
             arizona_crops=arizona_crops,
+            instance_arizona=arizona_localizer.is_file(),
         )
     else:
         target = crops or aoi
@@ -635,14 +642,17 @@ def infer_cmd(
             from .instance_infer import infer_instance_aoi
 
             result = infer_instance_aoi(
-                root=root.resolve(),
+                root=resolved_root,
                 crop=target,
                 model_path=arizona_localizer,
                 device=device,
             )
         else:
+            if not localizer_path.is_file():
+                console.print(f"[red]localizer missing: {localizer_path}[/red]")
+                raise typer.Exit(2)
             result = infer_aoi(
-                root=root.resolve(),
+                root=resolved_root,
                 crop=target,
                 localizer_path=localizer_path,
                 micro_jev_path=micro if micro.is_file() else None,

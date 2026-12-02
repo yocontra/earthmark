@@ -100,9 +100,11 @@ with cluster bootstrap CIs; a missing suite is reported as unavailable.
   Fold 0 holds out `heldout_03`, `kinishba`, `perry_mesa_s1`; fold 1
   `perry_mesa_s2/s3/s4`; fold 2 `pueblo_grande_s1`, `tuzigoot`, `wupatki_s4`.
   Every one of the 102 references is scored by a model that excluded its crop.
-- Arizona samples: `localizer_arizona_all` is trained on all nine human crops
+- Arizona samples: `localizer_arizona_instance_all` is trained on all nine human crops
   but none of `circlestone`, `cane_spring`, or `queen_valley`. Sample labels are
-  read only by the evaluator.
+  read only by the evaluator. `frontier infer` writes detector-only
+  `instance_localizer` proposals (`sam_used: false`) to
+  `data_hires/frontier/predictions/<crop>.json` for UI display.
 - UK: `uk_00`–`uk_27` train; `uk_28`–`uk_39` are held out.
 - Ireland: publicly available 1 m GSI tiles around SMR points; 256 m tiles at
   native 1 m, 70/30 tile-held-out split with at least four holdout tiles.
@@ -131,3 +133,15 @@ evaluation. The independent held-out run reports:
 The independent pipeline is functional and uses only detector proposals, but
 the detector does not pass the Arizona sample/recall, Codex, or external gates.
 No frontier claim is made.
+
+## v5 measured status
+
+All thresholds in `configs/frontier_omni.yaml` remain unchanged (`verify-no-human` passes with `human_rows == 0`, `runs/omni/v5/acceptance.json` reports `passed: false`, 4/12 gates pass):
+
+- Chactún: AP `0.7785` (>= `0.65`), IoU `0.6164` (>= `0.55`): pass.
+- Micro-Jev (`scope=external_public`): ECE `0.0277` (<= `0.03`), Brier `0.0777` (<= `0.10`): pass.
+- Arizona 102 (3-fold leave-crop-out, 10-ch terrain+NAIP `ConvNextInstanceUNet`): recall `0.0196` (< `0.60`), precision `0.0036` (< `0.41`), FP area `0.028 km²/km²` (<= `0.20`): fail.
+- Arizona frozen samples: `0/4` (< `4/4`): fail.
+- No-SAM proposal/probe confirmation: frozen DINOv2 probe (`heldout_03` `0/4`), Grounding DINO-tiny (`circlestone` box IoU `0.15`, whole-window boxes), Qwen3-VL-4B (wrong location, IoU `0.0`), and frozen SAM ViT-B encoder linear probe (`circlestone` ROC-AUC `0.429`). Under zero new human labels, ~8 leave-crop-out training sites, and no automatic SAM gating, no viable no-SAM proposal model passes the Arizona gates.
+- UK (`uk_28..39`, `runs/omni/v5/acceptance.json`): recall `0.0039`, precision `0.0012` (`predicted_fraction=0.003`): fail.
+- Ireland (`ie_08..11`): `null` / pending in `runs/omni/v5/acceptance.json`: fail.

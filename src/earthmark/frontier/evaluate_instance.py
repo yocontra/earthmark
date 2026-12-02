@@ -16,6 +16,7 @@ from .instance_eval import (
     center_distance_m,
     load_instance_tile,
     load_model,
+    mask_iou,
     predict_instances,
 )
 from .instance_model import DEFAULT_THRESHOLDS
@@ -64,6 +65,35 @@ def _oracle_instances(instance_ids: np.ndarray) -> list[np.ndarray]:
         for label in np.unique(instance_ids)
         if int(label) > 0 and int((instance_ids == label).sum()) > 0
     ]
+
+
+def greedy_match_instances(
+    references: list[np.ndarray],
+    instances: list[np.ndarray],
+    *,
+    iou_threshold: float = MATCH_IOU,
+) -> tuple[list[float], int]:
+    """Match predicted instances to reference masks 1-to-1 by highest IoU."""
+    ref_ious = [0.0] * len(references)
+    if not references or not instances:
+        return ref_ious, 0
+    pairs: list[tuple[float, int, int, int]] = []
+    pred_areas = [int(instance.sum()) for instance in instances]
+    for ref_idx, reference in enumerate(references):
+        for pred_idx, instance in enumerate(instances):
+            iou = mask_iou(reference, instance)
+            if iou >= iou_threshold:
+                pairs.append((iou, pred_areas[pred_idx], ref_idx, pred_idx))
+    pairs.sort(key=lambda item: (-item[0], -item[1], item[2], item[3]))
+    matched_refs: set[int] = set()
+    matched_preds: set[int] = set()
+    for iou, _, ref_idx, pred_idx in pairs:
+        if ref_idx in matched_refs or pred_idx in matched_preds:
+            continue
+        matched_refs.add(ref_idx)
+        matched_preds.add(pred_idx)
+        ref_ious[ref_idx] = iou
+    return ref_ious, len(matched_refs)
 
 
 def evaluate_arizona_instance_cv(
@@ -126,25 +156,20 @@ def evaluate_arizona_instance_cv(
                 geometry_mask(row.geometry, meta, size=size) > 0
                 for _, row in labels_by_crop[crop_name].iterrows()
             ]
-            reference_union = np.zeros_like(references[0], dtype=bool)
+            reference_union = np.zeros((size, size), dtype=bool)
             for reference in references:
                 reference_union |= reference
-                iou, _ = best_instance(reference, instances)
-                human_ious.append(iou)
-                fold_ious.append(iou)
-            available = set(range(len(references)))
-            for instance in sorted(instances, key=lambda value: -int(value.sum())):
-                predicted += 1
-                fold_predicted += 1
-                choices = [
-                    (best_instance(references[index], [instance])[0], index)
-                    for index in available
-                ]
-                best_iou, best_index = max(choices, default=(0.0, -1))
-                if best_iou >= MATCH_IOU:
-                    matched += 1
-                    fold_matched += 1
-                    available.discard(best_index)
+            crop_ious, crop_matched = greedy_match_instances(
+                references,
+                instances,
+                iou_threshold=MATCH_IOU,
+            )
+            human_ious.extend(crop_ious)
+            fold_ious.extend(crop_ious)
+            matched += crop_matched
+            fold_matched += crop_matched
+            predicted += len(instances)
+            fold_predicted += len(instances)
             predicted_union = np.zeros_like(reference_union, dtype=bool)
             for instance in instances:
                 predicted_union |= instance
@@ -177,7 +202,7 @@ def evaluate_arizona_instance_cv(
     if not oracle and not sample_model.is_file():
         raise FileNotFoundError(sample_model)
     sample_records: list[dict[str, Any]] = []
-    cached: dict[str, tuple[list[np.ndarray], float]] = {}
+    cached: dict[str, tuple[list[np.ndarray], float, int]] = {}
     for _, row in sample.iterrows():
         crop = str(row.get("site_id", row.get("feature_id", "")))
         meta = sample_meta.get(crop)
@@ -195,10 +220,10 @@ def evaluate_arizona_instance_cv(
                 meta["bounds"][2] - meta["bounds"][0],
                 meta["bounds"][3] - meta["bounds"][1],
             )
-            cached[crop] = (instances, float(width / views.shape[-1]))
-        instances, mpp = cached[crop]
+            size = int(views.shape[-1])
+            cached[crop] = (instances, float(width / size), size)
+        instances, mpp, size = cached[crop]
         bounds = tuple(float(value) for value in meta["bounds"])
-        size = load_instance_tile(Path(meta["path"]))["views"].shape[-1]
         reference = geometry_mask_bounds(row.geometry, bounds, size=size) > 0
         iou, best = best_instance(reference, instances)
         centre = center_distance_m(reference, best, mpp=mpp)
