@@ -1,5 +1,5 @@
 from pathlib import Path
-import json, cv2, numpy as np, rasterio
+import json, shutil, cv2, numpy as np, rasterio
 from pyproj import Transformer
 ROOT = Path(__file__).resolve().parents[2]
 out = ROOT / 'data_hires' / 'lidar_registered'
@@ -10,6 +10,15 @@ for meta_path in sorted((ROOT / 'data_hires' / 'annotation_crops').glob('*.json'
     crop=meta_path.stem; meta=json.loads(meta_path.read_text())
     src_path = ROOT / 'data_hires' / 'derived' / crop / 'hillshade_315.tif'
     if not src_path.is_file():
+        legacy_png = ROOT / 'data_hires' / 'lidar_crops' / f'{crop}.png'
+        legacy_meta = ROOT / 'data_hires' / 'lidar_crops' / f'{crop}.json'
+        if legacy_png.is_file() and legacy_meta.is_file():
+            old = json.loads(legacy_meta.read_text())
+            keys = ('west', 'south', 'east', 'north', 'half_m')
+            if all(old.get(k) == meta.get(k) for k in keys):
+                shutil.copy2(legacy_png, out / f'{crop}.png')
+                count += 1
+                print(crop, 'legacy same-extent', flush=True)
         continue
     west,south,east,north=meta['west'],meta['south'],meta['east'],meta['north']
     xs,ys=tr.transform([west,east],[south,north])
