@@ -9,11 +9,12 @@ import numpy as np
 import torch
 from scipy import ndimage as ndi
 from skimage.feature import peak_local_max
+from skimage.segmentation import watershed
 
 from .instance_data import INSTANCE_PATCH
 from .instance_model import load_instance_localizer
 
-STRIDE: Final[int] = 192
+STRIDE: Final[int] = 96
 MIN_INSTANCE_PX: Final[int] = 4
 
 
@@ -34,21 +35,28 @@ def _predict_maps(
     with torch.no_grad():
         for y in range(0, pad_h - INSTANCE_PATCH + 1, STRIDE):
             for x in range(0, pad_w - INSTANCE_PATCH + 1, STRIDE):
-                patch = canvas[:6, y : y + INSTANCE_PATCH, x : x + INSTANCE_PATCH]
+                patch = canvas[:10, y : y + INSTANCE_PATCH, x : x + INSTANCE_PATCH]
                 tensor = torch.from_numpy(patch[None]).to(device or "cpu")
+                rotated = torch.stack(
+                    [torch.rot90(tensor[0], turns, dims=(1, 2)) for turns in range(4)]
+                )
+                output = model(rotated)
                 maps = []
                 for turns in range(4):
-                    rotated = torch.rot90(tensor, turns, dims=(2, 3))
-                    output = model(rotated)
-                    fg = torch.sigmoid(output["fg"][0, 0]).cpu().numpy()
-                    dist = torch.sigmoid(output["dist"][0, 0]).cpu().numpy()
-                    center = torch.sigmoid(output["center"][0, 0]).cpu().numpy()
-                    boundary = torch.sigmoid(output["boundary"][0, 0]).cpu().numpy()
-                    fg = np.rot90(fg, -turns)
-                    dist = np.rot90(dist, -turns)
-                    center = np.rot90(center, -turns)
-                    boundary = np.rot90(boundary, -turns)
-                    maps.append(np.stack([fg, dist, center, boundary]))
+                    fg = torch.sigmoid(output["fg"][turns, 0]).cpu().numpy()
+                    dist = torch.sigmoid(output["dist"][turns, 0]).cpu().numpy()
+                    center = torch.sigmoid(output["center"][turns, 0]).cpu().numpy()
+                    boundary = torch.sigmoid(output["boundary"][turns, 0]).cpu().numpy()
+                    maps.append(
+                        np.stack(
+                            [
+                                np.rot90(fg, -turns),
+                                np.rot90(dist, -turns),
+                                np.rot90(center, -turns),
+                                np.rot90(boundary, -turns),
+                            ]
+                        )
+                    )
                 accum[:, y : y + INSTANCE_PATCH, x : x + INSTANCE_PATCH] += np.mean(maps, axis=0)
                 counts[y : y + INSTANCE_PATCH, x : x + INSTANCE_PATCH] += 1.0
     counts = np.maximum(counts, 1.0)
@@ -65,25 +73,36 @@ def decode_instances(
     fg: np.ndarray,
     dist: np.ndarray,
     center: np.ndarray,
+    boundary: np.ndarray,
     *,
     fg_threshold: float = 0.50,
     peak_threshold: float = 0.30,
     min_distance: int = 2,
 ) -> list[np.ndarray]:
-    seed = center
+    fg_mask = fg >= fg_threshold
+    seed = center * (0.5 + 0.5 * fg)
     coordinates = peak_local_max(
         seed,
-        min_distance=max(1, min_distance),
+        min_distance=max(2, min_distance),
         threshold_abs=peak_threshold,
+        labels=fg_mask.astype(np.int32),
         exclude_border=False,
     )
-    if len(coordinates) == 0:
-        return []
     markers = np.zeros(fg.shape, dtype=np.int32)
     for index, (row, column) in enumerate(coordinates, start=1):
         markers[row, column] = index
-    _, nearest = ndi.distance_transform_edt(markers == 0, return_indices=True)
-    labels = np.where(fg >= fg_threshold, markers[tuple(nearest)], 0)
+    components, count = ndi.label(fg_mask, structure=np.ones((3, 3), dtype=np.uint8))
+    next_id = len(coordinates) + 1
+    for component in range(1, count + 1):
+        region = components == component
+        if int(region.sum()) >= 25 and int(markers[region].max()) == 0:
+            ys, xs = np.where(region)
+            best = int(np.argmax(dist[ys, xs]))
+            markers[ys[best], xs[best]] = next_id
+            next_id += 1
+    if next_id == 1:
+        return []
+    labels = watershed(-(dist - 0.5 * boundary), markers=markers, mask=fg_mask)
     instances: list[np.ndarray] = []
     for label in range(1, int(labels.max()) + 1):
         mask = labels == label
@@ -102,11 +121,12 @@ def predict_instances(
     peak_threshold: float = 0.30,
     min_distance: int = 2,
 ) -> list[np.ndarray]:
-    fg, dist, center, _boundary = _predict_maps(model, views, device=device)
+    fg, dist, center, boundary = _predict_maps(model, views, device=device)
     return decode_instances(
         fg,
         dist,
         center,
+        boundary,
         fg_threshold=fg_threshold,
         peak_threshold=peak_threshold,
         min_distance=min_distance,

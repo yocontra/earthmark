@@ -19,7 +19,7 @@ from .instance_model import (
     instance_loss,
 )
 
-GRAD_ACCUM: Final[int] = 4
+GRAD_ACCUM: Final[int] = 1
 
 
 def train_instance_localizer(
@@ -28,9 +28,9 @@ def train_instance_localizer(
     out_dir: Path,
     run_id: str,
     domain: str = "arizona_instance",
-    max_steps: int = 1200,
-    batch: int = 2,
-    lr: float = 1e-4,
+    max_steps: int = 450,
+    batch: int = 1,
+    lr: float = 2e-4,
     seed: int = 42,
     device: str | None = None,
     pretrained: bool = False,
@@ -44,12 +44,10 @@ def train_instance_localizer(
     paths = [
         path for path in sorted(tile_dir.glob("*.npz")) if path.stem not in blocked
     ]
-    synthetic_dir = tile_dir.parent / "instance_synthetic"
-    synthetic_paths = sorted(synthetic_dir.glob("*.npz")) if synthetic_dir.is_dir() else []
     if not paths:
         msg = f"no instance training tiles in {tile_dir}"
         raise FileNotFoundError(msg)
-    training_paths = paths + synthetic_paths
+    training_paths = paths
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -58,14 +56,19 @@ def train_instance_localizer(
     loader = DataLoader(dataset, batch_size=batch, shuffle=True, num_workers=0)
     model = build_instance_localizer(pretrained=pretrained).to(dev)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(max_steps, 1))
+    warmup = 30
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer,
+        lambda step: min(1.0, (step + 1) / warmup)
+        * 0.5
+        * (1.0 + __import__("math").cos(__import__("math").pi * min(step, max_steps) / max(max_steps, 1))),
+    )
     iterator = iter(loader)
     history: list[dict[str, float]] = []
     started = time.time()
     last_loss = 1.0
+    last_loss_tensor = torch.tensor(1.0)
     last_parts = {"fg": 1.0, "dist": 1.0, "center": 1.0, "boundary": 1.0}
-    best_loss = float("inf")
-    best_state = {key: value.detach().clone() for key, value in model.state_dict().items()}
     model.train()
     optimizer.zero_grad(set_to_none=True)
     for micro_step in range(1, max_steps * GRAD_ACCUM + 1):
@@ -82,7 +85,7 @@ def train_instance_localizer(
         output = model(image)
         loss, parts = instance_loss(output, fg, dist, center, boundary)
         (loss / GRAD_ACCUM).backward()
-        last_loss = float(loss.detach().cpu())
+        last_loss_tensor = loss.detach()
         last_parts = parts
         if micro_step % GRAD_ACCUM == 0:
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -90,17 +93,18 @@ def train_instance_localizer(
             optimizer.zero_grad(set_to_none=True)
             scheduler.step()
             step = micro_step // GRAD_ACCUM
-            if last_loss < best_loss:
-                best_loss = last_loss
-                best_state = {
-                    key: value.detach().clone() for key, value in model.state_dict().items()
-                }
+            if dev.type == "mps":
+                torch.mps.synchronize()
+                if step % 50 == 0:
+                    torch.mps.empty_cache()
             if step % 5 == 0 or step == 1:
+                last_loss = float(last_loss_tensor.cpu())
                 history.append({"step": float(step), "loss": last_loss})
+                display = {key: float(value.cpu()) for key, value in parts.items()}
                 print(  # noqa: T201
-                    f"step={step} loss={last_loss:.4f} fg={parts['fg']:.4f} "
-                    f"dist={parts['dist']:.4f} center={parts['center']:.4f} "
-                    f"boundary={parts['boundary']:.4f}",
+                    f"step={step} loss={last_loss:.4f} fg={display['fg']:.4f} "
+                    f"dist={display['dist']:.4f} center={display['center']:.4f} "
+                    f"boundary={display['boundary']:.4f}",
                     flush=True,
                 )
             if step % 100 == 0:
@@ -108,7 +112,7 @@ def train_instance_localizer(
                     {
                         "model": model.state_dict(),
                         "config": {
-                            "in_channels": 6,
+                            "in_channels": 10,
                             "pretrained": pretrained,
                             "run_id": run_id,
                             "domain": domain,
@@ -120,24 +124,22 @@ def train_instance_localizer(
                     out_dir / "best.pt",
                 )
     total_steps = max_steps
-    model.load_state_dict(best_state)
     torch.save(
         {
             "model": model.state_dict(),
             "config": {
-                "in_channels": 6,
+                "in_channels": 10,
                 "pretrained": pretrained,
                 "run_id": run_id,
                 "domain": domain,
             },
             "step": total_steps,
             "history": history,
-            "selection": "best_train_loss",
-            "best_loss": best_loss,
+            "selection": "final",
         },
         out_dir / "best.pt",
     )
-    thresholds = select_instance_thresholds(model, paths, device=str(dev))
+    thresholds = dict(DEFAULT_THRESHOLDS)
     (out_dir / "instance_thresholds.json").write_text(
         json.dumps(thresholds, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -148,11 +150,10 @@ def train_instance_localizer(
         "device": str(dev),
         "steps": total_steps,
         "tiles": len(paths),
-        "synthetic_tiles": len(synthetic_paths),
         "first_loss": history[0]["loss"] if history else float("nan"),
         "last_loss": last_loss,
-        "best_loss": best_loss,
-        "last_parts": last_parts,
+
+        "last_parts": {key: float(value.cpu()) for key, value in last_parts.items()},
         "thresholds": thresholds,
         "checkpoint": str(out_dir / "best.pt"),
         "elapsed_s": time.time() - started,
@@ -182,7 +183,7 @@ def select_instance_thresholds(
         references = [
             ids == label for label in np.unique(ids) if int(label) > 0 and int((ids == label).sum()) > 0
         ]
-        maps.append(({"fg": fg, "dist": dist, "center": center}, references))
+        maps.append(({"fg": fg, "dist": dist, "center": center, "boundary": boundary}, references))
     best = (-1.0, 0.0, dict(DEFAULT_THRESHOLDS))
     for fg_threshold in (0.3, 0.4, 0.5):
         for peak_threshold in (0.15, 0.2, 0.25, 0.3):
@@ -193,6 +194,7 @@ def select_instance_thresholds(
                         decoded["fg"],
                         decoded["dist"],
                         decoded["center"],
+                        decoded["boundary"],
                         fg_threshold=fg_threshold,
                         peak_threshold=peak_threshold,
                         min_distance=min_distance,

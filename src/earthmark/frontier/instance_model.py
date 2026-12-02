@@ -8,13 +8,11 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .config import LOCALIZER_BANDS
-
-IN_CHANNELS: Final[int] = len(LOCALIZER_BANDS)
+IN_CHANNELS: Final[int] = 10
 DEFAULT_THRESHOLDS: Final[dict[str, float]] = {
-    "fg": 0.50,
-    "peak": 0.30,
-    "min_distance": 2.0,
+    "fg": 0.45,
+    "peak": 0.25,
+    "min_distance": 3.0,
 }
 
 
@@ -42,13 +40,31 @@ class ConvNextInstanceUNet(nn.Module):
                 bias=conv.bias is not None,
             )
             with torch.no_grad():
-                stem.weight.copy_(conv.weight.mean(dim=1, keepdim=True).repeat(1, in_channels, 1, 1))
+                terrain = conv.weight.mean(dim=1, keepdim=True).repeat(1, 6, 1, 1)
+                rgb = conv.weight[:, :3]
+                nir = conv.weight[:, 0:1]
+                stem.weight[:, :6].copy_(0.5 * terrain)
+                stem.weight[:, 6:9].copy_(0.5 * rgb)
+                stem.weight[:, 9:10].copy_(0.5 * nir)
                 if stem.bias is not None and conv.bias is not None:
                     stem.bias.copy_(conv.bias)
             self.encoder.stem_0 = stem
+        for name, parameter in self.encoder.named_parameters():
+            if name.startswith(("stages_0", "stages_1")):
+                parameter.requires_grad_(False)
 
-        self.stem1 = nn.Sequential(
-            nn.Conv2d(in_channels, 32, 3, padding=1),
+        self.terrain_stem1 = nn.Sequential(
+            nn.Conv2d(6, 24, 3, padding=1),
+            nn.GroupNorm(8, 24),
+            nn.GELU(),
+        )
+        self.naip_stem1 = nn.Sequential(
+            nn.Conv2d(4, 24, 3, padding=1),
+            nn.GroupNorm(8, 24),
+            nn.GELU(),
+        )
+        self.fuse_stem1 = nn.Sequential(
+            nn.Conv2d(48, 32, 1),
             nn.GroupNorm(8, 32),
             nn.GELU(),
         )
@@ -72,6 +88,7 @@ class ConvNextInstanceUNet(nn.Module):
         self.dist = nn.Conv2d(32, 1, 1)
         self.center = nn.Conv2d(32, 1, 1)
         self.boundary = nn.Conv2d(32, 1, 1)
+        nn.init.constant_(self.center.bias, -2.19)
 
     @staticmethod
     def _decoder(in_channels: int, out_channels: int) -> nn.Sequential:
@@ -84,7 +101,9 @@ class ConvNextInstanceUNet(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
-        stem1 = self.stem1(x)
+        terrain = self.terrain_stem1(x[:, :6].contiguous())
+        naip = self.naip_stem1(x[:, 6:10].contiguous())
+        stem1 = self.fuse_stem1(torch.cat([terrain, naip], dim=1))
         stem2 = self.stem2(stem1)
         features = self.encoder(x)
         out = self.reduce(features[-1])
@@ -149,15 +168,15 @@ def instance_loss(
     center_loss = F.binary_cross_entropy_with_logits(
         output["center"],
         center,
-        pos_weight=torch.tensor(50.0, device=output["center"].device),
+        pos_weight=torch.tensor(20.0, device=output["center"].device),
     )
     boundary_loss = focal_bce(output["boundary"], boundary, alpha=0.8, gamma=2.0)
-    total = fg_loss + 1.0 * dist_loss + 2.0 * center_loss + 0.5 * boundary_loss
+    total = fg_loss + 1.0 * dist_loss + 1.0 * center_loss + 0.5 * boundary_loss
     return total, {
-        "fg": float(fg_loss.detach().cpu()),
-        "dist": float(dist_loss.detach().cpu()),
-        "center": float(center_loss.detach().cpu()),
-        "boundary": float(boundary_loss.detach().cpu()),
+        "fg": fg_loss.detach(),
+        "dist": dist_loss.detach(),
+        "center": center_loss.detach(),
+        "boundary": boundary_loss.detach(),
     }
 
 

@@ -53,6 +53,10 @@ def _predict(
     )
 
 
+def _geometry_area(geometry: Any) -> float:
+    return float(geometry.area) if geometry.is_valid else float(geometry.buffer(0).area)
+
+
 def _oracle_instances(instance_ids: np.ndarray) -> list[np.ndarray]:
     return [
         instance_ids == label
@@ -67,7 +71,7 @@ def evaluate_arizona_instance_cv(
     run_dir: Path,
     device: str | None = None,
     oracle: bool = False,
-    loo: bool = True,
+    loo: bool = False,
 ) -> dict[str, Any]:
     split_path = root / "data" / "frontier" / "raw" / "arizona" / "split.json"
     if not split_path.is_file():
@@ -127,15 +131,19 @@ def evaluate_arizona_instance_cv(
                 iou, _ = best_instance(reference, instances)
                 human_ious.append(iou)
                 fold_ious.append(iou)
-            for instance in instances:
+            available = set(range(len(references)))
+            for instance in sorted(instances, key=lambda value: -int(value.sum())):
                 predicted += 1
                 fold_predicted += 1
-                if any(
-                    best_instance(reference, [instance])[0] >= MATCH_IOU
-                    for reference in references
-                ):
+                choices = [
+                    (best_instance(references[index], [instance])[0], index)
+                    for index in available
+                ]
+                best_iou, best_index = max(choices, default=(0.0, -1))
+                if best_iou >= MATCH_IOU:
                     matched += 1
                     fold_matched += 1
+                    available.discard(best_index)
             predicted_union = np.zeros_like(reference_union, dtype=bool)
             for instance in instances:
                 predicted_union |= instance
@@ -224,6 +232,7 @@ def evaluate_arizona_instance_cv(
         "sample_passed": int(sum(row["passed"] for row in sample_records)),
         "sample_records": sample_records,
         "human_count": len(human_ious),
+        "valid_93_count": int((human.to_crs(26912).area >= 0.25).sum()),
         "human_iou_mean": float(np.mean(human_ious)) if human_ious else float("nan"),
         "recall_iou30": recall,
         "precision_proxy": matched / max(predicted, 1),

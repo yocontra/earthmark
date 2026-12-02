@@ -258,8 +258,8 @@ def train_localizer_cmd(
 @frontier_app.command("train-instance-localizer")
 def train_instance_localizer_cmd(
     root: Annotated[Path, typer.Option()] = Path(),
-    run_id: Annotated[str, typer.Option()] = "v4",
-    max_steps: Annotated[int, typer.Option()] = 1200,
+    run_id: Annotated[str, typer.Option()] = "v5",
+    max_steps: Annotated[int, typer.Option()] = 450,
     batch: Annotated[int, typer.Option()] = 2,
     device: Annotated[str | None, typer.Option()] = None,
     pretrained: Annotated[bool, typer.Option()] = False,
@@ -564,8 +564,8 @@ def evaluate_cmd(
         split_path = root.resolve() / "data" / "frontier" / "raw" / "arizona" / "split.json"
         split = json.loads(split_path.read_text(encoding="utf-8"))
         required.extend(
-            run_dir / f"localizer_arizona_instance_loo_{crop}" / "best.pt"
-            for crop in split["all_crops"]
+            run_dir / f"localizer_arizona_instance_fold{fold}" / "best.pt"
+            for fold in range(3)
         )
     if "uk" in requested:
         required.append(run_dir / "localizer_uk" / "best.pt")
@@ -609,7 +609,7 @@ def infer_cmd(
     if not localizer_path.is_file():
         console.print(f"[red]localizer missing: {localizer_path}[/red]")
         raise typer.Exit(2)
-    arizona_localizer = run_dir / "localizer_arizona_all" / "best.pt"
+    arizona_localizer = run_dir / "localizer_arizona_instance_all" / "best.pt"
     arizona_crops = {"circlestone", "cane_spring", "queen_valley"}
     micro = run_dir / "micro_jev.bin"
     world = run_dir / "world_model" / "jepa_predictor.pt"
@@ -628,15 +628,23 @@ def infer_cmd(
         target = crops or aoi
         use_arizona = target in arizona_crops and arizona_localizer.is_file()
         if use_arizona:
-            localizer_path = arizona_localizer
-        result = infer_aoi(
-            root=root.resolve(),
-            crop=target,
-            localizer_path=localizer_path,
-            micro_jev_path=micro if micro.is_file() else None,
-            world_path=world if world.is_file() else None,
-            device=device,
-            use_teacher=teacher,
-            arizona=use_arizona,
-        )
+            from .instance_infer import infer_instance_aoi
+
+            result = infer_instance_aoi(
+                root=root.resolve(),
+                crop=target,
+                model_path=arizona_localizer,
+                device=device,
+            )
+        else:
+            result = infer_aoi(
+                root=root.resolve(),
+                crop=target,
+                localizer_path=localizer_path,
+                micro_jev_path=micro if micro.is_file() else None,
+                world_path=world if world.is_file() else None,
+                device=device,
+                use_teacher=teacher,
+                arizona=False,
+            )
     console.print(json.dumps(result, indent=2, sort_keys=True))

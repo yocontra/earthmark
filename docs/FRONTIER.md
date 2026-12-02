@@ -96,10 +96,10 @@ with cluster bootstrap CIs; a missing suite is reported as unavailable.
 
 ## Independent v4 protocol
 
-- Arizona: nine leave-one-crop-out models over the authorized human crops.
-  Each crop is scored only by the model trained without that crop, so every
-  one of the 102 references is out-of-fold. The earlier three-fold split is
-  retained as a development diagnostic, not as the final gate.
+- Arizona: three fixed leave-crop-out folds over the authorized human crops.
+  Fold 0 holds out `heldout_03`, `kinishba`, `perry_mesa_s1`; fold 1
+  `perry_mesa_s2/s3/s4`; fold 2 `pueblo_grande_s1`, `tuzigoot`, `wupatki_s4`.
+  Every one of the 102 references is scored by a model that excluded its crop.
 - Arizona samples: `localizer_arizona_all` is trained on all nine human crops
   but none of `circlestone`, `cane_spring`, or `queen_valley`. Sample labels are
   read only by the evaluator.

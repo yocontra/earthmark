@@ -23,6 +23,7 @@ from torch.utils.data import Dataset
 from .crops import (
     build_bounds_views,
     build_crop_views,
+    build_naip_bands,
     crop_meta,
     geometry_mask,
     geometry_mask_bounds,
@@ -31,7 +32,7 @@ from .crops import (
 from .views import VIEW_NAMES
 
 INSTANCE_GSD_M: Final[float] = 0.25
-INSTANCE_PATCH: Final[int] = 384
+INSTANCE_PATCH: Final[int] = 192
 INSTANCE_MARGIN_M: Final[float] = 28.0
 SAMPLE_PATH: Final[Path] = Path("data_hires/labels/sample_frozen.gpkg")
 HUMAN_PATH: Final[Path] = Path("data_hires/labels/human.gpkg")
@@ -49,7 +50,11 @@ def _targets(
     center = np.zeros((size, size), dtype=np.float32)
     instance_ids = np.zeros((size, size), dtype=np.int32)
     grid_y, grid_x = np.ogrid[:size, :size]
-    for index, row in frame.iterrows():
+    projected = frame.to_crs(26912) if frame.crs is not None and frame.crs.to_epsg() != 26912 else frame
+    ordered = frame.assign(_area=np.asarray(projected.area)).sort_values(
+        "_area", ascending=False
+    )
+    for index, row in ordered.iterrows():
         mask = mask_for(row.geometry)
         if not mask.any():
             continue
@@ -60,12 +65,17 @@ def _targets(
         peak = float(edt.max())
         if peak > 0:
             distance = np.maximum(distance, edt / peak)
-        center_y, center_x = ndi.center_of_mass(mask > 0)
+        ys, xs = np.where(mask > 0)
+        center_y, center_x = float(ys.mean()), float(xs.mean())
+        score = edt[ys, xs] - 0.01 * np.hypot(ys - center_y, xs - center_x)
+        peak_y, peak_x = int(ys[int(score.argmax())]), int(xs[int(score.argmax())])
+        sigma = float(np.clip(0.18 * np.sqrt(float(mask.sum())), 1.5, 8.0))
         gaussian = np.exp(
-            -((grid_y - center_y) ** 2 + (grid_x - center_x) ** 2) / (2.0 * 2.0**2)
+            -((grid_y - peak_y) ** 2 + (grid_x - peak_x) ** 2) / (2.0 * sigma * sigma)
         ).astype(np.float32)
         center = np.maximum(center, gaussian * (mask > 0))
-        edge = (mask > 0) & ~ndi.binary_erosion(mask > 0)
+        center[peak_y, peak_x] = 1.0
+        edge = (mask > 0) & ~ndi.binary_erosion(mask > 0, iterations=2)
         boundary[edge] = 1
     return {
         "views": np.empty((0, size, size), dtype=np.float32),
@@ -110,7 +120,10 @@ def build_arizona_instance_tiles(
         bounds = projected_bounds(meta)
         width = max(bounds[2] - bounds[0], bounds[3] - bounds[1])
         size = max(64, round(width / INSTANCE_GSD_M))
-        views, view_meta = build_crop_views(root, crop_name, out_px=size, fast=False)
+        terrain, view_meta = build_crop_views(root, crop_name, out_px=size, fast=False)
+        views = np.concatenate(
+            [terrain[:6], build_naip_bands(root, crop_name, bounds, size=size)], axis=0
+        )
         targets = _targets(
             group.reset_index(drop=True),
             size=size,
@@ -149,8 +162,11 @@ def build_arizona_instance_tiles(
             bounds = _sample_bounds(projected_group)
             width = max(bounds[2] - bounds[0], bounds[3] - bounds[1])
             size = max(64, round(width / INSTANCE_GSD_M))
-            views, view_meta = build_bounds_views(
+            terrain, view_meta = build_bounds_views(
                 root, crop_name, bounds, out_px=size, fast=False
+            )
+            views = np.concatenate(
+                [terrain[:6], build_naip_bands(root, crop_name, bounds, size=size)], axis=0
             )
             targets = _targets(
                 group.reset_index(drop=True),
@@ -219,21 +235,30 @@ class InstancePatchDataset(Dataset[dict[str, torch.Tensor]]):
         self.patch = patch
         self.length = length
         self.seed = seed
+        self.instances: list[tuple[int, int]] = []
+        for tile_index, tile in enumerate(self.tiles):
+            labels = np.unique(tile["instance_ids"])
+            self.instances.extend(
+                (tile_index, int(label)) for label in labels if int(label) > 0
+            )
 
     def __len__(self) -> int:
         return self.length
 
-    def _patch(self, tile: dict[str, np.ndarray], rng: np.random.Generator) -> tuple[Any, ...]:
+    def _patch(
+        self,
+        tile: dict[str, np.ndarray],
+        rng: np.random.Generator,
+        *,
+        label: int | None = None,
+    ) -> tuple[Any, ...]:
         views = tile["views"]
         height, width = views.shape[1:]
-        labels = np.unique(tile["instance_ids"])
-        labels = labels[labels > 0]
-        if len(labels) and rng.random() < 0.5:
-            label = labels[int(rng.integers(len(labels)))]
+        if label is not None:
             ys, xs = np.where(tile["instance_ids"] == label)
             center_y = int(round(float(ys.mean())))
             center_x = int(round(float(xs.mean())))
-            jitter = max(1, self.patch // 16)
+            jitter = 32
             center_y += int(rng.integers(-jitter, jitter + 1))
             center_x += int(rng.integers(-jitter, jitter + 1))
         else:
@@ -275,8 +300,13 @@ class InstancePatchDataset(Dataset[dict[str, torch.Tensor]]):
 
     def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
         rng = np.random.default_rng(self.seed + index)
-        tile = self.tiles[int(rng.integers(len(self.tiles)))]
-        views, fg, dist, center, boundary, ids = self._patch(tile, rng)
+        if self.instances and rng.random() < 0.65:
+            tile_index, label = self.instances[int(rng.integers(len(self.instances)))]
+            tile = self.tiles[tile_index]
+            views, fg, dist, center, boundary, ids = self._patch(tile, rng, label=label)
+        else:
+            tile = self.tiles[int(rng.integers(len(self.tiles)))]
+            views, fg, dist, center, boundary, ids = self._patch(tile, rng)
         views = views.astype(np.float32)
         fg = fg.astype(np.float32)
         dist = dist.astype(np.float32)
@@ -302,26 +332,44 @@ class InstancePatchDataset(Dataset[dict[str, torch.Tensor]]):
                     matrix,
                     (self.patch, self.patch),
                     flags=cv2.INTER_LINEAR,
-                    borderMode=cv2.BORDER_CONSTANT,
-                    borderValue=0,
+                    borderMode=cv2.BORDER_REFLECT_101,
                 )
                 for band in views
             ]
         )
-        warped_masks = [
-            cv2.warpAffine(
-                array,
-                matrix,
-                (self.patch, self.patch),
-                flags=cv2.INTER_NEAREST,
-                borderMode=cv2.BORDER_CONSTANT,
-                borderValue=0,
+        warped_masks = []
+        for key, array in zip(
+            ("fg", "dist", "center", "boundary", "ids"),
+            (fg, dist, center, boundary, ids),
+            strict=True,
+        ):
+            interpolation = cv2.INTER_LINEAR if key in {"dist", "center"} else cv2.INTER_NEAREST
+            warped_masks.append(
+                cv2.warpAffine(
+                    array,
+                    matrix,
+                    (self.patch, self.patch),
+                    flags=interpolation,
+                    borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=0,
+                )
             )
-            for array in (fg, dist, center, boundary, ids)
-        ]
         fg, dist, center, boundary, ids = warped_masks
+        if rng.random() < 0.10:
+            warped_views[0:6] = 0.0
+        elif rng.random() < 0.25:
+            for band in range(6):
+                warped_views[band] = cv2.GaussianBlur(
+                    warped_views[band], (0, 0), 2.0
+                )
+        if rng.random() < 0.20:
+            warped_views[6:10] = 0.0
+        else:
+            gain = float(rng.uniform(0.85, 1.15))
+            offset = float(rng.uniform(-0.08, 0.08))
+            warped_views[6:10] = np.clip(warped_views[6:10] * gain + offset, 0.0, 1.0)
         return {
-            "image": torch.from_numpy(warped_views[:6].astype(np.float32)),
+            "image": torch.from_numpy(warped_views[:10].astype(np.float32)),
             "fg": torch.from_numpy(fg[None]),
             "dist": torch.from_numpy(dist[None]),
             "center": torch.from_numpy(center[None]),

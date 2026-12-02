@@ -15,8 +15,10 @@ from typing import Any, Final
 import cv2
 import numpy as np
 import rasterio
+from scipy import ndimage as ndi
 from pyproj import Transformer
 from rasterio.features import rasterize
+from rasterio.warp import Resampling, reproject
 from rasterio.windows import from_bounds
 from shapely.ops import transform as transform_geometry
 
@@ -223,3 +225,56 @@ def build_crop_views(
         return _from_image(root, image, crop, out_px, fast=fast)
     msg = f"no annotation-aligned terrain for {crop!r}"
     raise FileNotFoundError(msg)
+
+
+def build_naip_bands(
+    root: Path,
+    crop: str,
+    bounds: tuple[float, float, float, float],
+    *,
+    size: int,
+) -> np.ndarray:
+    """Warp the public 4-band NAIP crop onto the metric terrain grid."""
+    base = root / "data_hires" / "sat_hi" / "naip" / crop
+    path = next(
+        (
+            candidate
+            for candidate in (
+                base / "native_full_utm12.tif",
+                base / "native_utm12.tif",
+                base / "native.tif",
+            )
+            if candidate.is_file()
+        ),
+        None,
+    )
+    output = np.zeros((4, size, size), dtype=np.float32)
+    if path is None:
+        return output
+    transform = rasterio.transform.from_bounds(*bounds, size, size)
+    with rasterio.open(path) as dataset:
+        for index in range(1, min(4, dataset.count) + 1):
+            reproject(
+                source=rasterio.band(dataset, index),
+                destination=output[index - 1],
+                dst_transform=transform,
+                dst_crs=TARGET_CRS,
+                resampling=Resampling.bilinear,
+                dst_nodata=np.nan,
+            )
+    valid = np.isfinite(output[0]) & (output[0] > 0)
+    if float(valid.mean()) < 0.95:
+        msg = f"NAIP coverage for {crop!r} is only {valid.mean():.3f} valid"
+        raise ValueError(msg)
+    if not valid.all():
+        nearest = ndi.distance_transform_edt(~valid, return_distances=False, return_indices=True)
+        output = output[:, nearest[0], nearest[1]]
+    for index in range(4):
+        band = output[index]
+        values = band[np.isfinite(band)]
+        if values.size:
+            low, high = np.percentile(values, [2.0, 98.0])
+            output[index] = np.clip((band - low) / max(float(high - low), 1e-6), 0.0, 1.0)
+        else:
+            output[index] = 0.0
+    return np.nan_to_num(output, nan=0.0, posinf=1.0, neginf=0.0)

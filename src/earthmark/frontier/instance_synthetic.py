@@ -140,6 +140,7 @@ def build_synthetic_instance_tiles(
         dem, resolution = result
         target_size = int(round(SYNTHETIC_SOURCE_M / INSTANCE_GSD_M))
         dem = cv2.resize(dem, (target_size, target_size), interpolation=cv2.INTER_CUBIC)
+        naip = np.zeros((4, target_size, target_size), dtype=np.float32)
         masks = _rooms(rng, target_size)
         # Draw walls into a copy used for views, then rebuild views from the
         # modified DEM so the synthetic structure appears in every channel.
@@ -148,6 +149,7 @@ def build_synthetic_instance_tiles(
             edge = (mask > 0) & ~ndi.binary_erosion(mask > 0)
             walled[edge] += float(rng.uniform(0.35, 0.9))
         view = derive_views(walled, INSTANCE_GSD_M, fast=False)
+        view = np.concatenate([view[:6], naip], axis=0)
         targets = _targets(masks)
         out = out_dir / f"synthetic_{index:03d}.npz"
         np.savez_compressed(
