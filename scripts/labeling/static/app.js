@@ -17,6 +17,11 @@ const els = {
   pickerList: document.getElementById('pickerList'),
   cropSearch: document.getElementById('cropSearch'),
   cropFilters: document.getElementById('cropFilters'),
+  queueCount: document.getElementById('queueCount'),
+  queueList: document.getElementById('queueList'),
+  queueHint: document.getElementById('queueHint'),
+  queueNext: document.getElementById('queueNext'),
+  resetLabels: document.getElementById('resetLabels'),
   progress: document.getElementById('progress'),
   saveState: document.getElementById('saveState'),
   saveText: document.getElementById('saveText'),
@@ -72,6 +77,8 @@ const state = {
   dirty: false,
   rev: 0,
   loadToken: 0,
+  focusCrop: null,
+  advanceOnSave: false,
 };
 
 let ctx = els.view.getContext('2d');
@@ -268,6 +275,10 @@ async function flushSave() {
         state.dirty = false;
         clearDraft(crop);
         setSaveState('saved');
+        if (state.advanceOnSave && state.human.reviewed) {
+          state.advanceOnSave = false;
+          advanceToNextUnreviewed();
+        }
       }
     } else {
       clearDraft(crop);
@@ -345,6 +356,7 @@ async function loadCrop(crop) {
   state.sel = { kind: null, index: -1 };
   state.past = [];
   state.future = [];
+  state.focusCrop = null;
   setStageLoading(true);
 
   let task;
@@ -378,8 +390,16 @@ async function loadCrop(crop) {
   syncNotesField();
   refreshAll();
   fitView();
+  focusOnSite(true);
   requestDraw();
   syncLoading();
+  window.setTimeout(() => {
+    if (state.crop === crop) {
+      focusOnSite(true);
+      requestDraw();
+      syncLoading();
+    }
+  }, 120);
 
   if (state.dirty) {
     setSaveState('saving');
@@ -417,6 +437,16 @@ function loadCropImages(task) {
   }
   state.images = { sat, lidar };
   state.imageCache.set(task.crop, state.images);
+  // A cached image can finish before state.images is assigned; draw again now.
+  if (sat && sat.complete) requestDraw();
+  const ensureDraw = () => {
+    if (!sat || !sat.complete) {
+      window.setTimeout(ensureDraw, 50);
+      return;
+    }
+    requestDraw();
+  };
+  window.setTimeout(ensureDraw, 0);
   if (state.imageCache.size > 8) {
     const oldest = state.imageCache.keys().next().value;
     if (oldest !== task.crop) state.imageCache.delete(oldest);
@@ -462,6 +492,7 @@ function renderPickerChrome() {
     els.pickerGlyph.classList.toggle('done', done);
   }
   renderProgress();
+  renderQueue();
   renderPickerList();
 }
 
@@ -471,6 +502,104 @@ function renderProgress() {
   els.progress.innerHTML = '';
   const b = el('b', null, String(done));
   els.progress.append('✓ ', b, ' / ' + total + ' reviewed');
+}
+
+function renderQueue() {
+  if (!els.queueList) return;
+  const rows = state.tasks.filter((t) => taskStatus(t) === 'unreviewed');
+  els.queueCount.textContent = String(rows.length);
+  els.queueHint.textContent = rows.length
+    ? 'Next unreviewed crop · ' + rows.length + ' left'
+    : 'All crops reviewed.';
+  els.queueList.replaceChildren();
+  if (!rows.length) {
+    els.queueList.append(el('div', 'list-empty', 'Nothing left to review.'));
+    return;
+  }
+  for (const task of rows) {
+    const row = el('button', 'crop-row');
+    row.type = 'button';
+    row.dataset.crop = task.crop;
+    if (task.crop === state.crop) row.classList.add('is-current');
+    const glyph = el('span', 'glyph', task.crop === state.crop ? '▸' : '•');
+    const name = el('span', 'crop-name', task.crop);
+    const shapes = (task.human && task.human.polygons ? task.human.polygons.length : 0)
+      + (task.human && task.human.lines ? task.human.lines.length : 0);
+    const meta = el('span', 'crop-meta', shapes ? shapes + ' shape' + (shapes === 1 ? '' : 's') : 'open');
+    row.append(glyph, name, meta);
+    els.queueList.append(row);
+  }
+}
+
+function loadCropNextOpen() {
+  const tasks = state.tasks;
+  if (!tasks.length) return;
+  const start = Math.max(0, tasks.findIndex((t) => t.crop === state.crop));
+  for (let offset = 1; offset <= tasks.length; offset += 1) {
+    const task = tasks[(start + offset) % tasks.length];
+    if (task.crop !== state.crop && taskStatus(task) === 'unreviewed') {
+      loadCrop(task.crop);
+      return;
+    }
+  }
+  toast('All crops reviewed');
+}
+
+function advanceToNextUnreviewed() {
+  const tasks = state.tasks;
+  if (!tasks.length) return;
+  const start = Math.max(0, tasks.findIndex((t) => t.crop === state.crop));
+  for (let offset = 1; offset <= tasks.length; offset += 1) {
+    const task = tasks[(start + offset) % tasks.length];
+    if (task.crop !== state.crop && taskStatus(task) === 'unreviewed') {
+      loadCrop(task.crop);
+      return;
+    }
+  }
+  toast('All crops reviewed');
+}
+
+function siteFocus() {
+  const points = [];
+  if (state.human) {
+    for (const ring of state.human.polygons || []) for (const p of ring) points.push(p);
+    for (const line of state.human.lines || []) for (const p of line) points.push(p);
+  }
+  if (!points.length && state.task) {
+    for (const item of visibleAI()) {
+      for (const p of item.item.points || []) points.push(p);
+    }
+  }
+  if (!points.length) return null;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const p of points) {
+    if (!Array.isArray(p) || p.length < 2) continue;
+    const x = Number(p[0]), y = Number(p[1]);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+  }
+  if (!Number.isFinite(minX)) return null;
+  return {
+    x: (minX + maxX) / 2,
+    y: (minY + maxY) / 2,
+    span: Math.max(240, Math.min(SIZE, Math.max(maxX - minX, maxY - minY) + 120)),
+  };
+}
+
+function focusOnSite(force = false) {
+  if (!force && state.focusCrop === state.crop) return;
+  const focus = siteFocus() || { x: SIZE / 2, y: SIZE / 2, span: SIZE };
+  const w = els.view.clientWidth || 1;
+  const h = els.view.clientHeight || 1;
+  const scale = Math.min(w, h) / (focus.span * 1.04);
+  state.view.fit = scale;
+  state.view.scale = scale;
+  state.view.tx = w / 2 - focus.x * scale;
+  state.view.ty = h / 2 - focus.y * scale;
+  state.focusCrop = state.crop;
+  updateZoomLabel();
+  requestDraw();
 }
 
 function filteredTasks() {
@@ -788,8 +917,11 @@ function deleteSelection() {
 }
 
 function toggleReviewed() {
-  state.human.reviewed = !state.human.reviewed;
+  const becameReviewed = !state.human.reviewed;
+  state.human.reviewed = becameReviewed;
+  if (becameReviewed) state.advanceOnSave = true;
   afterEdit(false);
+  if (becameReviewed) flushSave();
 }
 
 /* ---------------- AI actions ---------------- */
@@ -1525,6 +1657,32 @@ function wire() {
       loadCrop(crop);
     }
   });
+  els.queueList.addEventListener('click', (evt) => {
+    const row = evt.target.closest('.crop-row');
+    if (!row) return;
+    const crop = row.dataset.crop;
+    if (crop !== state.crop) {
+      flushSave();
+      loadCrop(crop);
+    }
+  });
+  els.queueNext.addEventListener('click', () => {
+    if (state.dirty) flushSave().then(() => loadCropNextOpen());
+    else loadCropNextOpen();
+  });
+  els.resetLabels.addEventListener('click', async () => {
+    if (!window.confirm('Reset all labeler labels? A backup is saved first.')) return;
+    try {
+      const res = await fetch('/api/reset-labels', { method: 'POST', headers: { Accept: 'application/json' } });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      for (const key of Object.keys(localStorage)) {
+        if (key.startsWith(DRAFT_PREFIX)) localStorage.removeItem(key);
+      }
+      window.location.reload();
+    } catch (err) {
+      toast('Reset failed');
+    }
+  });
   document.addEventListener('click', () => closePicker());
 
   // Navigation and save
@@ -1647,6 +1805,14 @@ async function boot() {
   resizeCanvas();
   wire();
   setTool('select');
+  if (new URLSearchParams(window.location.search).get('reset') === '1') {
+    try {
+      for (const key of Object.keys(localStorage)) {
+        if (key.startsWith(DRAFT_PREFIX)) localStorage.removeItem(key);
+      }
+      history.replaceState(null, '', window.location.pathname);
+    } catch (err) { /* localStorage unavailable */ }
+  }
 
   let tasks;
   try {

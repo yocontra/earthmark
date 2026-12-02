@@ -102,7 +102,7 @@ def image(crop: str) -> FileResponse:
         path = get_store().image_path(crop)
     except CropNotFoundError as exc:
         raise _not_found(crop) from exc
-    return FileResponse(path, media_type="image/png")
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/lidar/{crop}.png")
@@ -111,7 +111,12 @@ def lidar(crop: str) -> FileResponse:
         path = get_store().image_path(crop, lidar=True)
     except CropNotFoundError as exc:
         raise _not_found(crop) from exc
-    return FileResponse(path, media_type="image/png")
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/reset-labels")
+def reset_labels() -> dict[str, Any]:
+    return get_store().reset_labels()
 
 
 @app.get("/api/export.geojson")

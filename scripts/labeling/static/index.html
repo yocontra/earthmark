@@ -83,6 +83,17 @@
       </label>
     </section>
 
+    <section class="panel queue-panel">
+      <div class="panel-head">
+        <h2>To do <span class="count" id="queueCount">0</span></h2>
+        <div class="mini-actions">
+          <button class="mini" type="button" id="queueNext">Next</button>
+        </div>
+      </div>
+      <p class="hint" id="queueHint">Next unreviewed crop.</p>
+      <div class="list" id="queueList"></div>
+    </section>
+
     <section class="panel">
       <div class="panel-head">
         <h2>AI proposals <span class="count" id="aiCount">0</span></h2>
@@ -110,6 +121,7 @@
 
     <section class="panel footer-panel">
       <a class="btn wide" id="exportBtn" href="/api/export.geojson" download="earthmark-labels.geojson">Download GeoJSON</a>
+      <button class="mini" type="button" id="resetLabels">Reset all labeler labels</button>
       <details class="disclosure">
         <summary>Shortcuts</summary>
         <dl class="keys">

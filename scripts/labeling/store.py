@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import shutil
 import tempfile
 import threading
 import uuid
@@ -369,18 +370,17 @@ class LabelStore:
 
     def _lidar_path(self, crop: str) -> Path | None:
         self._validate_crop(crop)
-        legacy = self.lidar_hi_dir / crop / "lrm_legacy.png"
-        if legacy.is_file():
-            return legacy
+        # Prefer the current annotation-extent rasters. The legacy render is
+        # deliberately stretched to the old annotation crop and is only a
+        # fallback for crops that have no registered current extent.
         preview = self.lidar_hi_dir / crop / "lrm_0p25m_preview.png"
         if preview.is_file():
             return preview
         high_res = self.lidar_hi_dir / crop / "lrm_0p5m.png"
         if high_res.is_file():
             return high_res
-        legacy = self.lidar_dir / f"{crop}.png"
-        if legacy.is_file():
-            return legacy
+        # Never show an unregistered legacy raster: its extent is not the
+        # annotation extent and labels would visibly shift between views.
         return None
 
     def image_path(self, crop: str, *, lidar: bool = False) -> Path:
@@ -734,6 +734,21 @@ class LabelStore:
         finally:
             gpkg_tmp.unlink(missing_ok=True)
             geojson_tmp.unlink(missing_ok=True)
+
+    def reset_labels(self) -> Json:
+        """Back up and clear the per-crop labeler state, preserving training GPKG."""
+        if not self.human_dir.is_dir():
+            return {"cleared": 0, "backup": None}
+        backup = self.human_dir.with_name(
+            f"{self.human_dir.name}.backup-{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
+        )
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(self.human_dir, backup)
+        cleared = 0
+        for path in sorted(self.human_dir.glob("*.json")):
+            _atomic_unlink(path)
+            cleared += 1
+        return {"cleared": cleared, "backup": str(backup)}
 
     def export(self) -> Json:
         import geopandas as gpd  # noqa: PLC0415
