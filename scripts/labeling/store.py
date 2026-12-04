@@ -458,6 +458,9 @@ class LabelStore:
 
     def save(self, crop: str, body: Mapping[str, Any]) -> Json:
         self.meta(crop)
+        if self.audit(crop).get("status") != "verified":
+            message = f"crop {crop!r} is not audit-verified; labeling is frozen"
+            raise InvalidGeometryError(message)
         if not isinstance(body, Mapping):
             message = "label body must be an object"
             raise InvalidGeometryError(message)
@@ -504,7 +507,17 @@ class LabelStore:
                 crops.append(crop)
         return crops
 
-    def task(self, crop: str) -> Json:  # noqa: PLR0912
+    def audit(self, crop: str) -> dict[str, Any]:
+        if self.audit_path.is_file():
+            try:
+                payload = json.loads(self.audit_path.read_text(encoding="utf-8"))
+                if isinstance(payload, dict) and isinstance(payload.get(crop), dict):
+                    return {"status": "unverified", **payload[crop]}
+            except (OSError, json.JSONDecodeError):
+                pass
+        return {"status": "unverified"}
+
+    def task(self, crop: str) -> Json:
         meta = self.meta(crop)
         if not (self.crops_dir / f"{crop}.png").is_file():
             raise CropNotFoundError(crop)
@@ -542,14 +555,7 @@ class LabelStore:
             lidar_label = "Lidar terrain · registered 1 m"
         elif lidar_path is not None:
             lidar_label = "Lidar 1 m preview"
-        audit: dict[str, Any] = {"status": "unverified"}
-        if self.audit_path.is_file():
-            try:
-                payload = json.loads(self.audit_path.read_text(encoding="utf-8"))
-                if isinstance(payload, dict) and isinstance(payload.get(crop), dict):
-                    audit = {"status": "unverified", **payload[crop]}
-            except (OSError, json.JSONDecodeError):
-                pass
+        audit = self.audit(crop)
         image_path = self.crops_dir / f"{crop}.png"
         image_version = int(image_path.stat().st_mtime) if image_path.is_file() else 0
         lidar_version = int(lidar_path.stat().st_mtime) if lidar_path is not None else 0
