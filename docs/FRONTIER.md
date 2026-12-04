@@ -99,6 +99,14 @@ small-polygon CV result but is still far from the `0.60` recall and `0.41`
 precision gates, and it does not pass the large-enclosure sample set. No
 frontier claim is made.
 
+Later runs v14/v15 added synthetic enclosures and longer human-only
+fine-tuning. The all-labels v15 model can reach `0.778/0.75` on the **training
+labels** (in-sample, not a valid gate), but its out-of-fold fold-0 result is
+only `0.043`; the model is memorizing crop appearance. The sample set remains
+`0/4`. The bottleneck is generalization data, not thresholding: the available
+out-of-fold human set is 54 small polygons from 6 training crops, while the
+reviewed additions are mostly large enclosures.
+
 The sample reference itself had a georeferencing defect: the provisional
 `circlestone` box was 60 m outside its annotation crop. It was re-centered on
 the published site coordinate without changing its footprint, and the reference
