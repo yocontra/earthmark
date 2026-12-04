@@ -113,12 +113,16 @@ def build_arizona_instance_tiles(
     root: Path,
     out_dir: Path,
     samples_dir: Path,
+    labels_path: Path | None = None,
+    include_samples: bool = True,
     min_area_m2: float = 5.0,
 ) -> dict[str, Any]:
-    if not (root / HUMAN_PATH).is_file():
-        msg = f"Arizona labels missing: {HUMAN_PATH}"
+    labels_rel = labels_path or HUMAN_PATH
+    if not (root / labels_rel).is_file():
+        msg = f"Arizona labels missing: {labels_rel}"
         raise FileNotFoundError(msg)
-    human = gpd.read_file(root / HUMAN_PATH, layer="features", engine="pyogrio")
+    human = gpd.read_file(root / labels_rel, layer="features", engine="pyogrio")
+    human = human[human.geometry.geom_type.isin({"Polygon", "MultiPolygon"})].copy()
     all_crops = sorted(str(crop) for crop in human["crop"].unique())
     statuses = load_crop_audit(root)
     rejected = {
@@ -175,7 +179,7 @@ def build_arizona_instance_tiles(
         )
 
     samples: list[dict[str, Any]] = []
-    if SAMPLE_PATH.is_file():
+    if include_samples and SAMPLE_PATH.is_file():
         sample = gpd.read_file(root / SAMPLE_PATH, layer="features", engine="pyogrio")
         projected_sample = sample.to_crs(26912)
         for crop, group in sample.groupby("site_id"):

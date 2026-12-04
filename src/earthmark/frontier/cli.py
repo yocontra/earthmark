@@ -108,8 +108,10 @@ def dataset_az_tiles(
 @dataset_app.command("az-instance-tiles")
 def dataset_az_instance_tiles(
     root: Annotated[Path, typer.Option()] = Path(),
+    labels: Annotated[Path, typer.Option()] = Path("data_hires/labels/human.gpkg"),
     out: Annotated[Path, typer.Option()] = Path("data/frontier/raw/arizona/instance_tiles"),
     samples: Annotated[Path, typer.Option()] = Path("data/frontier/raw/arizona/instance_samples"),
+    no_samples: Annotated[bool, typer.Option()] = False,
 ) -> None:
     """Build fixed-GSD instance targets for the Arizona specialist."""
     from .instance_data import build_arizona_instance_tiles
@@ -119,6 +121,8 @@ def dataset_az_instance_tiles(
         root=root,
         out_dir=(root / out).resolve(),
         samples_dir=(root / samples).resolve(),
+        labels_path=(root / labels).resolve(),
+        include_samples=not no_samples,
     )
     console.print(json.dumps(summary, indent=2, sort_keys=True))
 
@@ -285,6 +289,9 @@ def train_instance_localizer_cmd(
     pretrained: Annotated[bool, typer.Option()] = False,
     bootstrap: Annotated[bool, typer.Option()] = False,
     exclude: Annotated[str, typer.Option(help="comma-separated crop stems")] = "",
+    resume: Annotated[Path | None, typer.Option()] = None,
+    instance_dir: Annotated[Path | None, typer.Option()] = None,
+    synthetic: Annotated[bool, typer.Option()] = False,
     output_name: Annotated[str, typer.Option()] = "localizer_arizona_instance",
 ) -> None:
     """Train the multi-head fixed-GSD Arizona instance localizer."""
@@ -301,6 +308,9 @@ def train_instance_localizer_cmd(
         pretrained=pretrained,
         exclude={item.strip() for item in exclude.split(",") if item.strip()},
         include_bootstrap=bootstrap,
+        resume_path=resume.resolve() if resume else None,
+        instance_dir=instance_dir.resolve() if instance_dir else None,
+        include_synthetic=synthetic,
     )
     console.print(json.dumps({key: value for key, value in metrics.items() if key != "history"}, indent=2))
 

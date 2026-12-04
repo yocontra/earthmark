@@ -13,7 +13,13 @@ import torch
 from torch.utils.data import DataLoader
 
 from ..model import resolve_device
-from .crop_audit import CropAuditError, filter_audited_crops, load_crop_audit
+from .crop_audit import (
+    STATUS_EXISTING_LABELS,
+    STATUS_VERIFIED,
+    CropAuditError,
+    filter_audited_crops,
+    load_crop_audit,
+)
 from .instance_data import InstancePatchDataset
 from .instance_model import (
     DEFAULT_THRESHOLDS,
@@ -75,34 +81,54 @@ def train_instance_localizer(
     pretrained: bool = False,
     exclude: set[str] | None = None,
     include_bootstrap: bool = False,
+    include_synthetic: bool = False,
     allow_crops: set[str] | None = None,
+    resume_path: Path | None = None,
+    instance_dir: Path | None = None,
 ) -> dict[str, Any]:
     if domain != "arizona_instance":
         msg = f"unsupported instance domain {domain!r}"
         raise ValueError(msg)
-    tile_dir = manifest.parent / "raw" / "arizona" / "instance_tiles"
+    tile_dir = instance_dir or (manifest.parent / "raw" / "arizona" / "instance_tiles")
     blocked = set(exclude or ())
     statuses = load_crop_audit(manifest.resolve().parents[2])
     allow = set(allow_crops or ())
+    synthetic_paths: list[Path] = []
+    if include_synthetic:
+        synthetic_paths = [
+            path
+            for path in sorted(tile_dir.glob("synthetic_*.npz"))
+            if path.stem not in blocked
+        ]
     paths = filter_training_tiles(
-        (path for path in tile_dir.glob("*.npz") if path.stem not in blocked),
+        (
+            path
+            for path in tile_dir.glob("*.npz")
+            if path.stem not in blocked and not path.stem.startswith("synthetic_")
+        ),
         statuses=statuses,
         allow=allow,
     )
     if not paths:
         msg = f"no instance training tiles in {tile_dir}"
         raise FileNotFoundError(msg)
-    training_paths = list(paths)
+    training_paths = list(paths) + synthetic_paths
     if include_bootstrap:
         boot_dir = manifest.parent / "raw" / "arizona" / "bootstrap_tiles"
         if not boot_dir.is_dir():
             msg = f"bootstrap tiles missing: {boot_dir}"
             raise FileNotFoundError(msg)
-        boot_train_paths = filter_training_tiles(
-            (path for path in boot_dir.glob("*.npz") if path.stem not in blocked),
-            statuses=statuses,
-            allow=allow,
-        )
+        eligible_bootstrap = {
+            STATUS_VERIFIED,
+            STATUS_EXISTING_LABELS,
+        }
+        boot_train_paths = [
+            path
+            for path in sorted(boot_dir.glob("*.npz"))
+            if path.stem not in blocked
+            and path.stem not in FROZEN_SAMPLE_CROPS
+            and statuses.get(path.stem) in eligible_bootstrap
+        ]
         training_paths.extend(boot_train_paths)
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed)
@@ -111,6 +137,12 @@ def train_instance_localizer(
     dataset = InstancePatchDataset(training_paths, length=4096, seed=seed)
     loader = DataLoader(dataset, batch_size=batch, shuffle=True, num_workers=0)
     model = build_instance_localizer(pretrained=pretrained).to(dev)
+    resumed_step = 0
+    if resume_path is not None and resume_path.is_file():
+        checkpoint = torch.load(resume_path, map_location=dev)
+        state = checkpoint.get("model", checkpoint)
+        model.load_state_dict(state)
+        resumed_step = int(checkpoint.get("step", 0))
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-3)
     warmup = 30
     scheduler = torch.optim.lr_scheduler.LambdaLR(
