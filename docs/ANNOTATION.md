@@ -126,6 +126,11 @@ annotation-crop pixel space used by existing labels, so AI/human polygons and
 the satellite remain registered without moving. Measurement products stay in
 `dem_0p25m` / `dem_0p5m`; the structure layer is display-only.
 
+When no public point cloud exists, the LiDAR tab serves a clean USGS 3DEP DEM
+hillshade and labels it as ``3DEP DEM terrain · 10 m (no lidar)``. Never
+upsample a regional DEM into a fake 1 m local-relief product: the resulting
+resampling grid looks like LiDAR but is not.
+
 ## 6. Reset behavior
 
 The UI's **Reset all labeler labels** button requires an explicit confirmation.

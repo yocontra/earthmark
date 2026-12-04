@@ -431,6 +431,14 @@ class LabelStore:
                 label = f"Lidar {quality} · 0.5 m"
             return label
         if lidar_path.parent.name == "lidar_registered":
+            sidecar = lidar_path.with_suffix(".json")
+            try:
+                info = json.loads(sidecar.read_text(encoding="utf-8"))
+            except OSError, json.JSONDecodeError:
+                info = {}
+            if info.get("kind") == "dem_relief":
+                native = float(info.get("native_resolution_m") or 10.0)
+                return f"3DEP DEM terrain · {native:.0f} m (no lidar)"
             return "Lidar terrain · registered 1 m"
         return "Lidar 1 m preview"
 
