@@ -354,20 +354,28 @@ def test_suppression_keeps_string_ids_and_legacy_indices(
 def test_lidar_prefers_high_res_then_registered(tmp_path: Path) -> None:
     root = _root(
         tmp_path,
-        ["registered", "high_res", "high_res_both", "no_lidar"],
+        ["registered", "high_res", "high_res_both", "structure", "no_lidar"],
         lidar=["registered", "high_res_both"],
     )
-    for crop in ("high_res", "high_res_both"):
+    for crop in ("high_res", "high_res_both", "structure"):
         directory = root / "data_hires" / "lidar_hi" / crop
         directory.mkdir(parents=True)
         (directory / "lrm_0p5m.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    (root / "data_hires" / "lidar_hi" / "structure" / "structure_0p25m_preview.png").write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+    )
     store = LabelStore(root)
 
     registered = root / "data_hires" / "lidar_registered" / "registered.png"
     high_res = root / "data_hires" / "lidar_hi" / "high_res" / "lrm_0p5m.png"
     high_res_both = root / "data_hires" / "lidar_hi" / "high_res_both" / "lrm_0p5m.png"
+    structure = (
+        root / "data_hires" / "lidar_hi" / "structure" / "structure_0p25m_preview.png"
+    )
 
     assert store.image_path("registered", lidar=True) == registered
+    assert store.image_path("structure", lidar=True) == structure
+    assert "structure view" in store.task("structure")["lidar_label"]
     assert store.image_path("high_res", lidar=True) == high_res
     assert store.image_path("high_res_both", lidar=True) == high_res_both
     assert store.task("high_res")["lidar"].startswith("/lidar/high_res.png?v=")

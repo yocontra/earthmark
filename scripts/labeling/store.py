@@ -386,18 +386,20 @@ class LabelStore:
 
     def _lidar_path(self, crop: str) -> Path | None:
         self._validate_crop(crop)
-        # Prefer the current annotation-extent rasters. The legacy render is
-        # deliberately stretched to the old annotation crop and is only a
-        # fallback for crops that have no registered current extent.
-        preview = self.lidar_hi_dir / crop / "lrm_0p25m_preview.png"
-        if preview.is_file():
-            return preview
-        high_res = self.lidar_hi_dir / crop / "lrm_0p5m.png"
-        if high_res.is_file():
-            return high_res
-        registered = self.lidar_registered_dir / f"{crop}.png"
-        if registered.is_file():
-            return registered
+        # Prefer the structure-focused layer (intensity high-pass fused with
+        # hillshade). Bare-earth LRM flattens low masonry walls and is very
+        # noisy on steep, rocky sites, so it is only a last resort.
+        candidates = (
+            self.lidar_hi_dir / crop / "structure_0p25m_preview.png",
+            self.lidar_hi_dir / crop / "hillshade_multi_0p25m_preview.png",
+            self.lidar_hi_dir / crop / "hillshade_multi_0p5m.png",
+            self.lidar_hi_dir / crop / "lrm_0p25m_preview.png",
+            self.lidar_hi_dir / crop / "lrm_0p5m.png",
+            self.lidar_registered_dir / f"{crop}.png",
+        )
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate
         # Never show an unregistered legacy raster: its extent is not the
         # annotation extent and labels would visibly shift between views.
         return None
@@ -559,8 +561,11 @@ class LabelStore:
             source = hi_meta.get("source", {}) if isinstance(hi_meta, Mapping) else {}
             quality = str(source.get("quality_level", "")).replace(" ", "") or "QL?"
             detail = str(hi_meta.get("detail", "native"))
-            preview = (hi_meta_path.parent / "lrm_0p25m_preview.png").is_file()
-            if preview:
+            if lidar_path.name.startswith("structure_"):
+                lidar_label = f"Lidar {quality} · 0.25 m structure view"
+            elif lidar_path.name.startswith("hillshade_"):
+                lidar_label = f"Lidar {quality} · 0.25 m hillshade"
+            elif (hi_meta_path.parent / "lrm_0p25m_preview.png").is_file():
                 lidar_label = f"Lidar {quality} · 0.25 m preview"
             elif detail != "native":
                 lidar_label = f"Lidar {quality} · interpolated 0.5 m"
