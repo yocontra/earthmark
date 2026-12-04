@@ -41,7 +41,7 @@ RAW_DIR = LIDAR_DIR / "_raw"
 RES = 0.10
 MEDIAN_PX = 3
 RELIEF_SIGMA_M = 0.5
-MAX_HAG_M = 1.2
+MAX_HAG_M = 3.0
 PNG_SIZE = 1024
 STRETCH = (1.0, 99.0)
 NODATA = -9999.0
@@ -121,7 +121,6 @@ def render(crop: str) -> dict[str, Any]:
             {"type": "filters.crop", "bounds": bounds},
             {"type": "filters.hag_dem", "raster": str(ground_dem)},
             {"type": "filters.range", "limits": f"HeightAboveGround[-1:{MAX_HAG_M}]"},
-            {"type": "filters.returns", "groups": "last,only"},
             {
                 "type": "writers.gdal",
                 "filename": str(surface_tif),
@@ -162,9 +161,9 @@ def render(crop: str) -> dict[str, Any]:
         "median_px": MEDIAN_PX,
         "relief_sigma_m": RELIEF_SIGMA_M,
         "max_height_above_ground_m": MAX_HAG_M,
-        "returns": "last,only",
+        "returns": "all",
         "stretch_percentiles": list(STRETCH),
-        "surface_interpolation": "PDAL writers.gdal IDW, HAG-filtered last/only returns",
+        "surface_interpolation": "PDAL writers.gdal IDW, HAG-filtered all returns",
         "extent": [dx, dy, dx2, dy2],
         "shape": [height, width],
         "display_px": PNG_SIZE,
