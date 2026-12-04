@@ -1,4 +1,7 @@
-.PHONY: setup coverage fetch terrain sites annotate labels patches chips eval train infer screen findings web release-check test reference-freeze reference-verify reference-guard
+.PHONY: setup codex-refine coverage fetch terrain sites annotate labels patches chips eval train infer screen findings web release-check test reference-freeze reference-verify reference-guard
+
+codex-refine:
+	uv run python scripts/refine_codex_multimodal.py all
 
 setup:
 	uv sync

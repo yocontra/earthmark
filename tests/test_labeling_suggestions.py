@@ -380,3 +380,35 @@ def test_frontier_polygon_smoothing_removes_collinear_vertices(tmp_path: Path) -
     assert len(points) < len(ring)
     assert all(points[index] != points[index + 1] for index in range(len(points) - 1))
     assert Polygon(points).is_valid
+
+
+def test_refined_geojson_precedes_original_and_reads_reason(tmp_path: Path) -> None:
+    _write_crop(
+        tmp_path,
+        [_feature(_square(100, 100, 200, 200), description="original outline")],
+    )
+    directory = tmp_path / "data_hires" / "codex_fill" / "test_crop"
+    refined = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "id": "A",
+                "name": "refined room",
+                "reason": "straight wall edges in satellite and lidar",
+                "properties": {"confidence": 0.81},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[110, 110], [150, 110], [150, 150], [110, 150], [110, 110]]],
+                },
+            }
+        ],
+    }
+    (directory / "structures.refined.geojson").write_text(
+        json.dumps(refined), encoding="utf-8"
+    )
+    suggestions = _load(tmp_path)
+    assert len(suggestions) == 1
+    assert suggestions[0]["name"] == "refined room"
+    assert "satellite and lidar" in suggestions[0]["description"]
+    assert 30 * 30 < suggestions[0]["area_px"] < 50 * 50

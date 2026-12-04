@@ -537,7 +537,12 @@ def _describe(group: list[_Fragment]) -> tuple[str, str]:
 
 
 def _load_vector_fragments(crop: str, root: Path) -> list[_Fragment]:
-    path = Path(root) / "data_hires" / "codex_fill" / crop / "structures.geojson"
+    base = Path(root) / "data_hires" / "codex_fill" / crop
+    # The refined file is produced by scripts/refine_codex_multimodal.py and
+    # reviews the same proposals with both satellite and registered LiDAR.
+    path = base / "structures.refined.geojson"
+    if not path.exists():
+        path = base / "structures.geojson"
     if not path.exists():
         return []
     try:
@@ -556,8 +561,12 @@ def _load_vector_fragments(crop: str, root: Path) -> list[_Fragment]:
             continue
         properties = feature.get("properties")
         props = properties if isinstance(properties, dict) else {}
-        name = str(props.get("name") or props.get("kind") or "").strip()
-        description = str(props.get("description") or "").strip()
+        name = str(
+            props.get("name") or props.get("kind") or feature.get("name") or ""
+        ).strip()
+        description = str(
+            props.get("description") or feature.get("reason") or ""
+        ).strip()
         fragments.extend(
             _Fragment(polygon=polygon, name=name, description=description, source=SOURCE)
             for polygon in _geometry_polygons(feature.get("geometry"))
