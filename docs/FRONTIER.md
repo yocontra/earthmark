@@ -107,6 +107,11 @@ only `0.043`; the model is memorizing crop appearance. The sample set remains
 out-of-fold human set is 54 small polygons from 6 training crops, while the
 reviewed additions are mostly large enclosures.
 
+Photometric augmentation (random per-channel gain/bias/noise) was added in
+v16. It did not move fold-0 recall (`0.043` at every threshold tested). The
+next useful work is additional crop-held-out small-structure labels or a
+different detector architecture, not more steps on the same six crops.
+
 The sample reference itself had a georeferencing defect: the provisional
 `circlestone` box was 60 m outside its annotation crop. It was re-centered on
 the published site coordinate without changing its footprint, and the reference

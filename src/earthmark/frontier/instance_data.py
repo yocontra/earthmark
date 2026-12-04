@@ -442,6 +442,14 @@ class InstancePatchDataset(Dataset[dict[str, torch.Tensor]]):
             tile = self.tiles[int(rng.integers(len(self.tiles)))]
             views, fg, dist, center, boundary, ids = self._patch(tile, rng)
         views = views.astype(np.float32)
+        # Photometric augmentation: terrain views are normalized differently
+        # per crop, so random gain/bias/noise prevents crop-identity shortcuts.
+        if rng.random() < 0.65:
+            gain = rng.uniform(0.75, 1.25, size=(views.shape[0], 1, 1)).astype(np.float32)
+            bias = rng.uniform(-0.08, 0.08, size=(views.shape[0], 1, 1)).astype(np.float32)
+            views = views * gain + bias
+        if rng.random() < 0.35:
+            views = views + rng.normal(0.0, 0.025, size=views.shape).astype(np.float32)
         fg = fg.astype(np.float32)
         dist = dist.astype(np.float32)
         center = center.astype(np.float32)
