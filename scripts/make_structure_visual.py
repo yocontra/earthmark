@@ -41,6 +41,7 @@ RAW_DIR = LIDAR_DIR / "_raw"
 RES = 0.10
 MEDIAN_PX = 3
 RELIEF_SIGMA_M = 0.5
+MAX_HAG_M = 1.2
 PNG_SIZE = 1024
 STRETCH = (1.0, 99.0)
 NODATA = -9999.0
@@ -106,11 +107,21 @@ def render(crop: str) -> dict[str, Any]:
     stage.mkdir(exist_ok=True)
     surface_tif = stage / "surface.tif"
     raw = _raw_laz(crop)
+    ground_dem = out_dir / "dem_0p25m.tif"
+    if not ground_dem.is_file():
+        ground_dem = out_dir / "dem_0p25m_preview.tif"
+    if not ground_dem.is_file():
+        msg = f"ground DEM missing for {crop}: {ground_dem}"
+        raise FileNotFoundError(msg)
     bounds = f"([{dx},{dx2}],[{dy},{dy2}])"
     _run_pdal(
         [
             {"type": "readers.las", "filename": str(raw)},
+            {"type": "filters.reprojection", "out_srs": "EPSG:26912"},
             {"type": "filters.crop", "bounds": bounds},
+            {"type": "filters.hag_dem", "raster": str(ground_dem)},
+            {"type": "filters.range", "limits": f"HeightAboveGround[-1:{MAX_HAG_M}]"},
+            {"type": "filters.returns", "groups": "last,only"},
             {
                 "type": "writers.gdal",
                 "filename": str(surface_tif),
@@ -146,12 +157,14 @@ def render(crop: str) -> dict[str, Any]:
     legacy.save(out_dir / "structure_legacy.png", optimize=True)
 
     info = {
-        "method": "0.10 m all-return surface local relief",
+        "method": "0.10 m low-structure surface local relief (vegetation filtered)",
         "resolution_m": RES,
         "median_px": MEDIAN_PX,
         "relief_sigma_m": RELIEF_SIGMA_M,
+        "max_height_above_ground_m": MAX_HAG_M,
+        "returns": "last,only",
         "stretch_percentiles": list(STRETCH),
-        "surface_interpolation": "PDAL writers.gdal IDW all returns",
+        "surface_interpolation": "PDAL writers.gdal IDW, HAG-filtered last/only returns",
         "extent": [dx, dy, dx2, dy2],
         "shape": [height, width],
         "display_px": PNG_SIZE,
