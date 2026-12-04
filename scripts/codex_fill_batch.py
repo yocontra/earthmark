@@ -13,7 +13,7 @@ from pathlib import Path
 PROMPT = """Annotate the attached aerial image. Paint every archaeological structure
 solid red, filling the entire structure footprint (not just its outline). Treat
 each room, wall segment, enclosure, and platform as a separate filled region.
-Avoid labelling modern buildings, roads, parking lots, fences, vehicles, and other modern infrastructure; we are looking for ancient structures. Do not assume how many exist or what type they are. Save the painted image to
+Avoid labelling modern buildings, roads, parking lots, fences, vehicles, wooden timber piles, lumber stacks, woodpiles, and other modern infrastructure; we are looking for ancient structures. Do not assume how many exist or what type they are. Save the painted image to
 {out}/filled.png, a pixel-coordinate GeoJSON of the filled regions to
 {out}/structures.geojson, and a short description of each region to
 {out}/descriptions.txt. Work only from the image; do not use external databases

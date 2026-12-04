@@ -239,7 +239,7 @@ def label_crop_with_codex(
         "- In `structures`, use boxes only for distinct closed compounds, circular enclosures, roomblocks, ballcourts, "
         "and mounds. Give each one tight, non-overlapping bounds.\n"
         "- Do not emit nested duplicate walls, duplicate room outlines, or a second drawing of the same wall.\n"
-        "- IGNORE modern paved roads, parking lots, modern white/metal roofs and visitor centers, cars, and natural desert shrubs/arroyos.\n"
+        "- IGNORE modern paved roads, parking lots, modern white/metal roofs and visitor centers, cars, wooden timber piles/lumber stacks/woodpiles, and natural desert shrubs/arroyos.\n"
         "- Do NOT run shell commands, search files, or inspect the workspace. Look ONLY at the attached image and output JSON immediately."
     )
     cmd = [

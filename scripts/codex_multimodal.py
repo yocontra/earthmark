@@ -21,7 +21,7 @@ the first is an aerial photograph, the second is a 1 m lidar local-relief image.
 Identify every archaeological feature visible in either image. Treat each room,
 wall segment, enclosure, and platform as a separate feature; a room block may
 contain many individually labeled rooms. Exclude natural geology, vegetation,
-Avoid labelling modern buildings, roads, parking lots, fences, vehicles, and other modern infrastructure; we are looking for ancient structures. shadows, modern roads, fences, and buildings. Do not assume how many features
+Avoid labelling modern buildings, roads, parking lots, fences, vehicles, wooden timber piles, lumber stacks, woodpiles, and other modern infrastructure; we are looking for ancient structures. shadows, modern roads, fences, and buildings. Do not assume how many features
 exist or what type they are. Return one JSON object only, with
 pixel coordinates in the aerial image (origin top left):
 {{"features":[{{"id":"A","name":"short name","reason":"visible evidence in either image",

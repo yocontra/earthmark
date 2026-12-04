@@ -38,8 +38,9 @@ images cover exactly the same 1024 x 1024 pixel frame of the same ground:
 
 The structures are dry-laid stone walls with no roofs. They appear as straight,
 low ridges/edges in the LiDAR image and as rectangular or linear outlines in the
-aerial image. Vegetation, individual boulders, roads, parking areas, and modern
-buildings are not targets.
+aerial image. Vegetation, individual boulders, roads, parking areas, modern
+buildings, wooden timber piles, lumber stacks, woodpiles, and fence posts are
+not targets.
 
 Candidate outlines are supplied below in pixel coordinates (origin top-left).
 For each candidate:

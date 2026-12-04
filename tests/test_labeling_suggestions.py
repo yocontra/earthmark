@@ -219,7 +219,7 @@ def test_empty_crop_returns_empty(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("crop", "low", "high"),
     [
-        ("heldout_03", 3, 6),
+        ("heldout_03", 2, 2),
         ("kinishba", 1, 3),
         ("perry_mesa_s1", 1, 3),
         ("perry_mesa_s2", 0, 0),
