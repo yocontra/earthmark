@@ -49,6 +49,10 @@ threshold:
 - The four frozen samples are `546–1225 m²` enclosures, while 93% of the 102
   human polygons are `<50 m²`. The model is being trained on a different
   object scale from the one it is scored against.
+- The `circlestone` sample polygon was 60 m outside the annotation crop
+  (provisional-AI label). It was re-centered on the published Circlestone
+  coordinate without changing its footprint; this is a georeferencing fix,
+  not a training label. The reference manifest was regenerated.
 - The AI bootstrap (`data_hires/labels/ai_bootstrap.gpkg`, 48 crops, 32
   polygons, 12 sites) produced the v6 measurement above; it is not operator
   fine-tuning and does not pass the Arizona gates.
