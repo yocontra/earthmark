@@ -399,8 +399,18 @@ class LabelStore:
             self.lidar_registered_dir / f"{crop}.png",
         )
         for candidate in candidates:
-            if candidate.is_file():
-                return candidate
+            if not candidate.is_file():
+                continue
+            if candidate.parent.name == "lidar_registered":
+                sidecar = candidate.with_suffix(".json")
+                try:
+                    info = json.loads(sidecar.read_text(encoding="utf-8"))
+                except OSError, json.JSONDecodeError:
+                    info = {}
+                if info.get("kind") == "dem_relief":
+                    # A regional DEM is not lidar. Do not present it as one.
+                    continue
+            return candidate
         # Never show an unregistered legacy raster: its extent is not the
         # annotation extent and labels would visibly shift between views.
         return None
