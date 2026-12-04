@@ -31,6 +31,7 @@ from shapely.validation import make_valid
 # --- Tuning constants (development diagnostic; see tests + metric table) -----------------
 MERGE_BUFFER_PX = 1.0
 MIN_AREA_M2 = 5.0
+RECTANGLE_FILL = 0.82
 MAX_ASPECT = 6.0
 L_SHAPED_ASPECT = 3.5
 L_SHAPED_MIN_FILL = 0.45
@@ -38,6 +39,7 @@ SIMPLIFY_PX = 0.6
 DEDUPE_IOU = 0.55
 MAX_SUGGESTIONS = 200
 MIN_RING_POINTS = 3
+CHAIKIN_MIN_POINTS = 4
 QUAD_SIDES = 4
 MIN_SIDE_LENGTH = 1e-9
 MAX_DESCRIPTION_CHARS = 500
@@ -174,7 +176,7 @@ def _load_frontier_predictions(crop: str, root: Path) -> list[dict[str, Any]]:
         if not isinstance(proposal, dict):
             continue
         points = proposal.get("points")
-        if not isinstance(points, list) or len(points) < 3:
+        if not isinstance(points, list) or len(points) < MIN_RING_POINTS:
             continue
         try:
             polygon = Polygon([(float(point[0]), float(point[1])) for point in points])
@@ -182,6 +184,8 @@ def _load_frontier_predictions(crop: str, root: Path) -> list[dict[str, Any]]:
             continue
         if polygon.is_empty or polygon.area <= 0:
             continue
+        polygon = _smooth_part(polygon, 1024.0) or polygon
+        smoothed_points = [[float(x), float(y)] for x, y in polygon.exterior.coords[:-1]]
         score = proposal.get("score", 0.0)
         try:
             score_float = float(score)
@@ -192,9 +196,9 @@ def _load_frontier_predictions(crop: str, root: Path) -> list[dict[str, Any]]:
                 "id": str(proposal.get("id") or f"frontier-{crop}-{index:04d}"),
                 "source": FRONTIER_SOURCE,
                 "name": str(proposal.get("name") or f"{crop} frontier {index + 1}"),
-                "points": [[float(point[0]), float(point[1])] for point in points],
+                "points": smoothed_points,
                 "score": max(0.0, min(1.0, score_float)),
-                "area_px": float(proposal.get("area_px", polygon.area)),
+                "area_px": float(polygon.area),
                 "description": str(proposal.get("description", "Omni frontier proposal")),
             }
         )
@@ -264,7 +268,54 @@ def _largest_polygon(geometry: Any) -> Polygon | None:
     return max(polygons, key=lambda item: item.area)
 
 
-def _clean_part(part: Polygon, size: float) -> Polygon | None:
+def _chaikin(points: list[tuple[float, float]], iterations: int = 2) -> list[tuple[float, float]]:
+    """Corner-cut a closed ring without collapsing short edges."""
+    ring = _dedupe_consecutive(points)
+    if len(ring) < CHAIKIN_MIN_POINTS or iterations <= 0:
+        return ring
+    if ring[0] == ring[-1]:
+        ring = ring[:-1]
+    for _ in range(iterations):
+        if len(ring) < CHAIKIN_MIN_POINTS:
+            break
+        out: list[tuple[float, float]] = []
+        for index, first in enumerate(ring):
+            second = ring[(index + 1) % len(ring)]
+            out.append((0.75 * first[0] + 0.25 * second[0], 0.75 * first[1] + 0.25 * second[1]))
+            out.append((0.25 * first[0] + 0.75 * second[0], 0.25 * first[1] + 0.75 * second[1]))
+        ring = out
+    return ring
+
+
+def _smooth_part(part: Polygon, size: float) -> Polygon | None:
+    """Smooth SAM/box outlines and fit near-rectangular compounds cleanly."""
+    if part.is_empty:
+        return None
+    try:
+        coords = [(float(x), float(y)) for x, y in part.exterior.coords]
+        ring = _chaikin(coords, iterations=2)
+        if len(ring) < MIN_RING_POINTS:
+            return None
+        candidate = Polygon(ring)
+        if not candidate.is_valid:
+            candidate = _repair(candidate)
+        if candidate is None or candidate.is_empty:
+            return None
+        tolerance = max(1.0, min(3.0, candidate.length / 200.0))
+        candidate = candidate.simplify(tolerance, preserve_topology=True)
+        candidate = candidate.buffer(0.45, join_style=1).buffer(-0.45, join_style=1)
+        candidate = candidate.simplify(1.0, preserve_topology=True)
+        if candidate.is_empty:
+            return None
+        rectangle = candidate.minimum_rotated_rectangle
+        if rectangle.area > 0 and candidate.area / rectangle.area >= RECTANGLE_FILL:
+            candidate = rectangle
+        return _clamp_polygon(candidate, size)
+    except (TypeError, ValueError, GEOSException):
+        return None
+
+
+def _clean_part(part: Polygon, size: float) -> Polygon | None:  # noqa: PLR0911
     if part.is_empty:
         return None
     clipped = _clip(part, size)
@@ -274,13 +325,16 @@ def _clean_part(part: Polygon, size: float) -> Polygon | None:
         clipped = _repair(clipped)
     if clipped is None:
         return None
-    simplified = clipped.simplify(SIMPLIFY_PX, preserve_topology=True)
+    smoothed = _smooth_part(clipped, size)
+    if smoothed is None:
+        return None
+    simplified = smoothed.simplify(SIMPLIFY_PX, preserve_topology=True)
     if simplified.is_empty:
         return None
     clamped = _clamp_polygon(simplified, size)
-    if clamped is None or len(_unique_points(clamped)) < MIN_RING_POINTS:
+    if clamped is None:
         return None
-    return clamped
+    return clamped if len(_unique_points(clamped)) >= MIN_RING_POINTS else None
 
 
 def _clip(part: Polygon, size: float) -> Polygon | None:

@@ -78,14 +78,16 @@ def main() -> int:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         if not isinstance(meta, dict):
             continue
-        image = _render_derived(crop, meta, transformer)
-        if image is not None:
-            cv2.imwrite(str(OUT / f"{crop}.png"), image)
-            written += 1
-            continue
+        # The 1 m render is generated against the current annotation bounds;
+        # prefer it when present. Derived hillshades can predate a recenter.
         legacy = _legacy_same_extent(crop, meta)
         if legacy is not None:
             shutil.copy2(legacy, OUT / f"{crop}.png")
+            written += 1
+            continue
+        image = _render_derived(crop, meta, transformer)
+        if image is not None:
+            cv2.imwrite(str(OUT / f"{crop}.png"), image)
             written += 1
     print(f"wrote {written} registered LiDAR previews to {OUT}")
     return 0
