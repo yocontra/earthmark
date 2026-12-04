@@ -108,9 +108,15 @@ out-of-fold human set is 54 small polygons from 6 training crops, while the
 reviewed additions are mostly large enclosures.
 
 Photometric augmentation (random per-channel gain/bias/noise) was added in
-v16. It did not move fold-0 recall (`0.043` at every threshold tested). The
-next useful work is additional crop-held-out small-structure labels or a
-different detector architecture, not more steps on the same six crops.
+v16. It did not move fold-0 recall (`0.043` at every threshold tested).
+
+v17 added 11 non-evaluation pseudo-label crops (25 small polygons) and 32
+synthetic enclosures. It reaches 0.648/0.66 recall/precision on the **training
+labels** (in-sample), but its held-out fold-0 recall is 0.087 and the frozen
+samples remain 0/4. Pseudo-label diversity did not buy cross-crop transfer.
+
+The next useful work is additional crop-held-out small-structure labels or a
+different detector architecture, not more steps on the same crops.
 
 The sample reference itself had a georeferencing defect: the provisional
 `circlestone` box was 60 m outside its annotation crop. It was re-centered on
