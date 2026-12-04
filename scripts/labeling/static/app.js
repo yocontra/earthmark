@@ -1024,6 +1024,12 @@ function updateZoomLabel() {
   els.zoomLabel.textContent = pct + '%';
 }
 
+function panBy(dx, dy) {
+  state.view.tx -= dx;
+  state.view.ty -= dy;
+  requestDraw();
+}
+
 function requestDraw() {
   if (rafId) return;
   rafId = requestAnimationFrame(() => {
@@ -1637,6 +1643,22 @@ function onKeyDown(evt) {
       break;
     case '[': navigate(-1); break;
     case ']': navigate(1); break;
+    case 'ArrowLeft': case 'a': case 'A':
+      evt.preventDefault();
+      panBy(evt.shiftKey ? 240 : 80, 0);
+      break;
+    case 'ArrowRight': case 'd': case 'D':
+      evt.preventDefault();
+      panBy(evt.shiftKey ? -240 : -80, 0);
+      break;
+    case 'ArrowUp': case 'w': case 'W':
+      evt.preventDefault();
+      panBy(0, evt.shiftKey ? 240 : 80);
+      break;
+    case 'ArrowDown': case 's': case 'S':
+      evt.preventDefault();
+      panBy(0, evt.shiftKey ? -240 : -80);
+      break;
     case ' ': evt.preventDefault(); state.spaceDown = true; break;
     case '+': case '=': evt.preventDefault(); zoomCenter(1.25); break;
     case '-': case '_': evt.preventDefault(); zoomCenter(0.8); break;
