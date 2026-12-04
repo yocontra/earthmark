@@ -38,6 +38,7 @@ L_SHAPED_MIN_FILL = 0.45
 SIMPLIFY_PX = 0.6
 DEDUPE_IOU = 0.55
 MAX_SUGGESTIONS = 200
+FRONTIER_DEDUPE_IOU = 0.55
 MIN_RING_POINTS = 3
 CHAIKIN_MIN_POINTS = 4
 QUAD_SIDES = 4
@@ -191,19 +192,48 @@ def _load_frontier_predictions(crop: str, root: Path) -> list[dict[str, Any]]:
             score_float = float(score)
         except (TypeError, ValueError):
             score_float = 0.0
+        name = str(proposal.get("name") or f"{crop} frontier {index + 1}")
+        if any(token in name for token in ("rectangular", "roomblock", "structure")):
+            rectangle = polygon.minimum_rotated_rectangle
+            if rectangle.area > 0:
+                polygon = rectangle
+                smoothed_points = [
+                    [float(x), float(y)] for x, y in polygon.exterior.coords[:-1]
+                ]
         cleaned.append(
             {
                 "id": str(proposal.get("id") or f"frontier-{crop}-{index:04d}"),
                 "source": FRONTIER_SOURCE,
-                "name": str(proposal.get("name") or f"{crop} frontier {index + 1}"),
+                "name": name,
                 "points": smoothed_points,
                 "score": max(0.0, min(1.0, score_float)),
                 "area_px": float(polygon.area),
                 "description": str(proposal.get("description", "Omni frontier proposal")),
             }
         )
+    cleaned = _dedupe_suggestions(cleaned)
     cleaned.sort(key=lambda item: (-item["score"], -item["area_px"]))
     return cleaned[:MAX_SUGGESTIONS]
+
+
+def _dedupe_suggestions(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep larger proposals when boxes overlap heavily or contain one another."""
+    kept: list[dict[str, Any]] = []
+    for item in sorted(items, key=lambda value: -float(value.get("area_px", 0.0))):
+        polygon = Polygon(item["points"])
+        duplicate = False
+        for existing in kept:
+            other = Polygon(existing["points"])
+            intersection = polygon.intersection(other).area
+            if intersection <= 0:
+                continue
+            union = polygon.union(other).area
+            if union > 0 and intersection / union >= FRONTIER_DEDUPE_IOU:
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(item)
+    return kept
 
 
 # --- Geometry pipeline -------------------------------------------------------------------

@@ -196,8 +196,10 @@ def label_crop_with_codex(
         "relief signatures partially obscured by desert scrub — mark clear features with confidence='high' and subtle/partial "
         "prehistoric outlines with confidence='medium' so a human reviewer can refine them.\n"
         "- Report bbox=[x0, y0, x1, y1] in the 0..1000 per-panel grid (0 <= x0 < x1 <= 1000, 0 <= y0 < y1 <= 1000).\n"
-        "- For compounds or enclosure complexes, emit an outer box covering the main compound/enclosure PLUS tighter boxes "
+        "- For compounds or enclosure complexes, emit one tight outer box for the compound PLUS non-overlapping boxes "
         "for distinct roomblocks, ballcourts, or nearby walled features (>= 5 m^2).\n"
+        "- Prefer axis-aligned rectangles whose edges follow the visible wall lines. Use a rotated box only when the "
+        "structure is clearly angled. Do not emit nested duplicates, overlapping drafts, or a second box for the same wall.\n"
         "- IGNORE modern paved roads, parking lots, modern white/metal roofs and visitor centers, cars, and natural desert shrubs/arroyos.\n"
         "- Do NOT run shell commands, search files, or inspect the workspace. Look ONLY at the attached image and output JSON immediately."
     )
