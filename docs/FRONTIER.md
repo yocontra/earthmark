@@ -80,6 +80,31 @@ Prior run names are historical and are not current claims:
 | v5 | `runs/omni/v5/acceptance.json` | `passed: false`, 4/12; superseded by v6 |
 | v6 | `runs/omni/v6/acceptance.json` | latest strict result, `passed: false`, 4/12 |
 
+## Reviewed-label fine-tune (v13)
+
+The 7 operator-labeled verified sites produced 25 enclosure-scale polygons and
+13 wall lines. Fine-tuning the Arizona instance localizer on those labels plus
+the 100-polygon human reference, verified bootstrap tiles, and synthetic
+enclosures produced:
+
+| Metric | v6 | v13 |
+|---|---:|---:|
+| Human CV recall @ IoU 0.30 | 0.088 | **0.148** |
+| Human CV precision | 0.005 | **0.121** |
+| False-positive area / km² | 1.33 | **0.0068** |
+| Arizona sample gates | 0/4 | 0/4 |
+
+`v13` uses threshold `fg=0.25`, `peak=0.20`, `min_distance=2`. It improves the
+small-polygon CV result but is still far from the `0.60` recall and `0.41`
+precision gates, and it does not pass the large-enclosure sample set. No
+frontier claim is made.
+
+The sample reference itself had a georeferencing defect: the provisional
+`circlestone` box was 60 m outside its annotation crop. It was re-centered on
+the published site coordinate without changing its footprint, and the reference
+manifest was rebuilt. That correction does not change the fact that the model
+still fails the sample set.
+
 ## Hard contracts
 
 - Arizona human labels (`data_hires/labels/human.gpkg`) are the frozen
