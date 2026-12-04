@@ -1,58 +1,48 @@
 # Annotation protocol
 
-This document describes the weak-label protocol used in the pilot and the manual protocol that must replace it before the model can be evaluated at object level.
+This is the current manual-labeling protocol for the hi-res Arizona crops. It
+replaces the old weak-label/QGIS pilot protocol. Do not use `labels bootstrap`,
+the legacy Codex geometry, or the frozen samples as annotation input.
 
-## 1. Current weak-label protocol
+## 1. Current labeling status
 
-The pilot has **no manual structure annotation**. The 47 labels were created by `earthmark labels bootstrap`:
+`data_hires/audit/crop_audit.json` is authoritative. The labeler exposes the
+audit status for every crop and freezes writes outside the verified set:
 
-- One point per AOI-assigned registry site, placed at the record coordinate.
-- Type inherited from the registry (OSM, seed, or Instagram in this pilot); 45 of 47 are `unknown_structure`.
-- `confidence = low`, `annotator = weak`, `notes = weak label from <source>`.
-- Rasterised as a Gaussian with `sigma = 20 m`.
-- Test sites forced into fold 0; remaining sites grouped by site, stratified by type and region.
-- No negative polygons. Negative crops were sampled from a 50-300 m ring plus random AOI background.
+| Status | Crops | Meaning |
+|---|---:|---|
+| `verified` | 7 | audited raster, documented source, labelable |
+| `existing_labels` | 9 | already have frozen human labels; visible read-only |
+| `unverified` | 15 | hold; do not label |
+| `excluded` | 29 | frozen samples, negatives, or non-archaeological/regional crops |
 
-This is enough to test the plumbing. It is not enough to claim object-level detection, because the point is not the structure and the 20 m target is larger than many walls.
+The 7 verified, writable sites are:
 
-Known failure modes of the weak labels:
+- `besh_ba_gowah`
+- `casa_grande`
+- `citadel`
+- `elden_pueblo`
+- `homolovi`
+- `sears_kay`
+- `wupatki_pueblo`
 
-- Site centroid can be hundreds of metres from the visible feature.
-- NRHP records include buildings, cairns, trails, and non-archaeological properties.
-- OSM tags may duplicate NRHP records or mark a general area.
-- Instagram captions are descriptive, not surveyed coordinates.
-- Large sites get one point, so only one part of the site is supervised.
+The 9 `existing_labels` crops are `heldout_03`, `kinishba`,
+`perry_mesa_s1`–`perry_mesa_s4`, `pueblo_grande_s1`, `tuzigoot`, and
+`wupatki_s4`. They appear in the task list for context but reject saves.
 
-## 2. Manual annotation target
+The 15 `unverified` crops are `gila_basin`, `lomaki`, `mercer`,
+`mercer_s1`, `mercer_s2`, `montezuma_well`, `perry_mesa`, `pueblo_grande`,
+`pueblo_grande_museum`, `pueblo_grande_s2`, `pueblo_grande_s3`, `wukoki`,
+and `wupatki_s1`–`wupatki_s3`.
 
-The plan's minimum credible set:
+The 29 excluded crops are the three frozen evaluation crops
+(`circlestone`, `cane_spring`, `queen_valley`), `flagstaff` (regional bbox),
+`gila_basin_s1` (modern building), and 24 excluded `heldout_*` records
+(`heldout_03` is `existing_labels`). `data_hires/labels/sample_frozen.gpkg` is
+evaluation-only; it must never be annotated, trained on, or used for threshold
+selection.
 
-| Item | Target |
-|---|---|
-| Features | 60-120 |
-| Features per class | ≥12 where possible |
-| Negative chips | 600-1,000 |
-| Double-annotated features | 10% |
-| Centre agreement | <15 m |
-| Minimum structure size | 10 m |
-| Negative chip size | 256 m |
-
-Classes come from `configs/taxonomy.yaml`:
-
-- `circular_enclosure`
-- `rectangular_compound`
-- `platform_mound`
-- `pueblo_room_block`
-- `terrace_or_check_dam`
-- `canal`
-- `hilltop_fort_or_wall`
-- `unknown_structure`
-
-Non-target labels: `natural`, `modern`, `cliff_dwelling_not_lidar_visible`, `petroglyph_not_lidar_visible`.
-
-## 2b. Browser labeling harness
-
-Use the local harness for fast polygon/linestring review:
+## 2. Run the harness
 
 ```bash
 uv run python -m scripts.labeling.app --port 8765
@@ -60,143 +50,128 @@ uv run python -m scripts.labeling.app --port 8765
 
 Open `http://127.0.0.1:8765/`.
 
-- **P / L / V** draw polygon / line / select; Enter finishes, Esc cancels.
+The default task API (`/api/tasks`) returns only crops with audit status
+`verified` or `existing_labels`. The queue's “next unreviewed” action further
+restricts itself to `verified` crops. `?include_unverified=true` exists for
+inspection; do not label from it.
+
+## 3. Drawing labels
+
+- **P / L / V** select polygon / line / select. Enter finishes a shape; Esc
+  cancels it.
 - Select a label or shape and drag vertices; click a midpoint to insert one.
-- Green/cyan are human labels; dashed magenta are AI proposals. Click a proposal
-  to adopt it, or Hide to suppress it for that crop.
-- `No structures — mark reviewed` records a reviewed empty crop so it does not
-  reappear as unlabeled.
-- Labels autosave immediately; the crop picker shows `✓` for reviewed crops and
-  reopens the last crop after reload. Local drafts are flushed on tab close.
-- `Download GeoJSON` exports a mixed Polygon/LineString FeatureCollection.
+- Draw **polygons** for enclosures, roomblocks, platforms, and other closed
+  footprints.
+- Draw **lines** for walls, alignments, and other linear features that are not
+  a closed footprint. Lines are stored separately and export as
+  `linear_feature`; do not close a wall line into a fake polygon.
+- Green/cyan geometry is human work; dashed magenta is an AI proposal. Click a
+  proposal to adopt it, or Hide to suppress that proposal for the crop.
+- Use `No structures — mark reviewed` for a verified crop with no visible
+  structure. It is recorded as `reviewed-empty` and drops out of the queue.
+- Labels autosave. The crop picker shows `✓` for reviewed crops and reopens the
+  last crop after reload.
 
-**Known historical geometry caveat:** crop PNGs generated before
-`scripts/make_crops.py` was fixed omitted `adjustAspectRatio=false`. Their stored
-PNGs cover roughly 1.2× more ground N–S than their `crop.json` bounds, so labels
-mapped through those bounds are stretched. Do not regenerate existing crops over
-old labels without a coordinate migration. New fetches preserve the requested
-extent.
+### Line and polygon proposals
 
-## 3. QGIS setup
+The labeler prefers `data_hires/frontier/predictions/<crop>.json` when present;
+otherwise it falls back to the legacy Codex `filled.png` path.
 
-1. Build terrain for the AOI:
-   ```bash
-   uv run earthmark terrain --region az --aoi perry_mesa --resolution 1
-   ```
-2. Create the label GeoPackage:
-   ```bash
-   uv run earthmark labels init --aoi perry_mesa --out data/labels/az_labels.gpkg
-   ```
-   This creates layers `features`, `negatives`, and `review` in `data/labels/az_labels.gpkg`.
-3. Open QGIS. Add:
-   - `data/derived/<aoi>/stack.tif` (band 1 = LRM, band 2 = hillshade, band 3 = slope);
-   - `data/derived/<aoi>/hillshade_315.tif` and `hillshade_45.tif`;
-   - `data/derived/<aoi>/lrm_10m.tif`;
-   - `data/labels/az_labels.gpkg` layers.
-4. Style `features` points red, polygons yellow, `negatives` polygons blue with 40% opacity.
+- Frontier proposals with `kind: "line"` become wall-line proposals. Their
+  geometry is simplified and adopting one appends it to the human `lines`
+  array.
+- Frontier polygon proposals are smoothed (Chaikin iterations, simplification,
+  and a near-rectangle fit when the fill ratio is high) before display.
+- Proposals are deduplicated by overlap/IoU and sorted by score and area.
+- Legacy Codex fragments are merged, slivers and road/wall artifacts are
+  dropped, and the result is filtered by area before display.
 
-The GeoPackage is the source of truth. There is no `labels import` command in this release; edit the layer directly.
+Proposals are drafts, not labels. Adopting one copies its geometry into your
+editable human geometry; review and correct it before relying on it.
 
-## 4. Drawing features
+## 4. Audit guard
 
-For each visible structure:
+Every save calls the store's audit check. A crop whose status is not exactly
+`verified` is rejected with HTTP 400:
 
-1. Draw a **point** at the centre of the structure.
-2. If the structure is larger than 10 m across, also draw a **polygon** around the wall, mound, or enclosure. The polygon is the preferred geometry.
-3. Fill the fields:
-
-| Field | Value |
-|---|---|
-| `feature_id` | stable id, e.g. `az-perry-0001` |
-| `site_id` | registry id or `manual-<aoi>-<n>` |
-| `type` | canonical type from the taxonomy |
-| `confidence` | `high`, `medium`, or `low` |
-| `annotator` | your initials or name |
-| `date` | ISO date |
-| `notes` | what is visible, which rendering, alternative explanations |
-| `split` | leave blank for assignment, or set `0` for test |
-| `sensitive` | `true` for restricted locations |
-
-Rules:
-
-- Use `unknown_structure` when the geometry is clear but the type is not. Do not guess.
-- Draw only what is visible in the terrain. Do not trace from satellite imagery or memory.
-- Check at least two renderings: hillshade 315° and LRM. If the feature appears in only one, lower confidence.
-- Consider natural alternatives: rock outcrop, lava edge, drainage, tree throw, modern berm, road, stock tank, fenceline, graded pad.
-- Cliff dwellings and petroglyphs are out of scope: they have no terrain expression at 1 m.
-- Structures smaller than 10 m are out of scope.
-
-## 5. Drawing negatives
-
-For each 256 m chip with no visible structure:
-
-1. Draw a polygon covering the chip.
-2. Set `negative_id`, `site_id`, `type` (`natural` or `modern` when identifiable), `notes`, `aoi`, `split`, `sensitive`.
-3. Prefer hard negatives: rocky terrain, lava, agricultural terracing, modern earthworks, and places the model scored highly.
-4. Do not use negatives that contain a feature you chose not to label.
-
-The pilot has 0 negative polygons; the negative crops were sampled automatically. Manual negatives are required for a credible false-positive estimate.
-
-## 6. Double annotation
-
-- Randomly select 10% of features for a second annotator.
-- Both annotators work independently, without seeing each other's geometry.
-- Compare centres. Target agreement is <15 m.
-- If agreement is worse, discuss the feature type and rendering, then adjudicate.
-- Record disagreements in the `review` layer: `review_id`, `feature_id`, `status` (`agree`, `disagree`, `adjudicated`), `notes`.
-
-## 7. Splits
-
-After annotation:
-
-- Force Circlestone and Cane Spring into fold 0.
-- Keep Queen Valley in fold 0.
-- Group by site so no feature from a test site appears in training.
-- Stratify by type and region where counts allow.
-- Ensure fold 0 has at least 10 features.
-- No chip within 1 km of a test site may appear in training.
-
-Splits live in `data/labels/splits.json`. The pilot's file is backed up as `splits_pilot_backup.json`; do not overwrite it without keeping the provenance.
-
-## 8. Rebuilding the dataset
-
-After editing the GeoPackage:
-
-```bash
-uv run earthmark labels validate --region az
-uv run earthmark labels rasterize --gpkg data/labels/az_labels.gpkg \
-  --stack data/derived/perry_mesa/stack.tif \
-  --out data/labels/perry_mesa_heatmap.tif --sigma 6
-uv run earthmark patches build --region az --resolution 1 --size 112
-uv run earthmark chips build --region az --resolution 1 --size 512
+```text
+crop '<name>' is not audit-verified; labeling is frozen
 ```
 
-Use `sigma 20` only for weak labels. Manual polygons use `sigma 6` or a polygon rasterisation.
+`existing_labels` and `unverified` crops can be opened for context, but they
+cannot be edited or saved. This is deliberate: it prevents accidental
+relabeling of the nine training/reference crops and prevents new labels on
+unaudited rasters.
 
-Validation checks:
+## 5. Autosave, drafts, and image cache busting
 
-- required fields and Arizona bounds;
-- duplicate ids and duplicate geometry;
-- class counts;
-- split isolation;
-- sensitivity flags.
+- Saves are atomic JSON writes under `data_hires/human_labels/<crop>.json`.
+- Unsaved work is also mirrored to browser `localStorage`. A draft is restored
+  only when the backend copy is empty; otherwise the backend wins and the stale
+  draft is discarded.
+- The task payload embeds a modification-time version in each image URL:
+  `/images/<crop>.png?v=<mtime>` and `/lidar/<crop>.png?v=<mtime>`. Images are
+  served with `Cache-Control: no-store`, and the frontend keys its in-memory
+  image cache by that versioned URL. A re-rendered crop therefore cannot leave
+  a stale raster underneath the label overlay. Do not strip the `?v=` query or
+  hand-cache the image URLs.
 
-Run `labels validate` before building crops. A failing validation is a stop, not a warning.
+## 6. Reset behavior
 
-## 9. What the pilot still lacks
+The UI's **Reset all labeler labels** button requires an explicit confirmation.
 
-- 0 manual features (target 60-120).
-- 0 manual negatives (target 600-1,000).
-- 0 double-annotated features.
-- 0 analyst-filled verification packets.
-- 0 field checks.
+- The server copies the whole `data_hires/human_labels/` directory to
+  `data_hires/human_labels.backup-<UTC timestamp>/`.
+- It then deletes the per-crop `*.json` files in the live directory.
+- It does **not** modify `data_hires/labels/human.gpkg` or any training
+  GeoPackage.
+- The browser clears its local drafts and reloads.
 
-Until those exist, the model is trained on weak site centres, and the evaluation measures how well it reproduces a noisy point set, not how well it finds structures.
+Opening `/?reset=1` is different: it clears only `localStorage` drafts and
+removes the query string. It does not touch server-side label JSON.
 
-## 10. Ethics of annotation
+## 7. Export
+
+`Download GeoJSON` calls `/api/export.geojson`. The same export routine writes
+both `data_hires/labels/human.geojson` and `data_hires/labels/human.gpkg` from
+the current `human_labels/*.json` files.
+
+**Do not use the export button while `data_hires/labels/human.gpkg` is the
+frozen reference.** The export replaces that file with only the crops present
+in `data_hires/human_labels/`, which would destroy the 102-feature reference
+set. Until the export destination is separated, treat
+`data_hires/human_labels/*.json` as the work product and do not run the export
+endpoint.
+
+## 8. What to draw
+
+- Draw only what is visible in the terrain rendering.
+- Check at least two renderings (hillshade and local relief model). Lower
+  confidence when a feature appears in only one.
+- Consider natural and modern alternatives: rock outcrop, lava edge, drainage,
+  tree throw, modern berm, road, stock tank, fenceline, graded pad.
+- Cliff dwellings and petroglyphs have no reliable 1 m terrain expression and
+  are out of scope.
+- The evaluator currently scores references `>=5 m²`. That is an evaluation
+  rule, not permission to omit visible small walls; do not pad geometry to
+  cross the threshold.
+- Use notes for visibility, rendering, and alternative explanations. Notes
+  autosave with the geometry.
+
+## 9. Historical weak-label protocol (superseded)
+
+The original pilot created 47 weak point labels from OSM/NRHP/seed/Instagram
+records, rasterized them with a 20 m Gaussian, and sampled negative crops
+automatically. Those labels are site centres, not structure footprints, and
+the pilot evaluation was negative. They are retained only to reproduce the
+archived hres results. Do not add weak labels, do not bootstrap training from
+them, and do not use them for new frontier evaluation.
+
+## 10. Ethics
 
 - Do not annotate restricted locations in a public notebook or shared screen.
 - Keep Queen Valley and any user-supplied restricted site in `data/private/`.
 - Do not upload sensitive coordinates to a cloud annotation service.
 - Do not publish screenshots that include coordinates or a recognisable extent.
-- If a feature may be a burial, shrine, or other sensitive place, stop and consult; do not add it to a public dataset.
+- If a feature may be a burial, shrine, or other sensitive place, stop and
+  consult; do not add it to a public dataset.

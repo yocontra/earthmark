@@ -20,6 +20,12 @@ from shapely.ops import unary_union
 from shapely.validation import make_valid
 from torch.utils.data import Dataset
 
+from .crop_audit import (
+    STATUS_EXISTING_LABELS,
+    STATUS_VERIFIED,
+    CropAuditError,
+    load_crop_audit,
+)
 from .crops import (
     build_bounds_views,
     build_crop_views,
@@ -38,24 +44,6 @@ SAMPLE_PATH: Final[Path] = Path("data_hires/labels/sample_frozen.gpkg")
 HUMAN_PATH: Final[Path] = Path("data_hires/labels/human.gpkg")
 BOOTSTRAP_PATH: Final[Path] = Path("data_hires/labels/ai_bootstrap.gpkg")
 SAMPLE_CROPS: Final[frozenset[str]] = frozenset({"circlestone", "cane_spring", "queen_valley"})
-BOOTSTRAP_NEGATIVES: Final[tuple[str, ...]] = (
-    "besh_ba_gowah",
-    "elden_pueblo",
-    "flagstaff",
-    "gila_basin",
-    "homolovi",
-    "mercer",
-    "pueblo_grande",
-    "wupatki_pueblo",
-    "heldout_01",
-    "heldout_02",
-    "heldout_04",
-    "heldout_05",
-    "heldout_06",
-    "heldout_07",
-    "heldout_08",
-    "heldout_11",
-)
 
 
 def _targets(
@@ -132,6 +120,16 @@ def build_arizona_instance_tiles(
         raise FileNotFoundError(msg)
     human = gpd.read_file(root / HUMAN_PATH, layer="features", engine="pyogrio")
     all_crops = sorted(str(crop) for crop in human["crop"].unique())
+    statuses = load_crop_audit(root)
+    rejected = {
+        crop: statuses.get(crop, "missing")
+        for crop in all_crops
+        if statuses.get(crop) not in {STATUS_VERIFIED, STATUS_EXISTING_LABELS}
+    }
+    if rejected:
+        detail = ", ".join(f"{crop}={status}" for crop, status in sorted(rejected.items()))
+        msg = f"crop audit rejects human positive crops: {detail}"
+        raise CropAuditError(msg)
     human_area = human.to_crs(26912).area
     human_filtered = human.loc[human_area >= float(min_area_m2)].copy()
     records: list[dict[str, Any]] = []
@@ -243,7 +241,10 @@ def build_bootstrap_instance_tiles(
     out_dir: Path,
     min_area_m2: float = 5.0,
 ) -> dict[str, Any]:
-    """Build fixed-GSD instance tiles from AI-bootstrap and negative crops (zero human/sample leak)."""
+    """Build fixed-GSD tiles from audit-verified AI-bootstrap positives only.
+
+    Zero human/sample leak and no auto-generated empty "negative" pueblos.
+    """
     human_path = root / HUMAN_PATH
     bootstrap_path = root / BOOTSTRAP_PATH
     if not human_path.is_file():
@@ -265,12 +266,29 @@ def build_bootstrap_instance_tiles(
     bootstrap_filtered = (
         bootstrap.loc[boot_area >= float(min_area_m2)].copy() if len(bootstrap) else bootstrap
     )
-    target_crops = sorted(
-        (boot_crops | {c for c in BOOTSTRAP_NEGATIVES if c not in forbidden})
-    )
+    statuses = load_crop_audit(root)
+    rejected_boot = {
+        crop: statuses.get(crop, "missing")
+        for crop in boot_crops
+        if statuses.get(crop) != STATUS_VERIFIED
+    }
+    if rejected_boot:
+        detail = ", ".join(
+            f"{crop}={status}" for crop, status in sorted(rejected_boot.items())
+        )
+        msg = f"crop audit rejects bootstrap positive crops: {detail}"
+        raise CropAuditError(msg)
+    # Never synthesize empty-mask "negative" tiles for named pueblos: only emit
+    # a tile when that verified crop actually has bootstrap polygons.
+    target_crops = sorted(boot_crops)
     records: list[dict[str, Any]] = []
+    empty_positives: list[str] = []
     for crop_name in target_crops:
         if crop_name in forbidden:
+            continue
+        group = bootstrap_filtered[bootstrap_filtered["crop"].astype(str) == crop_name]
+        if group.empty:
+            empty_positives.append(crop_name)
             continue
         meta = crop_meta(root, crop_name)
         if not meta:
@@ -282,7 +300,6 @@ def build_bootstrap_instance_tiles(
         views = np.concatenate(
             [terrain[:6], build_naip_bands(root, crop_name, bounds, size=size)], axis=0
         )
-        group = bootstrap_filtered[bootstrap_filtered["crop"].astype(str) == crop_name]
         targets = _targets(
             group.reset_index(drop=True),
             size=size,
@@ -315,6 +332,7 @@ def build_bootstrap_instance_tiles(
         "gsd_m": INSTANCE_GSD_M,
         "min_area_m2": float(min_area_m2),
         "forbidden_overlap": [],
+        "empty_positives_skipped": sorted(empty_positives),
         "tiles": records,
     }
     out_dir.parent.mkdir(parents=True, exist_ok=True)

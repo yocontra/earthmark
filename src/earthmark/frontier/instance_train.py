@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, Final
 
@@ -12,6 +13,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from ..model import resolve_device
+from .crop_audit import CropAuditError, filter_audited_crops, load_crop_audit
 from .instance_data import InstancePatchDataset
 from .instance_model import (
     DEFAULT_THRESHOLDS,
@@ -23,6 +25,40 @@ GRAD_ACCUM: Final[int] = 1
 INTERNAL_VAL_BOOTSTRAP: Final[frozenset[str]] = frozenset(
     {"casa_grande", "lomaki", "wupatki_s2"}
 )
+FROZEN_SAMPLE_CROPS: Final[frozenset[str]] = frozenset(
+    {"circlestone", "cane_spring", "queen_valley"}
+)
+
+
+def filter_training_tiles(
+    paths: Iterable[Path],
+    *,
+    statuses: Mapping[str, str],
+    allow: Iterable[str] = (),
+) -> list[Path]:
+    """Keep trainable, audited tiles and reject unverified/excluded ones.
+
+    Frozen sample crops are always dropped. Every other tile must be audit
+    ``verified`` or ``existing_labels`` unless listed in ``allow``; a rejected
+    tile raises instead of silently shrinking the training set.
+    """
+    candidates = [
+        path for path in sorted(paths) if path.stem not in FROZEN_SAMPLE_CROPS
+    ]
+    eligible, rejected = filter_audited_crops(
+        (path.stem for path in candidates),
+        statuses,
+        allow=allow,
+        include_existing_labels=True,
+    )
+    if rejected:
+        detail = ", ".join(
+            f"{crop}={status}" for crop, status in sorted(rejected.items())
+        )
+        msg = f"crop audit rejects training tiles: {detail}"
+        raise CropAuditError(msg)
+    keep = set(eligible)
+    return [path for path in candidates if path.stem in keep]
 
 
 def train_instance_localizer(
@@ -39,15 +75,20 @@ def train_instance_localizer(
     pretrained: bool = False,
     exclude: set[str] | None = None,
     include_bootstrap: bool = False,
+    allow_crops: set[str] | None = None,
 ) -> dict[str, Any]:
     if domain != "arizona_instance":
         msg = f"unsupported instance domain {domain!r}"
         raise ValueError(msg)
     tile_dir = manifest.parent / "raw" / "arizona" / "instance_tiles"
-    blocked = set(exclude or ()) | {"circlestone", "cane_spring", "queen_valley"}
-    paths = [
-        path for path in sorted(tile_dir.glob("*.npz")) if path.stem not in blocked
-    ]
+    blocked = set(exclude or ())
+    statuses = load_crop_audit(manifest.resolve().parents[2])
+    allow = set(allow_crops or ())
+    paths = filter_training_tiles(
+        (path for path in tile_dir.glob("*.npz") if path.stem not in blocked),
+        statuses=statuses,
+        allow=allow,
+    )
     if not paths:
         msg = f"no instance training tiles in {tile_dir}"
         raise FileNotFoundError(msg)
@@ -57,11 +98,11 @@ def train_instance_localizer(
         if not boot_dir.is_dir():
             msg = f"bootstrap tiles missing: {boot_dir}"
             raise FileNotFoundError(msg)
-        boot_train_paths = [
-            path
-            for path in sorted(boot_dir.glob("*.npz"))
-            if path.stem not in blocked
-        ]
+        boot_train_paths = filter_training_tiles(
+            (path for path in boot_dir.glob("*.npz") if path.stem not in blocked),
+            statuses=statuses,
+            allow=allow,
+        )
         training_paths.extend(boot_train_paths)
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed)

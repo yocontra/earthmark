@@ -1,26 +1,52 @@
 # Earthmark
 
-Open LiDAR candidate detector for ancestral earthworks in the US Southwest. Earthmark turns public 1 m lidar into bare-earth terrain derivatives, screens them with a label-efficient patch classifier plus a context U-Net, and packages every shortlisted candidate for desk review. The Arizona pilot is a **negative result**: the detector does not yet work well enough to screen at scale.
+An experimental open LiDAR pipeline for ancestral earthworks in the US Southwest. Earthmark turns public 1 m lidar into bare-earth terrain derivatives, screens them with a label-efficient patch classifier plus a context U-Net, and packages shortlisted candidates for desk review. The Arizona pilot is a **negative result**: the detector does not yet work well enough to screen at scale.
 
 ![Circlestone in 1 m lidar: hillshade 315° (left) and 10 m local relief model (right). The known ring is visible but faint. The pilot model missed it; its nearest candidate is 884 m away.](docs/images/circlestone-1m.jpg)
 
 *Circlestone, a known circular stone enclosure, in 1 m USGS 3DEP terrain. The ring is visible as a low-contrast circle near the centre of each panel. The pilot model's nearest candidate to this ring is 884 m away; its top-ranked candidate is 1,934 m away.*
 
-## Hi-res structure-boundary model
+## Current status
 
-The next stage is a 0.5 m lidar **structure-footprint** model, not a coarse
-candidate-centre model: six-band terrain (dem, 5 m SLRM, 5 m SVF, 5 m positive
-openness, slope, hillshade), filled manual polygons, AOI-first U-Net masks, and
-bbox centre/corner/IoU/boundary gates. See [docs/HIRES.md](docs/HIRES.md) for
-the exact commands, preflight measurements, and the current blockers (QL1 at
-Cane Spring, missing manual polygons/held-out labels, no field access).
+There is no passing detector and no frontier release. The latest strict
+frontier evaluation is `runs/omni/v6/acceptance.json`: `passed: false`, with
+**4 of 12 gates passing**. `runs/omni/v5/acceptance.json` is also `false` at
+4/12. Thresholds are not lowered.
+
+- **Passing gates:** Chactún AP `0.7785` / IoU `0.6164`; Micro-Jev external
+  ECE `0.0277` / Brier `0.0777`.
+- **Arizona:** 56 references `>=5 m²`, three-fold leave-crop-out recall
+  `0.0179`, precision `0.0083`, false-positive area `0.008 km²/km²`; the four
+  frozen samples are `0/4`. The Arizona v1 AI-bootstrap model is **not
+  production ready**.
+- **UK/Ireland:** unavailable in v6 and failing in v5. No suite-wide pass.
+- **Blocked on labels:** only 7 crops are audit-verified for new annotation;
+  29 are excluded, 15 are unverified/hold, and 9 have existing read-only
+  labels. `46/102` human polygons are `<5 m²`, so even perfect recall on every
+  `>=5 m²` reference caps recall at `0.549`, below the `0.60` gate. New
+  enclosure-scale operator labels are required before any promotion.
+
+See [`docs/FRONTIER.md`](docs/FRONTIER.md) for the gate table and
+[`docs/ANNOTATION.md`](docs/ANNOTATION.md) for the labeler protocol. The legacy
+hres pilot results below are archived negative results, not current frontier
+status.
+
+## Structure-boundary track
+
+A separate 0.5 m lidar structure-footprint track uses six-band terrain, filled
+manual polygons, AOI-first U-Net masks, and centre/corner/IoU/boundary gates.
+It remains experimental and does not change the status above. See
+[`docs/HIRES.md`](docs/HIRES.md) for its blockers: QL1 coverage at Cane Spring,
+missing manual polygons/held-out labels, and no field access.
+
 
 ## What this is
 
 - A reproducible pipeline for public LiDAR: 3DEP 1 m DEM → hillshade, slope, 10 m local relief model → 3-band terrain stack → ranked candidates.
 - A candidate detector, not a classifier of archaeological meaning. Every output is a place for a human to look.
 - An open evaluation harness with held-out folds, false-positive rates, and explicit failure cases.
-- A pilot on Arizona: 15 configured AOIs, terrain built for 13 at the time of writing, model trained on 47 weak labels and evaluated on 4 records from 3 locations.
+- Current work: audited manual labeling on 7 verified crops and strict evaluation of the frontier stack.
+- An archived pilot on Arizona: 15 configured AOIs, terrain built for 13, trained on 47 weak labels and evaluated on 4 records from 3 locations.
 
 ## What this is not
 
@@ -28,11 +54,14 @@ Cane Spring, missing manual polygons/held-out labels, no field access).
 - Not a substitute for tribal or State Historic Preservation Office review. New-site locations should not be published before that review.
 - Not a claim of parity with field-confirmed work. Sakai et al. (2024) field-confirmed 303 Nazca geoglyphs; this pilot has zero field-confirmed sites.
 - Not a "discovery" engine. The registry uses "candidate" and "potential earthwork"; no finding here meets the L3 bar for a discovery claim.
-- Not a structure-polygon model. The training labels are weak site centres, not hand-drawn walls or mounds.
+- Not a finished structure-polygon model. The archived pilot trained on weak site centres, not hand-drawn walls; the current manual labeling covers only 7 audit-verified crops and has not produced a passing model.
 
-## Results
+## Results (archived hres pilot)
 
-The pilot and the generalized run are both reported as negative results. The patch classifier fits its validation crops, but candidate-level performance on held-out weak labels is at or below chance.
+These are pre-fix historical numbers from the legacy hres pilot; they do not
+report frontier status. The pilot and the generalized run are both reported as
+negative results. The patch classifier fits its validation crops, but
+candidate-level performance on held-out weak labels is at or below chance.
 
 ### Training (folds 2-4 train, fold 1 validate; fold 0 untouched)
 
@@ -65,7 +94,7 @@ The run artifact `runs/patch_unet_test/metrics.json` records `fp_per_km2 = 17.44
 - **Queen Valley**: missed. Nearest candidate 408 m from the seed coordinate; score 0.476, Rank III.
 - **Rank I**: 23 Rank I candidates on the seed test, none matching a held-out label. The ranker is not usable as a triage queue yet.
 
-### Gate status
+### Historical pilot gate status
 
 | Gate | Target | Actual | Status |
 |---|---|---|---|
@@ -73,7 +102,7 @@ The run artifact `runs/patch_unet_test/metrics.json` records `fp_per_km2 = 17.44
 | False positives | ≤ 2 / km² | 4.53 / km² | fail |
 | Fold-0 structures within 30 m | ≥ 50% (5 of first 10) | 2 of 4 (50%); only 1 one-to-one match | partially met, n=4 |
 | Circlestone | ≤ 30 m | 884 m | fail |
-| Cane Spring | ≤ 30 m | 11 m, Rank III | pass on distance only |
+| Cane Spring | ≤ 30 m | 11 m, Rank III | distance only; not a pass |
 | Queen Valley | ≤ 30 m | 408 m | fail |
 | Screening efficiency | ≤ 20 suggestions per finding | 158 | fail |
 | Rank I precision | ≥ 0.5 | 0.0 | fail |
@@ -97,13 +126,13 @@ A post-run audit found defects that make the pilot's validation and patch-test n
 - **U-Net metrics are last-epoch.** The model card's AP 0.347 and Dice 0.180 are last-epoch values; best-checkpoint metrics were not recorded.
 - **Duplicate test label.** The 4 test labels are 3 physical locations: Cane Spring has both a seed label and an Instagram label 0 m apart.
 
-FixAudit has landed (99 tests pass; ruff and ty clean). The harness now groups physical sites at 100 m, rejects cross-split crops, filters ground truth by fold/AOI, derives area from the stack, records best-epoch metrics, dedupes at 50 m, applies manual-low-confidence sigma, and uses lattice-aware overlays. These fixes were not used to recompute the pilot numbers above: the 0.883 validation AP, 0.921 patch-test AP, and candidate metrics are the pre-fix historical result. The generalized retrain is final and negative; see below.
+Harness fixes landed after this pilot. The harness now groups physical sites at 100 m, rejects cross-split crops, filters ground truth by fold/AOI, derives area from the stack, records best-epoch metrics, dedupes at 50 m, applies manual-low-confidence sigma, and uses lattice-aware overlays. These fixes were not used to recompute the pilot numbers above: the 0.883 validation AP, 0.921 patch-test AP, and candidate metrics are the pre-fix historical result. The generalized retrain is archived and negative; see below.
 
 ### Findings registry
 
 The verification packet generator wrote **16 candidates**, all in the Circlestone AOI, ranks I-II-III. None is for Cane Spring or Queen Valley. All 16 carry `verification_level = L1_lidar` because lidar renderings exist; no analyst has recorded observations, `reviewer` is blank, and `screening_minutes` is 0. All 16 are withheld (`public = false`, `sensitive = true`); the public site build is intentionally empty until review. The private review build shows the full atlas. There are **no L2 corroborated findings and no L3 reviewed findings**. See `docs/FINDINGS.md`.
 
-### Generalization run (final, negative)
+### Generalization run (archived, negative)
 
 A second run used 82 labels (fold 0 = 12), 1,104 positive / 2,824 negative patch crops, and 217 positive / 651 negative chips from 13 terrain AOIs and a 709-record registry filtered to 273 target records. The patch classifier reached validation AP 0.889 (10 epochs; best epoch 6). The U-Net was bounded to 3 epochs by executor time and reached validation AP 0.198 and Dice 0.096.
 
@@ -111,7 +140,7 @@ Held-out test: 9 ground-truth features over 169.18 km² (Tucson plus the three s
 
 Conclusion: the generalized model is not usable. Both the pilot and the general run are negative results. No working Arizona, Maya, or 50-state detector is claimed.
 
-## How it works
+## How the archived hres pilot worked
 
 1. **Region adapter.** The 3DEP adapter queries The National Map for 1 m DEM and lidar tiles, caches manifests, and retries rate limits. Arizona is the first configuration; the interface is national.
 2. **Terrain stack.** Each AOI is clipped with a 200 m buffer, checked for ≥95% valid 1 m data, and rendered as hillshade 315°, hillshade 45°, slope, and a 10 m local relief model. The model input is `[LRM, hillshade 315°, slope]`, normalised to [0, 1].
@@ -121,7 +150,7 @@ Conclusion: the generalized model is not usable. Both the pilot and the general 
 6. **Desk verification.** Each shortlisted candidate gets hillshades, LRM, slope, a satellite panel, model overlays, context JSON, and a notes file. Analyst review is the missing step.
 7. **Evaluation.** One-to-one matching within `max(15 m, 0.5 × feature diameter)`, AP, precision/recall, FP/km², bootstrap CIs by site, and a screening ratio.
 
-Full detail: [`docs/METHODS.md`](docs/METHODS.md). Metrics: [`docs/RESULTS.md`](docs/RESULTS.md). Failure analysis: [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md).
+Full detail of the archived pilot: [`docs/METHODS.md`](docs/METHODS.md). Metrics: [`docs/RESULTS.md`](docs/RESULTS.md). Failure analysis: [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md).
 
 ## How this differs from prior work
 
@@ -153,35 +182,22 @@ Requires Python 3.14+, [`uv`](https://docs.astral.sh/uv/), GDAL, and PDAL.
 brew install pdal gdal
 uv sync --extra dev
 
-# Label structures in the browser harness
+# Annotate only audit-verified crops.
 uv run python -m scripts.labeling.app --port 8765
 
-# Audit 3DEP coverage for the configured AOIs
-uv run earthmark coverage --region az --out data/regions/az_coverage.csv
-
-# Fetch and render one AOI
-uv run earthmark fetch --region az --aoi circlestone --kind dem
-uv run earthmark terrain --region az --aoi circlestone --resolution 1
-
-# Build weak labels, crops, and chips
-uv run earthmark labels bootstrap --region az
-uv run earthmark patches build --region az --resolution 1 --size 112
-uv run earthmark chips build --region az --resolution 1 --size 512
-
-# Train and evaluate
-uv run earthmark train --config configs/train_az.yaml
-uv run earthmark eval compare --runs "baseline_random baseline_classical baseline_dino patch_unet_test"
-
-# Local inference and desk packets
-uv run earthmark infer --aoi circlestone
-uv run earthmark findings verify --limit 200
-
-# Static site and release gate
-uv run python web/build.py
-uv run earthmark release-check
+# Reproduce the current strict evaluation read-only.
+uv run earthmark frontier evaluate --run-id v6 --suites chactun,arizona,uk,ireland --strict
 ```
 
-`make` wraps the same commands. The full pipeline is documented in [`docs/METHODS.md`](docs/METHODS.md). Manual annotation replaces the weak labels; see [`docs/ANNOTATION.md`](docs/ANNOTATION.md).
+Open `http://127.0.0.1:8765/`. The labeler lists the 7 verified crops and the
+9 existing-label crops. Only verified crops accept saves; existing-label crops
+are read-only. See [`docs/ANNOTATION.md`](docs/ANNOTATION.md) for the audit
+statuses, line and polygon proposals, autosave/draft handling, image cache
+busting, reset behavior, and the export warning.
+
+Do not bootstrap weak labels, build patches/chips, train, or infer on frozen
+sample crops as part of the current workflow. The legacy pilot commands are
+archived with the results above and do not represent the current state.
 
 ## Model and data
 

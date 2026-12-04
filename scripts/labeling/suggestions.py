@@ -102,9 +102,7 @@ def load_suggestions(crop: str, meta: dict[str, Any], root: Path) -> list[dict[s
     # Only fall back when the vector artifact produced no usable shape at all.
     if not fragments:
         red = _load_red_fragments(crop, root, meta)
-        return _suggestions_from_fragments(
-            crop, red, meta, merge_px=MERGE_BUFFER_PX, filters=True
-        )
+        return _suggestions_from_fragments(crop, red, meta, merge_px=MERGE_BUFFER_PX, filters=True)
     return []
 
 
@@ -163,7 +161,7 @@ def _load_frontier_predictions(crop: str, root: Path) -> list[dict[str, Any]]:  
         return []
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except OSError, json.JSONDecodeError:
         return []
     proposals = payload.get("proposals", []) if isinstance(payload, dict) else []
     if not isinstance(proposals, list):
@@ -178,13 +176,13 @@ def _load_frontier_predictions(crop: str, root: Path) -> list[dict[str, Any]]:  
         score = proposal.get("score", 0.0)
         try:
             score_float = float(score)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             score_float = 0.0
         name = str(proposal.get("name") or f"{crop} frontier {index + 1}")
         kind = str(proposal.get("kind", "polygon"))
         try:
             coords = [(float(point[0]), float(point[1])) for point in points]
-        except (TypeError, ValueError, IndexError):
+        except TypeError, ValueError, IndexError:
             continue
         if kind == "line":
             if len(coords) < MIN_LINE_POINTS:
@@ -231,8 +229,13 @@ def _load_frontier_predictions(crop: str, root: Path) -> list[dict[str, Any]]:  
 def _dedupe_suggestions(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Keep larger proposals when boxes overlap heavily or contain one another."""
     kept: list[dict[str, Any]] = []
+    line_keys: set[tuple[tuple[float, float], ...]] = set()
     for item in sorted(items, key=lambda value: -float(value.get("area_px", 0.0))):
         if item.get("kind") == "line":
+            key = _line_key(item)
+            if key in line_keys:
+                continue
+            line_keys.add(key)
             kept.append(item)
             continue
         polygon = Polygon(item["points"])
@@ -251,6 +254,14 @@ def _dedupe_suggestions(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not duplicate:
             kept.append(item)
     return kept
+
+
+def _line_key(item: dict[str, Any]) -> tuple[tuple[float, float], ...]:
+    """Canonical key for an open line, ignoring direction and noise."""
+    points = tuple((round(float(x), 3), round(float(y), 3)) for x, y in item.get("points") or [])
+    if points and points[0] > points[-1]:
+        points = tuple(reversed(points))
+    return points
 
 
 # --- Geometry pipeline -------------------------------------------------------------------
@@ -358,7 +369,7 @@ def _smooth_part(part: Polygon, size: float) -> Polygon | None:
         if rectangle.area > 0 and candidate.area / rectangle.area >= RECTANGLE_FILL:
             candidate = rectangle
         return _clamp_polygon(candidate, size)
-    except (TypeError, ValueError, GEOSException):
+    except TypeError, ValueError, GEOSException:
         return None
 
 
@@ -444,8 +455,7 @@ def _aspect_and_fill(part: Polygon) -> tuple[float, float]:
     if len(corners) < QUAD_SIDES:
         return math.inf, 0.0
     sides = [
-        math.dist(corners[index], corners[(index + 1) % QUAD_SIDES])
-        for index in range(QUAD_SIDES)
+        math.dist(corners[index], corners[(index + 1) % QUAD_SIDES]) for index in range(QUAD_SIDES)
     ]
     longest = max(sides)
     shortest = min(sides)
@@ -474,10 +484,7 @@ def _dedupe(parts: list[tuple[Polygon, list[_Fragment]]]) -> list[tuple[Polygon,
 
 
 def _points(part: Polygon) -> list[list[float]]:
-    return [
-        [round(float(x), 3), round(float(y), 3)]
-        for x, y in part.exterior.coords[:-1]
-    ]
+    return [[round(float(x), 3), round(float(y), 3)] for x, y in part.exterior.coords[:-1]]
 
 
 def _unique_points(part: Polygon) -> list[tuple[float, float]]:
@@ -535,7 +542,7 @@ def _load_vector_fragments(crop: str, root: Path) -> list[_Fragment]:
         return []
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except OSError, json.JSONDecodeError:
         return []
     if not isinstance(payload, dict):
         return []
@@ -583,7 +590,7 @@ def _geometry_polygons(geometry: Any) -> list[Polygon]:
             # Filled outer footprint: ignore interior holes, matching the
             # annotation reference semantics for enclosures.
             candidate = Polygon(shell)
-        except (TypeError, ValueError, GEOSException):
+        except TypeError, ValueError, GEOSException:
             continue
         if candidate.is_empty:
             continue
@@ -604,7 +611,7 @@ def _ring(ring: Any) -> list[tuple[float, float]]:
             continue
         try:
             out.append((float(point[0]), float(point[1])))
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             continue
     return _dedupe_consecutive(out)
 
@@ -617,7 +624,7 @@ def _load_red_fragments(crop: str, root: Path, meta: dict[str, Any]) -> list[_Fr
     try:
         with Image.open(path) as image:
             rgb = np.asarray(image.convert("RGB"))
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return []
 
     red, green, blue = (rgb[..., index].astype(np.int16) for index in range(3))

@@ -241,3 +241,142 @@ def test_labeled_crop_regression_counts(crop: str, low: int, high: int) -> None:
     for item in suggestions:
         assert len(item["points"]) >= 3
         assert all(0.0 <= x <= 1024.0 and 0.0 <= y <= 1024.0 for x, y in item["points"])
+
+
+def test_frontier_line_proposals_survive_two_points_and_simplify(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "repo"
+    directory = root / "data_hires" / "frontier" / "predictions"
+    directory.mkdir(parents=True)
+    (directory / "test_crop.json").write_text(
+        json.dumps(
+            {
+                "proposals": [
+                    {
+                        "id": "line-short",
+                        "kind": "line",
+                        "points": [[10, 10], [30, 40]],
+                        "score": 0.2,
+                    },
+                    {
+                        "id": "line-collinear",
+                        "kind": "line",
+                        "points": [[100, 100], [150, 100], [200, 100]],
+                        "score": 0.3,
+                    },
+                    {
+                        "id": "poly",
+                        "kind": "polygon",
+                        "points": _square(300, 300, 340, 340),
+                        "score": 0.9,
+                    },
+                    {
+                        "id": "line-one-point",
+                        "kind": "line",
+                        "points": [[0, 0]],
+                        "score": 0.1,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    items = load_suggestions("test_crop", META, root)
+    by_id = {item["id"]: item for item in items}
+    assert by_id["line-short"]["kind"] == "line"
+    assert by_id["line-short"]["points"] == [[10.0, 10.0], [30.0, 40.0]]
+    assert by_id["line-collinear"]["kind"] == "line"
+    assert by_id["line-collinear"]["points"] == [[100.0, 100.0], [200.0, 100.0]]
+    assert by_id["poly"]["kind"] == "polygon"
+    assert len(by_id["poly"]["points"]) >= 3
+    assert "line-one-point" not in by_id
+
+
+def test_frontier_dedupes_polygons_and_lines(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    directory = root / "data_hires" / "frontier" / "predictions"
+    directory.mkdir(parents=True)
+    (directory / "test_crop.json").write_text(
+        json.dumps(
+            {
+                "proposals": [
+                    {
+                        "id": "poly-a",
+                        "kind": "polygon",
+                        "points": _square(100, 100, 200, 200),
+                        "score": 0.8,
+                    },
+                    {
+                        "id": "poly-b",
+                        "kind": "polygon",
+                        "points": _square(102, 102, 202, 202),
+                        "score": 0.7,
+                    },
+                    {
+                        "id": "line-a",
+                        "kind": "line",
+                        "points": [[0, 0], [10, 10]],
+                        "score": 0.5,
+                    },
+                    {
+                        "id": "line-b",
+                        "kind": "line",
+                        "points": [[10, 10], [0, 0]],
+                        "score": 0.4,
+                    },
+                    {
+                        "id": "line-c",
+                        "kind": "line",
+                        "points": [[0, 0], [20, 20]],
+                        "score": 0.3,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    items = load_suggestions("test_crop", META, root)
+    polygon_ids = [item["id"] for item in items if item["kind"] == "polygon"]
+    line_ids = [item["id"] for item in items if item["kind"] == "line"]
+    assert polygon_ids == ["poly-a"]
+    assert line_ids == ["line-a", "line-c"]
+
+
+def test_frontier_polygon_smoothing_removes_collinear_vertices(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    directory = root / "data_hires" / "frontier" / "predictions"
+    directory.mkdir(parents=True)
+    ring = [
+        [100, 100],
+        [150, 100],
+        [200, 100],
+        [200, 150],
+        [200, 200],
+        [150, 200],
+        [100, 200],
+        [100, 150],
+    ]
+    (directory / "test_crop.json").write_text(
+        json.dumps(
+            {
+                "proposals": [
+                    {
+                        "id": "poly",
+                        "kind": "polygon",
+                        "points": ring,
+                        "score": 0.9,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    (item,) = load_suggestions("test_crop", META, root)
+    points = item["points"]
+    assert len(points) < len(ring)
+    assert all(points[index] != points[index + 1] for index in range(len(points) - 1))
+    assert Polygon(points).is_valid

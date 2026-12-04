@@ -16,7 +16,7 @@ from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -128,15 +128,15 @@ def reset_labels() -> dict[str, Any]:
 
 
 @app.get("/api/export.geojson")
-def export_geojson() -> FileResponse:
+def export_geojson() -> JSONResponse:
     store = get_store()
     result = store.export()
     if not result.get("exported"):
         raise HTTPException(status_code=404, detail="no human labels to export")
-    return FileResponse(
-        store.geojson_path,
+    return JSONResponse(
+        store.geojson(),
         media_type="application/geo+json",
-        filename="human.geojson",
+        headers={"Content-Disposition": 'attachment; filename="earthmark-labels.geojson"'},
     )
 
 

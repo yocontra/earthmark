@@ -1,4 +1,4 @@
-.PHONY: setup coverage fetch terrain sites annotate labels patches chips eval train infer screen findings web release-check test
+.PHONY: setup coverage fetch terrain sites annotate labels patches chips eval train infer screen findings web release-check test reference-freeze reference-verify reference-guard
 
 setup:
 	uv sync
@@ -48,3 +48,12 @@ test:
 
 release-check:
 	uv run earthmark release-check
+
+reference-freeze:
+	uv run python scripts/freeze_reference_data.py
+
+reference-verify:
+	uv run python scripts/freeze_reference_data.py --verify
+
+reference-guard:
+	uv run python scripts/freeze_reference_data.py --guard-export "$(or $(DEST),data_hires/labels/reviewed_labels.gpkg)"

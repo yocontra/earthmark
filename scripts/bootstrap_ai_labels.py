@@ -18,6 +18,11 @@ import torch
 from segment_anything import SamPredictor, sam_model_registry
 from shapely.geometry import Polygon, box
 
+from earthmark.frontier.crop_audit import (
+    STATUS_EXCLUDED,
+    STATUS_VERIFIED,
+    load_crop_audit,
+)
 from earthmark.frontier.crops import build_crop_views, crop_meta
 
 ROOT_DEFAULT = Path(__file__).resolve().parents[1]
@@ -100,13 +105,25 @@ def _has_real_dem(root: Path, crop: str) -> bool:
     )
 
 
-def eligible_unlabeled_crops(root: Path) -> list[str]:
-    """Return sorted unlabeled crops that have annotation crops on disk."""
+def eligible_unlabeled_crops(root: Path, *, allow_unverified: bool = False) -> list[str]:
+    """Return sorted unlabeled crops that have annotation crops on disk.
+
+    Default targets must be audit ``verified``. ``allow_unverified`` admits
+    ``unverified``/unlisted crops for audit work but still refuses ``excluded``
+    and every forbidden human/sample crop.
+    """
     blocked = forbidden_crops(root)
+    statuses = load_crop_audit(root)
     crops: list[str] = []
     for meta_path in sorted((root / "data_hires" / "annotation_crops").glob("*.json")):
         crop = meta_path.stem
         if crop in blocked:
+            continue
+        status = statuses.get(crop)
+        if allow_unverified:
+            if status == STATUS_EXCLUDED:
+                continue
+        elif status != STATUS_VERIFIED:
             continue
         has_png = (root / "data_hires" / "annotation_crops" / f"{crop}.png").is_file()
         if has_png:
@@ -519,17 +536,37 @@ def main() -> None:
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--skip-sam", action="store_true")
     parser.add_argument("--from-raw", action="store_true")
+    parser.add_argument(
+        "--allow-unverified",
+        action="store_true",
+        help="permit audit-unverified (never excluded) crops for audit work",
+    )
     args = parser.parse_args()
 
     root = args.root.resolve()
     blocked = forbidden_crops(root)
+    statuses = load_crop_audit(root)
     if args.crops:
         targets = [c.strip() for c in args.crops.split(",") if c.strip()]
         bad = [c for c in targets if c in blocked]
         if bad:
-            raise ValueError(f"Refusing to AI-label forbidden human/sample crop(s): {bad}")
+            msg = f"Refusing to AI-label forbidden human/sample crop(s): {bad}"
+            raise ValueError(msg)
+        if args.allow_unverified:
+            excluded = [c for c in targets if statuses.get(c) == STATUS_EXCLUDED]
+            if excluded:
+                msg = f"Refusing to AI-label excluded crop(s): {excluded}"
+                raise ValueError(msg)
+        else:
+            unverified = [c for c in targets if statuses.get(c) != STATUS_VERIFIED]
+            if unverified:
+                msg = (
+                    "Refusing to AI-label audit-unverified crop(s): "
+                    f"{unverified}; pass --allow-unverified for audit work"
+                )
+                raise ValueError(msg)
     else:
-        targets = eligible_unlabeled_crops(root)
+        targets = eligible_unlabeled_crops(root, allow_unverified=args.allow_unverified)
 
     run_dir = root / "runs" / "omni" / args.run_id
     comp_dir = run_dir / "ai_bootstrap_composites"

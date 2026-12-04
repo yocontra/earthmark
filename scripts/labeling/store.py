@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from shapely.geometry import LineString, Polygon
+from shapely.geometry import LineString, Polygon, mapping
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -94,9 +94,7 @@ def _atomic_json_write(path: Path, payload: Json) -> None:
 
     path.parent.mkdir(parents=True, exist_ok=True)
     data = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
-    )
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -113,6 +111,22 @@ def _atomic_json_write(path: Path, payload: Json) -> None:
 def _atomic_unlink(path: Path) -> None:
     path.unlink(missing_ok=True)
     _fsync_dir(path.parent)
+
+
+def _asset_version(path: Path | None) -> int:
+    """Return a change detector for cache-busted image URLs.
+
+    ``st_mtime_ns`` changes whenever a raster is regenerated, including two
+    writes inside the same wall-clock second, so the browser cannot keep a
+    stale satellite or lidar tile.
+    """
+
+    if path is None:
+        return 0
+    try:
+        return int(path.stat().st_mtime_ns)
+    except OSError:
+        return 0
 
 
 def _coerce_points(raw: object, *, label: str) -> list[list[float]]:
@@ -136,8 +150,10 @@ def _coerce_points(raw: object, *, label: str) -> list[list[float]]:
         if not (math.isfinite(x) and math.isfinite(y)):
             message = f"{label} coordinates must be finite"
             raise InvalidGeometryError(message)
-        if points and abs(x - points[-1][0]) <= COORD_EPSILON and (
-            abs(y - points[-1][1]) <= COORD_EPSILON
+        if (
+            points
+            and abs(x - points[-1][0]) <= COORD_EPSILON
+            and (abs(y - points[-1][1]) <= COORD_EPSILON)
         ):
             continue
         points.append([x, y])
@@ -210,10 +226,11 @@ def _normalise_polygons(raw: object) -> list[list[list[float]]]:
         raise InvalidGeometryError(message)
     polygons: list[list[list[float]]] = []
     for item in raw:
+        # Label bodies submit plain coordinate rings.  A 2-point shape is a
+        # line, never a polygon, so it must not be coerced here even when the
+        # caller forgot to use the ``lines`` field.
         points = _coerce_points(item, label="polygon")
-        kind = str(item.get("kind", "polygon"))
-        minimum = MIN_LINE_POINTS if kind == "line" else MIN_POLYGON_POINTS
-        if len(points) < minimum:
+        if len(points) < MIN_POLYGON_POINTS:
             continue
         polygons.append(points)
     return dedupe_polygons(polygons)
@@ -257,7 +274,7 @@ def _clean_suggestions(raw: object, *, crop: str) -> list[Json]:
             points = _coerce_points(item.get("points"), label=f"{crop} suggestion")
         except InvalidGeometryError:
             continue
-        kind = str(item.get("kind", "polygon"))
+        kind = "line" if item.get("kind") == "line" else "polygon"
         minimum = MIN_LINE_POINTS if kind == "line" else MIN_POLYGON_POINTS
         if len(points) < minimum:
             continue
@@ -265,11 +282,11 @@ def _clean_suggestions(raw: object, *, crop: str) -> list[Json]:
         area = item.get("area_px", 0.0)
         try:
             score_value = float(score) if score is not None else 0.0
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             score_value = 0.0
         try:
             area_value = float(area) if area is not None else 0.0
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             area_value = 0.0
         cleaned.append(
             {
@@ -333,8 +350,7 @@ class LabelStore:
         self.human_dir = self.root / "data_hires" / "human_labels"
         self.labels_dir = self.root / "data_hires" / "labels"
         self.config_path = self.root / "configs" / "regions" / "az_hires.yaml"
-        self.gpkg_path = self.labels_dir / "human.gpkg"
-        self.geojson_path = self.labels_dir / "human.geojson"
+        self.gpkg_path = self.labels_dir / "reviewed_labels.gpkg"
         self.audit_path = self.root / "data_hires" / "audit" / "crop_audit.json"
         self._locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
@@ -344,13 +360,7 @@ class LabelStore:
 
     @staticmethod
     def _validate_crop(crop: str) -> None:
-        if (
-            not crop
-            or crop in {".", ".."}
-            or "/" in crop
-            or "\\" in crop
-            or "\x00" in crop
-        ):
+        if not crop or crop in {".", ".."} or "/" in crop or "\\" in crop or "\x00" in crop:
             raise CropNotFoundError(crop)
 
     def _lock(self, crop: str) -> threading.Lock:
@@ -427,7 +437,7 @@ class LabelStore:
             return self._empty_human()
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except OSError, json.JSONDecodeError:
             return self._empty_human()
         if not isinstance(payload, dict):
             return self._empty_human()
@@ -518,7 +528,7 @@ class LabelStore:
                 payload = json.loads(self.audit_path.read_text(encoding="utf-8"))
                 if isinstance(payload, dict) and isinstance(payload.get(crop), dict):
                     return {"status": "unverified", **payload[crop]}
-            except (OSError, json.JSONDecodeError):
+            except OSError, json.JSONDecodeError:
                 pass
         return {"status": "unverified"}
 
@@ -544,7 +554,7 @@ class LabelStore:
             hi_meta_path = lidar_path.with_name("meta.json")
             try:
                 hi_meta = json.loads(hi_meta_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except OSError, json.JSONDecodeError:
                 hi_meta = {}
             source = hi_meta.get("source", {}) if isinstance(hi_meta, Mapping) else {}
             quality = str(source.get("quality_level", "")).replace(" ", "") or "QL?"
@@ -562,8 +572,8 @@ class LabelStore:
             lidar_label = "Lidar 1 m preview"
         audit = self.audit(crop)
         image_path = self.crops_dir / f"{crop}.png"
-        image_version = int(image_path.stat().st_mtime) if image_path.is_file() else 0
-        lidar_version = int(lidar_path.stat().st_mtime) if lidar_path is not None else 0
+        image_version = _asset_version(image_path if image_path.is_file() else None)
+        lidar_version = _asset_version(lidar_path)
         return {
             "crop": crop,
             "half_m": meta.get("half_m"),
@@ -607,7 +617,7 @@ class LabelStore:
             return {}
         try:
             payload = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError):
+        except OSError, yaml.YAMLError:
             return {}
         if not isinstance(payload, Mapping):
             return {}
@@ -736,11 +746,10 @@ class LabelStore:
         return rows
 
     @staticmethod
-    def _write_frame(frame: Any, gpkg_path: Path, geojson_path: Path) -> None:
+    def _write_frame(frame: Any, gpkg_path: Path) -> None:
         gpkg_path.parent.mkdir(parents=True, exist_ok=True)
         token = uuid.uuid4().hex
         gpkg_tmp = gpkg_path.parent / f".{gpkg_path.name}.{token}.gpkg"
-        geojson_tmp = geojson_path.parent / f".{geojson_path.name}.{token}.geojson"
         try:
             frame.to_file(
                 gpkg_tmp,
@@ -749,28 +758,23 @@ class LabelStore:
                 engine="pyogrio",
                 index=False,
             )
-            frame.to_file(
-                geojson_tmp,
-                driver="GeoJSON",
-                engine="pyogrio",
-                index=False,
-            )
             _fsync_file(gpkg_tmp)
-            _fsync_file(geojson_tmp)
             gpkg_tmp.replace(gpkg_path)
-            geojson_tmp.replace(geojson_path)
             _fsync_dir(gpkg_path.parent)
         finally:
             gpkg_tmp.unlink(missing_ok=True)
-            geojson_tmp.unlink(missing_ok=True)
 
     def reset_labels(self) -> Json:
         """Back up and clear the per-crop labeler state, preserving training GPKG."""
         if not self.human_dir.is_dir():
             return {"cleared": 0, "backup": None}
-        backup = self.human_dir.with_name(
-            f"{self.human_dir.name}.backup-{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
-        )
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        base = self.human_dir.with_name(f"{self.human_dir.name}.backup-{stamp}")
+        backup = base
+        counter = 1
+        while backup.exists():
+            counter += 1
+            backup = base.with_name(f"{base.name}-{counter}")
         backup.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(self.human_dir, backup)
         cleared = 0
@@ -779,21 +783,40 @@ class LabelStore:
             cleared += 1
         return {"cleared": cleared, "backup": str(backup)}
 
+    def geojson(self) -> Json:
+        """Return the current review labels as an in-memory FeatureCollection.
+
+        The labeler must never write ``human.geojson`` (frozen evaluation
+        reference data); this payload is streamed to the browser instead.
+        """
+
+        features: list[Json] = []
+        for row in self._export_rows():
+            properties = {key: value for key, value in row.items() if key != "geometry"}
+            features.append(
+                {
+                    "type": "Feature",
+                    "properties": properties,
+                    "geometry": mapping(row["geometry"]),
+                }
+            )
+        return {"type": "FeatureCollection", "features": features}
+
     def export(self) -> Json:
         import geopandas as gpd  # noqa: PLC0415
+        from scripts.freeze_reference_data import assert_safe_export  # noqa: PLC0415
 
         with self._export_lock:
+            target = assert_safe_export(self.gpkg_path, root=self.root)
             rows = self._export_rows()
             if not rows:
-                _atomic_unlink(self.gpkg_path)
-                _atomic_unlink(self.geojson_path)
+                _atomic_unlink(target)
                 return {"exported": 0, "by_geometry": {}}
             frame = gpd.GeoDataFrame(rows, geometry="geometry", crs="EPSG:4326")
-            self._write_frame(frame, self.gpkg_path, self.geojson_path)
+            self._write_frame(frame, target)
             counts = frame["geometry_type"].value_counts().to_dict()
             return {
                 "exported": len(frame),
-                "path": str(self.gpkg_path),
-                "geojson": str(self.geojson_path),
+                "path": str(target),
                 "by_geometry": {str(key): int(value) for key, value in counts.items()},
             }
