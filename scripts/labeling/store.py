@@ -211,7 +211,9 @@ def _normalise_polygons(raw: object) -> list[list[list[float]]]:
     polygons: list[list[list[float]]] = []
     for item in raw:
         points = _coerce_points(item, label="polygon")
-        if len(points) < MIN_POLYGON_POINTS:
+        kind = str(item.get("kind", "polygon"))
+        minimum = MIN_LINE_POINTS if kind == "line" else MIN_POLYGON_POINTS
+        if len(points) < minimum:
             continue
         polygons.append(points)
     return dedupe_polygons(polygons)
@@ -255,7 +257,9 @@ def _clean_suggestions(raw: object, *, crop: str) -> list[Json]:
             points = _coerce_points(item.get("points"), label=f"{crop} suggestion")
         except InvalidGeometryError:
             continue
-        if len(points) < MIN_POLYGON_POINTS:
+        kind = str(item.get("kind", "polygon"))
+        minimum = MIN_LINE_POINTS if kind == "line" else MIN_POLYGON_POINTS
+        if len(points) < minimum:
             continue
         score = item.get("score", 0.0)
         area = item.get("area_px", 0.0)
@@ -272,6 +276,7 @@ def _clean_suggestions(raw: object, *, crop: str) -> list[Json]:
                 "id": item.get("id", index),
                 "source": str(item.get("source", "")),
                 "name": str(item.get("name", "")),
+                "kind": kind,
                 "points": points,
                 "score": score_value if math.isfinite(score_value) else 0.0,
                 "area_px": area_value if math.isfinite(area_value) else 0.0,

@@ -69,8 +69,16 @@ def index() -> FileResponse:
 
 
 @app.get("/api/tasks")
-def tasks() -> list[dict[str, Any]]:
-    return get_store().tasks()
+def tasks(*, include_unverified: bool = False) -> list[dict[str, Any]]:
+    rows = get_store().tasks()
+    if include_unverified:
+        return rows
+    return [
+        row
+        for row in rows
+        if isinstance(row.get("audit"), dict)
+        and row["audit"].get("status") in {"verified", "existing_labels"}
+    ]
 
 
 @app.get("/api/tasks/{crop}")

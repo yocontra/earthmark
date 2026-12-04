@@ -683,7 +683,10 @@ function visibleAI() {
   const hidden = new Set(state.human.suppressed_ai);
   return (task.ai || [])
     .map((item, index) => ({ item, index }))
-    .filter(({ item }) => item && Array.isArray(item.points) && item.points.length >= 3 && !hidden.has(String(item.id)));
+    .filter(({ item }) => {
+      if (!item || !Array.isArray(item.points) || hidden.has(String(item.id))) return false;
+      return item.points.length >= (item.kind === 'line' ? 2 : 3);
+    });
 }
 
 function refreshAll() {
@@ -927,6 +930,16 @@ function toggleReviewed() {
 /* ---------------- AI actions ---------------- */
 
 function adoptAI(item) {
+  if (item.kind === 'line') {
+    const line = cleanLine(item.points);
+    if (!line) { toast('Proposal has no usable geometry'); return; }
+    pushHistory();
+    state.human.lines.push(line);
+    markAIHidden(item.id);
+    state.sel = { kind: 'line', index: state.human.lines.length - 1 };
+    afterEdit(true);
+    return;
+  }
   const ring = cleanRing(item.points);
   if (!ring) { toast('Proposal has no usable geometry'); return; }
   pushHistory();
@@ -972,9 +985,15 @@ function acceptAllAI() {
   if (!items.length) return;
   pushHistory();
   for (const { item } of items) {
-    const ring = cleanRing(item.points);
-    if (!ring) continue;
-    state.human.polygons.push(ring);
+    if (item.kind === 'line') {
+      const line = cleanLine(item.points);
+      if (!line) continue;
+      state.human.lines.push(line);
+    } else {
+      const ring = cleanRing(item.points);
+      if (!ring) continue;
+      state.human.polygons.push(ring);
+    }
     markAIHidden(item.id);
   }
   state.sel = { kind: null, index: -1 };

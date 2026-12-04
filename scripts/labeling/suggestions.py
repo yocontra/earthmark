@@ -24,7 +24,7 @@ import cv2
 import numpy as np
 from PIL import Image
 from shapely.errors import GEOSException
-from shapely.geometry import Polygon, box
+from shapely.geometry import LineString, Polygon, box
 from shapely.ops import unary_union
 from shapely.validation import make_valid
 
@@ -40,6 +40,7 @@ DEDUPE_IOU = 0.55
 MAX_SUGGESTIONS = 200
 FRONTIER_DEDUPE_IOU = 0.55
 MIN_RING_POINTS = 3
+MIN_LINE_POINTS = 2
 CHAIKIN_MIN_POINTS = 4
 QUAD_SIDES = 4
 MIN_SIDE_LENGTH = 1e-9
@@ -155,13 +156,8 @@ def _suggestions_from_fragments(
     return suggestions
 
 
-def _load_frontier_predictions(crop: str, root: Path) -> list[dict[str, Any]]:
-    """Load frontend-ready Omni proposals before the legacy Codex path.
-
-    The frontier inference step writes this file in the same 1024-pixel crop
-    coordinate system as the labeling app. Invalid or empty files fall through
-    to Codex rather than hiding the older proposals.
-    """
+def _load_frontier_predictions(crop: str, root: Path) -> list[dict[str, Any]]:  # noqa: PLR0912
+    """Load frontend-ready wall lines and closed structure proposals."""
     path = Path(root) / "data_hires" / "frontier" / "predictions" / f"{crop}.json"
     if not path.is_file():
         return []
@@ -177,35 +173,51 @@ def _load_frontier_predictions(crop: str, root: Path) -> list[dict[str, Any]]:
         if not isinstance(proposal, dict):
             continue
         points = proposal.get("points")
-        if not isinstance(points, list) or len(points) < MIN_RING_POINTS:
+        if not isinstance(points, list):
             continue
-        try:
-            polygon = Polygon([(float(point[0]), float(point[1])) for point in points])
-        except (TypeError, ValueError, IndexError):
-            continue
-        if polygon.is_empty or polygon.area <= 0:
-            continue
-        polygon = _smooth_part(polygon, 1024.0) or polygon
-        smoothed_points = [[float(x), float(y)] for x, y in polygon.exterior.coords[:-1]]
         score = proposal.get("score", 0.0)
         try:
             score_float = float(score)
         except (TypeError, ValueError):
             score_float = 0.0
         name = str(proposal.get("name") or f"{crop} frontier {index + 1}")
-        if any(token in name for token in ("rectangular", "roomblock", "structure")):
-            rectangle = polygon.minimum_rotated_rectangle
-            if rectangle.area > 0:
-                polygon = rectangle
-                smoothed_points = [
-                    [float(x), float(y)] for x, y in polygon.exterior.coords[:-1]
-                ]
+        kind = str(proposal.get("kind", "polygon"))
+        try:
+            coords = [(float(point[0]), float(point[1])) for point in points]
+        except (TypeError, ValueError, IndexError):
+            continue
+        if kind == "line":
+            if len(coords) < MIN_LINE_POINTS:
+                continue
+            line = LineString(coords).simplify(0.75, preserve_topology=False)
+            if line.is_empty or len(line.coords) < MIN_LINE_POINTS:
+                continue
+            cleaned.append(
+                {
+                    "id": str(proposal.get("id") or f"frontier-{crop}-wall-{index:04d}"),
+                    "source": FRONTIER_SOURCE,
+                    "kind": "line",
+                    "name": name,
+                    "points": [[float(x), float(y)] for x, y in line.coords],
+                    "score": max(0.0, min(1.0, score_float)),
+                    "area_px": 0.0,
+                    "description": str(proposal.get("description", "Omni wall draft")),
+                }
+            )
+            continue
+        if len(coords) < MIN_RING_POINTS:
+            continue
+        polygon = Polygon(coords)
+        if polygon.is_empty or polygon.area <= 0:
+            continue
+        polygon = _smooth_part(polygon, 1024.0) or polygon
         cleaned.append(
             {
                 "id": str(proposal.get("id") or f"frontier-{crop}-{index:04d}"),
                 "source": FRONTIER_SOURCE,
+                "kind": "polygon",
                 "name": name,
-                "points": smoothed_points,
+                "points": [[float(x), float(y)] for x, y in polygon.exterior.coords[:-1]],
                 "score": max(0.0, min(1.0, score_float)),
                 "area_px": float(polygon.area),
                 "description": str(proposal.get("description", "Omni frontier proposal")),
@@ -220,9 +232,14 @@ def _dedupe_suggestions(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Keep larger proposals when boxes overlap heavily or contain one another."""
     kept: list[dict[str, Any]] = []
     for item in sorted(items, key=lambda value: -float(value.get("area_px", 0.0))):
+        if item.get("kind") == "line":
+            kept.append(item)
+            continue
         polygon = Polygon(item["points"])
         duplicate = False
         for existing in kept:
+            if existing.get("kind") == "line":
+                continue
             other = Polygon(existing["points"])
             intersection = polygon.intersection(other).area
             if intersection <= 0:

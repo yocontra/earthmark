@@ -56,9 +56,31 @@ CODEX_SCHEMA: dict[str, Any] = {
                 "required": ["bbox", "type", "confidence", "notes"],
                 "additionalProperties": False,
             },
+        },
+        "walls": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "points": {
+                        "type": "array",
+                        "items": {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "minItems": 2,
+                            "maxItems": 2,
+                        },
+                        "minItems": 2,
+                    },
+                    "confidence": {"type": "string", "enum": ["high", "medium"]},
+                    "notes": {"type": "string"},
+                },
+                "required": ["points", "confidence", "notes"],
+                "additionalProperties": False,
+            },
         }
     },
-    "required": ["structures"],
+    "required": ["structures", "walls"],
     "additionalProperties": False,
 }
 
@@ -195,11 +217,11 @@ def label_crop_with_codex(
         "- Arizona ruins are often subtle low stone alignments, soil marks, pale rubble scatters, or rectangular/curved "
         "relief signatures partially obscured by desert scrub — mark clear features with confidence='high' and subtle/partial "
         "prehistoric outlines with confidence='medium' so a human reviewer can refine them.\n"
-        "- Report bbox=[x0, y0, x1, y1] in the 0..1000 per-panel grid (0 <= x0 < x1 <= 1000, 0 <= y0 < y1 <= 1000).\n"
-        "- For compounds or enclosure complexes, emit one tight outer box for the compound PLUS non-overlapping boxes "
-        "for distinct roomblocks, ballcourts, or nearby walled features (>= 5 m^2).\n"
-        "- Prefer axis-aligned rectangles whose edges follow the visible wall lines. Use a rotated box only when the "
-        "structure is clearly angled. Do not emit nested duplicates, overlapping drafts, or a second box for the same wall.\n"
+        "- In `walls`, return open wall/room outlines as polylines of 2+ points in the 0..1000 grid. Follow each "
+        "visible wall centerline or room edge; do not put a box around every wall.\n"
+        "- In `structures`, use boxes only for distinct closed compounds, circular enclosures, roomblocks, ballcourts, "
+        "and mounds. Give each one tight, non-overlapping bounds.\n"
+        "- Do not emit nested duplicate walls, duplicate room outlines, or a second drawing of the same wall.\n"
         "- IGNORE modern paved roads, parking lots, modern white/metal roofs and visitor centers, cars, and natural desert shrubs/arroyos.\n"
         "- Do NOT run shell commands, search files, or inspect the workspace. Look ONLY at the attached image and output JSON immediately."
     )
@@ -303,7 +325,8 @@ def snap_crop_structures(
     """Snap Codex 0..1000 boxes to polygon masks with Frozen SAM (with safe geometry fallback)."""
     meta = crop_meta(root, crop)
     structures = raw.get("structures", [])
-    if not structures:
+    walls = raw.get("walls", [])
+    if not structures and not walls:
         return [], []
 
     sam_candidates: list[tuple[np.ndarray, float]] = []
@@ -457,6 +480,31 @@ def snap_crop_structures(
             }
         )
 
+    for widx, wall in enumerate(walls):
+        if not isinstance(wall, dict):
+            continue
+        raw_points = wall.get("points")
+        if not isinstance(raw_points, list) or len(raw_points) < 2:
+            continue
+        pts = [
+            [float(point[0]) * IMG_SIZE / 1000.0, float(point[1]) * IMG_SIZE / 1000.0]
+            for point in raw_points
+            if isinstance(point, list) and len(point) >= 2
+        ]
+        if len(pts) < 2:
+            continue
+        ui_proposals.append(
+            {
+                "id": f"ai-{crop}-wall-{widx}",
+                "source": "frontier",
+                "kind": "line",
+                "name": f"{crop} wall {widx + 1}",
+                "points": pts,
+                "score": 0.0,
+                "area_px": 0.0,
+                "description": str(wall.get("notes", "")),
+            }
+        )
     return rows, ui_proposals
 
 
