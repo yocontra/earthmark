@@ -115,6 +115,7 @@ def build_arizona_instance_tiles(
     samples_dir: Path,
     labels_path: Path | None = None,
     include_samples: bool = True,
+    allow_unverified: bool = False,
     min_area_m2: float = 5.0,
 ) -> dict[str, Any]:
     labels_rel = labels_path or HUMAN_PATH
@@ -130,7 +131,7 @@ def build_arizona_instance_tiles(
         for crop in all_crops
         if statuses.get(crop) not in {STATUS_VERIFIED, STATUS_EXISTING_LABELS}
     }
-    if rejected:
+    if rejected and not allow_unverified:
         detail = ", ".join(f"{crop}={status}" for crop, status in sorted(rejected.items()))
         msg = f"crop audit rejects human positive crops: {detail}"
         raise CropAuditError(msg)

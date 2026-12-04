@@ -112,6 +112,7 @@ def dataset_az_instance_tiles(
     out: Annotated[Path, typer.Option()] = Path("data/frontier/raw/arizona/instance_tiles"),
     samples: Annotated[Path, typer.Option()] = Path("data/frontier/raw/arizona/instance_samples"),
     no_samples: Annotated[bool, typer.Option()] = False,
+    allow_unverified: Annotated[bool, typer.Option()] = False,
 ) -> None:
     """Build fixed-GSD instance targets for the Arizona specialist."""
     from .instance_data import build_arizona_instance_tiles
@@ -123,6 +124,7 @@ def dataset_az_instance_tiles(
         samples_dir=(root / samples).resolve(),
         labels_path=(root / labels).resolve(),
         include_samples=not no_samples,
+        allow_unverified=allow_unverified,
     )
     console.print(json.dumps(summary, indent=2, sort_keys=True))
 
@@ -292,6 +294,7 @@ def train_instance_localizer_cmd(
     resume: Annotated[Path | None, typer.Option()] = None,
     instance_dir: Annotated[Path | None, typer.Option()] = None,
     synthetic: Annotated[bool, typer.Option()] = False,
+    allow_unverified: Annotated[bool, typer.Option()] = False,
     output_name: Annotated[str, typer.Option()] = "localizer_arizona_instance",
 ) -> None:
     """Train the multi-head fixed-GSD Arizona instance localizer."""
@@ -311,6 +314,14 @@ def train_instance_localizer_cmd(
         resume_path=resume.resolve() if resume else None,
         instance_dir=instance_dir.resolve() if instance_dir else None,
         include_synthetic=synthetic,
+        allow_crops=(
+            {
+                path.stem
+                for path in (instance_dir or Path("data/frontier/raw/arizona/instance_tiles")).glob("*.npz")
+            }
+            if allow_unverified
+            else None
+        ),
     )
     console.print(json.dumps({key: value for key, value in metrics.items() if key != "history"}, indent=2))
 
