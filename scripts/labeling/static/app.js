@@ -583,7 +583,7 @@ function siteFocus() {
   return {
     x: (minX + maxX) / 2,
     y: (minY + maxY) / 2,
-    span: Math.max(240, Math.min(SIZE, Math.max(maxX - minX, maxY - minY) + 120)),
+    span: Math.max(180, Math.min(SIZE, Math.max(maxX - minX, maxY - minY) + 40)),
   };
 }
 

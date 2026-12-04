@@ -1,25 +1,24 @@
 #!/usr/bin/env python3
-"""Render structure-focused lidar layers for the labeling harness.
+"""Render the structure-focused lidar layer used by the labeling harness.
 
-The bare-earth DEM is the right surface for terrain, but it deliberately
-removes non-ground returns -- including low masonry walls.  For *visual*
-labeling we therefore combine:
+A bare-earth DEM is the right surface for terrain, but it deliberately removes
+non-ground returns, including low masonry walls.  The structure layer therefore
+builds a 0.10 m surface from **all returns** and renders a local-relief residual
+(0.5 m high-pass).  This preserves 0.6--1 m wall courses, which disappear in a
+ground-only DEM or a bank of coarse hillshades.
 
-* a hillshade of the bare-earth DEM (context), and
-* a high-pass filter of the lidar intensity of ground returns (wall edges).
-
-The intensity channel is what makes the low, dry-laid stone courses visible on
-sites like ``heldout_03`` where a ground-only DEM has almost no wall relief.
+The display image is placed in legacy annotation-crop pixel space (the vertical
+stretch used by older labels) so that existing AI/human polygons and the
+satellite image register without moving.  The native GeoTIFF is not warped;
+this is display-only.
 
 Outputs, per crop::
 
-    data_hires/lidar_hi/<crop>/structure_0p25m_preview.png
-    data_hires/lidar_hi/<crop>/structure_0p25m_preview.tif
-    meta.json: structure_visual {method, resolution_m, inputs, ranges}
+    data_hires/lidar_hi/<crop>/structure_0p1m_preview.png
+    data_hires/lidar_hi/<crop>/structure_legacy.png
+    meta.json: structure_visual {...}
 
-The PNG is exactly the annotation extent at 1024 px, so it registers with the
-satellite crop and existing labels.  It is a display product; measurements
-continue to use ``dem_0p25m`` / ``dem_0p5m``.
+The measurement surfaces remain ``dem_0p25m`` / ``dem_0p5m``.
 """
 
 from __future__ import annotations
@@ -39,11 +38,12 @@ from scipy import ndimage
 ROOT = Path(__file__).resolve().parents[1]
 LIDAR_DIR = ROOT / "data_hires" / "lidar_hi"
 RAW_DIR = LIDAR_DIR / "_raw"
-RES = 0.25
+RES = 0.10
 MEDIAN_PX = 3
-EDGE_SIGMA_M = 0.75
-EDGE_WEIGHT = 0.65
+RELIEF_SIGMA_M = 0.5
 PNG_SIZE = 1024
+STRETCH = (1.0, 99.0)
+NODATA = -9999.0
 
 
 def _raw_laz(crop: str) -> Path:
@@ -71,14 +71,6 @@ def _run_pdal(stages: list[dict[str, Any]]) -> None:
         path.unlink(missing_ok=True)
 
 
-def _raster(path: Path, *, nodata: float = -9999.0) -> tuple[np.ndarray, rasterio.Affine]:
-    with rasterio.open(path) as ds:
-        array = ds.read(1).astype(np.float32)
-        transform = ds.transform
-    array[array <= nodata + 1.0] = np.nan
-    return array, transform
-
-
 def _stretch(array: np.ndarray, *, low: float = 1.0, high: float = 99.0) -> np.ndarray:
     finite = array[np.isfinite(array)]
     if not finite.size:
@@ -88,17 +80,19 @@ def _stretch(array: np.ndarray, *, low: float = 1.0, high: float = 99.0) -> np.n
     return np.clip((array - lo) / max(hi - lo, 1e-9), 0.0, 1.0)
 
 
-def _hillshade(dem: np.ndarray, res: float) -> np.ndarray:
-    filled = np.where(np.isfinite(dem), dem, np.nanmedian(dem))
-    gy, gx = np.gradient(filled, res)
-    slope = np.arctan(np.hypot(gx, gy))
-    aspect = np.arctan2(-gx, gy)
-    zenith = np.radians(90.0 - 35.0)
-    azimuth = np.radians(315.0)
-    shade = np.cos(zenith) * np.cos(slope) + np.sin(zenith) * np.sin(slope) * np.cos(
-        azimuth - aspect
+def _legacy_align(image: Image.Image, out_dir: Path) -> Image.Image:
+    """Place the display image in the legacy annotation-crop pixel space."""
+    manifest = out_dir / "lrm_legacy.json"
+    if not manifest.is_file():
+        return image
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    target_height = int(data["target_height_px"])
+    top = int(data["top_px"])
+    canvas = Image.new("L", (PNG_SIZE, PNG_SIZE), 32)
+    canvas.paste(
+        image.resize((PNG_SIZE, target_height), Image.Resampling.LANCZOS), (0, top)
     )
-    return np.clip(shade, 0.0, 1.0).astype(np.float32)
+    return canvas
 
 
 def render(crop: str) -> dict[str, Any]:
@@ -111,17 +105,8 @@ def render(crop: str) -> dict[str, Any]:
     stage = out_dir / f"_structure_{crop}"
     stage.mkdir(exist_ok=True)
     surface_tif = stage / "surface.tif"
-    intensity_tif = stage / "intensity.tif"
     raw = _raw_laz(crop)
     bounds = f"([{dx},{dx2}],[{dy},{dy2}])"
-    common = {
-        "resolution": RES,
-        "origin_x": dx,
-        "origin_y": dy,
-        "width": width,
-        "height": height,
-        "nodata": -9999.0,
-    }
     _run_pdal(
         [
             {"type": "readers.las", "filename": str(raw)},
@@ -129,76 +114,48 @@ def render(crop: str) -> dict[str, Any]:
             {
                 "type": "writers.gdal",
                 "filename": str(surface_tif),
-                "radius": 0.8,
+                "resolution": RES,
+                "radius": 0.45,
                 "power": 2.0,
                 "output_type": "idw",
+                "origin_x": dx,
+                "origin_y": dy,
+                "width": width,
+                "height": height,
+                "nodata": NODATA,
                 "dimension": "Z",
-                **common,
             },
         ]
     )
-    _run_pdal(
-        [
-            {"type": "readers.las", "filename": str(raw)},
-            {"type": "filters.crop", "bounds": bounds},
-            {"type": "filters.range", "limits": "Classification[2:2]"},
-            {
-                "type": "writers.gdal",
-                "filename": str(intensity_tif),
-                "radius": 0.8,
-                "power": 2.0,
-                "output_type": "mean",
-                "dimension": "Intensity",
-                **common,
-            },
-        ]
-    )
-    surface, _transform = _raster(surface_tif)
-    intensity, _ = _raster(intensity_tif)
-    if surface.shape != (height, width) or intensity.shape != (height, width):
-        msg = f"unexpected raster shape {surface.shape} / {intensity.shape}"
+    with rasterio.open(surface_tif) as ds:
+        surface = ds.read(1).astype(np.float32)
+    surface[surface <= NODATA + 1.0] = np.nan
+    if surface.shape != (height, width):
+        msg = f"unexpected raster shape {surface.shape} != {(height, width)}"
         raise RuntimeError(msg)
 
-    # Smooth single-pulse noise without erasing 0.6--1 m wall courses.
-    surface = ndimage.median_filter(
-        np.where(np.isfinite(surface), surface, np.nanmedian(surface)), MEDIAN_PX
+    filled = np.where(np.isfinite(surface), surface, np.nanmedian(surface))
+    filled = ndimage.median_filter(filled, MEDIAN_PX)
+    relief = filled - ndimage.gaussian_filter(filled, RELIEF_SIGMA_M / RES)
+    normalized = _stretch(relief, low=STRETCH[0], high=STRETCH[1])
+    native = Image.fromarray((normalized * 255.0).astype(np.uint8))
+    native.resize((PNG_SIZE, PNG_SIZE), Image.Resampling.LANCZOS).save(
+        out_dir / "structure_0p1m_preview.png", optimize=True
     )
-    intensity = ndimage.median_filter(
-        np.where(np.isfinite(intensity), intensity, np.nanmedian(intensity)), MEDIAN_PX
-    )
-    edges = intensity - ndimage.gaussian_filter(intensity, EDGE_SIGMA_M / RES)
-    edges = _stretch(edges, low=1.0, high=99.0)
-
-    shade_path = out_dir / "hillshade_multi_0p25m_preview.tif"
-    if shade_path.is_file():
-        shade, _ = _raster(shade_path)
-        if shade.shape != surface.shape:
-            shade = np.array(
-                Image.fromarray(shade).resize(
-                    (surface.shape[1], surface.shape[0]), Image.Resampling.BILINEAR
-                )
-            )
-        shade = shade.astype(np.float32)
-    else:
-        shade = _hillshade(surface, RES) * 255.0
-    shade = _stretch(shade, low=1.0, high=99.0)
-    combined = np.clip((1.0 - EDGE_WEIGHT) * shade + EDGE_WEIGHT * edges, 0.0, 1.0)
-    image = Image.fromarray((combined * 255.0).astype(np.uint8))
-    image.resize((PNG_SIZE, PNG_SIZE), Image.Resampling.LANCZOS).save(
-        out_dir / "structure_0p25m_preview.png", optimize=True
-    )
+    legacy = _legacy_align(native, out_dir)
+    legacy.save(out_dir / "structure_legacy.png", optimize=True)
 
     info = {
-        "method": "lidar ground intensity high-pass + bare-earth multi-hillshade",
+        "method": "0.10 m all-return surface local relief",
         "resolution_m": RES,
-        "edge_sigma_m": EDGE_SIGMA_M,
-        "edge_weight": EDGE_WEIGHT,
         "median_px": MEDIAN_PX,
+        "relief_sigma_m": RELIEF_SIGMA_M,
+        "stretch_percentiles": list(STRETCH),
         "surface_interpolation": "PDAL writers.gdal IDW all returns",
-        "intensity_interpolation": "PDAL writers.gdal mean, class 2",
         "extent": [dx, dy, dx2, dy2],
         "shape": [height, width],
         "display_px": PNG_SIZE,
+        "legacy_aligned": (out_dir / "lrm_legacy.json").is_file(),
         "source_raw": str(raw.relative_to(ROOT)),
         "display_only": True,
     }

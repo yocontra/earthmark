@@ -390,6 +390,7 @@ class LabelStore:
         # hillshade). Bare-earth LRM flattens low masonry walls and is very
         # noisy on steep, rocky sites, so it is only a last resort.
         candidates = (
+            self.lidar_hi_dir / crop / "structure_legacy.png",
             self.lidar_hi_dir / crop / "structure_0p25m_preview.png",
             self.lidar_hi_dir / crop / "hillshade_multi_0p25m_preview.png",
             self.lidar_hi_dir / crop / "hillshade_multi_0p5m.png",
@@ -403,6 +404,35 @@ class LabelStore:
         # Never show an unregistered legacy raster: its extent is not the
         # annotation extent and labels would visibly shift between views.
         return None
+
+    def _lidar_label(self, crop: str, lidar_path: Path | None) -> str:
+        if lidar_path is None:
+            return ""
+        if lidar_path.parent.name == crop:
+            hi_meta_path = lidar_path.with_name("meta.json")
+            try:
+                hi_meta = json.loads(hi_meta_path.read_text(encoding="utf-8"))
+            except OSError, json.JSONDecodeError:
+                hi_meta = {}
+            source = hi_meta.get("source", {}) if isinstance(hi_meta, Mapping) else {}
+            quality = str(source.get("quality_level", "")).replace(" ", "") or "QL?"
+            detail = str(hi_meta.get("detail", "native"))
+            if lidar_path.name == "structure_legacy.png":
+                label = f"Lidar {quality} · 0.1 m wall relief (label-aligned)"
+            elif lidar_path.name.startswith("structure_"):
+                label = f"Lidar {quality} · 0.25 m structure view"
+            elif lidar_path.name.startswith("hillshade_"):
+                label = f"Lidar {quality} · 0.25 m hillshade"
+            elif (hi_meta_path.parent / "lrm_0p25m_preview.png").is_file():
+                label = f"Lidar {quality} · 0.25 m preview"
+            elif detail != "native":
+                label = f"Lidar {quality} · interpolated 0.5 m"
+            else:
+                label = f"Lidar {quality} · 0.5 m"
+            return label
+        if lidar_path.parent.name == "lidar_registered":
+            return "Lidar terrain · registered 1 m"
+        return "Lidar 1 m preview"
 
     def image_path(self, crop: str, *, lidar: bool = False) -> Path:
         self._validate_crop(crop)
@@ -551,30 +581,7 @@ class LabelStore:
             ]
         status = _status(human)
         lidar_path = self._lidar_path(crop)
-        lidar_label = ""
-        if lidar_path is not None and lidar_path.parent.name == crop:
-            hi_meta_path = lidar_path.with_name("meta.json")
-            try:
-                hi_meta = json.loads(hi_meta_path.read_text(encoding="utf-8"))
-            except OSError, json.JSONDecodeError:
-                hi_meta = {}
-            source = hi_meta.get("source", {}) if isinstance(hi_meta, Mapping) else {}
-            quality = str(source.get("quality_level", "")).replace(" ", "") or "QL?"
-            detail = str(hi_meta.get("detail", "native"))
-            if lidar_path.name.startswith("structure_"):
-                lidar_label = f"Lidar {quality} · 0.25 m structure view"
-            elif lidar_path.name.startswith("hillshade_"):
-                lidar_label = f"Lidar {quality} · 0.25 m hillshade"
-            elif (hi_meta_path.parent / "lrm_0p25m_preview.png").is_file():
-                lidar_label = f"Lidar {quality} · 0.25 m preview"
-            elif detail != "native":
-                lidar_label = f"Lidar {quality} · interpolated 0.5 m"
-            else:
-                lidar_label = f"Lidar {quality} · 0.5 m"
-        elif lidar_path is not None and lidar_path.parent.name == "lidar_registered":
-            lidar_label = "Lidar terrain · registered 1 m"
-        elif lidar_path is not None:
-            lidar_label = "Lidar 1 m preview"
+        lidar_label = self._lidar_label(crop, lidar_path)
         audit = self.audit(crop)
         image_path = self.crops_dir / f"{crop}.png"
         image_version = _asset_version(image_path if image_path.is_file() else None)
