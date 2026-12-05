@@ -118,6 +118,12 @@ samples remain 0/4. Pseudo-label diversity did not buy cross-crop transfer.
 The next useful work is additional crop-held-out small-structure labels or a
 different detector architecture, not more steps on the same crops.
 
+v19 expanded pseudo-label training to 20 crops / 76 polygons and reached
+0.759/0.631 in-sample, still 0/4 frozen samples. SAM automatic masks on the
+sample crops reached at most IoU 0.15, and the Chactún localizer zero-shot
+reached 0.40 on circlestone but 0/4 overall. These alternatives do not close
+the gate.
+
 The sample reference itself had a georeferencing defect: the provisional
 `circlestone` box was 60 m outside its annotation crop. It was re-centered on
 the published site coordinate without changing its footprint, and the reference
