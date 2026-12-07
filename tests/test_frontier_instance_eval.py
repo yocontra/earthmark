@@ -348,3 +348,13 @@ def test_instance_stats_digest_detects_normalization_change() -> None:
     assert instance_stats_digest(base) == instance_stats_digest({**base, "tiles": ["x"]})
     changed = {"low": [0.0] * 10, "high": [1.0] * 9 + [2.0]}
     assert instance_stats_digest(base) != instance_stats_digest(changed)
+
+
+def test_propose_site_bbox_returns_largest_component() -> None:
+    from earthmark.frontier.instance_eval import propose_site_bbox
+
+    fg = np.zeros((32, 32), dtype=np.float32)
+    fg[4:12, 4:12] = 0.9
+    fg[20:24, 20:24] = 0.8
+    assert propose_site_bbox(fg, threshold=0.2) == (4, 4, 12, 12)
+    assert propose_site_bbox(np.zeros_like(fg), threshold=0.2) is None

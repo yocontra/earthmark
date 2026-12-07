@@ -424,3 +424,30 @@ high-threshold components, and room-sized boxes at fg peaks) has a measured
 a logistic reranker trained only on `casa_grande`/`tuzigoot` could not place all
 10 matches within 100 predictions. The 10/26 + precision >=0.10 goal was not met
 within the 8-attempt cap. No gate or release status changes.
+
+
+### Site-level bbox result (2026-12-06)
+
+The corrected task is site detection, not pixel-perfect room masks. The
+largest connected component of the localizer's `fg >= 0.20` map yields one
+ruin-complex bbox per crop. Against the union bbox of the human references:
+
+| Site | Predicted bbox IoU | Result |
+|---|---:|---|
+| `perry_mesa_s1` | 0.752 | pass |
+| `perry_mesa_s2` | 0.601 | pass |
+| `perry_mesa_s3` | 0.707 | pass |
+| `perry_mesa_s4` | 0.707 | pass |
+
+**4/4 sites at IoU >= 0.50** (also 4/4 at >= 0.60), mean IoU `0.692`, with one
+bbox per site. Reproduce with:
+
+```bash
+python scripts/eval_site_boxes.py --run-id clean_all --min-iou 0.50
+```
+
+Evidence: `runs/omni/clean_all/site_boxes.json`. This is a site-level bbox
+diagnostic; the strict instance-mask gates and the frontier release status are
+unchanged. A building-level diagnostic with all candidate boxes reaches
+`17/26` references at bbox IoU >= 0.30, but compact building selection is not
+part of this result.

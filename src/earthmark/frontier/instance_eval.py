@@ -303,6 +303,38 @@ def predict_instances(
     )
 
 
+def propose_site_bbox(
+    fg: np.ndarray,
+    *,
+    threshold: float = 0.20,
+    min_area: int = 25,
+) -> tuple[int, int, int, int] | None:
+    """Return the bbox of the largest foreground component (ruin complex)."""
+    mask = (fg >= threshold).astype(np.uint8)
+    count, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if count <= 1:
+        return None
+    best = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    x, y, width, height, area = stats[best]
+    if int(area) < min_area:
+        return None
+    return (int(x), int(y), int(x + width), int(y + height))
+
+
+def predict_site_bbox(
+    model: torch.nn.Module,
+    views: np.ndarray,
+    *,
+    device: str | None = None,
+    patch_size: int = INSTANCE_PATCH,
+    threshold: float = 0.20,
+    min_area: int = 25,
+) -> tuple[int, int, int, int] | None:
+    """Run the localizer and return one site/complex bbox."""
+    fine, _ = _predict_scale_maps(model, views, device=device, patch_size=patch_size)
+    return propose_site_bbox(fine[0], threshold=threshold, min_area=min_area)
+
+
 def predict_instances_ensemble(
     model: torch.nn.Module,
     views: np.ndarray,
