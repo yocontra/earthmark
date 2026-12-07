@@ -334,3 +334,68 @@ crop: `heldout_01`, `gila_basin_s1`, `gila_basin`, `flagstaff`) and
 those provisional clusters scored **0.60 provisional recall (6/10)** on
 `heldout_01` and **4/4** samples. This is a demonstration only: the labels are
 AI-generated, the human/frontier gate is invalid, and it is not a release.
+
+## Small-structure decoder and clean fold-0 iteration (2026-12-06)
+
+This is a diagnostic iteration, not a release, and it does not change the
+strict frontier artifact (`runs/omni/v21/acceptance.json`, `passed: false`).
+
+### Leakage fixed in the fold-0 trainer
+
+- Every inner-validation site is removed from `fit_paths` before the dataset
+  is built, duplicate stems are deduplicated, and the trainer fails closed if
+  an inner-validation or Perry-Mesa stem reaches fit. Earlier `ss3`/`ss4`/`ss6`
+  runs had `casa_grande` in fit and are invalid.
+- Synthetic tiles are filtered by the **source DEM** in
+  `instance_synthetic_manifest.json`, not just the synthetic filename.
+  `synthetic_017` was drawn from `data_hires/derived/perry_mesa/dem_1m.tif`;
+  it is no longer admitted to a fold-0 run.
+- Verified bootstrap tiles that share a stem with a human/reviewed tile are
+  dropped instead of being trained twice.
+- `instance_stats.json` now has a SHA-256 `digest`; new checkpoints record it
+  and the evaluator rejects a checkpoint whose stats do not match the current
+  tiles. The 2026-12-06 re-normalization changed the tiles, so pre-December-6
+  checkpoints (`v20he`, `v21`, ...) are stale on the current tiles and cannot
+  be compared to these numbers.
+
+### Decoder change
+
+The old decoder seeded the watershed only from the centre head. On Perry Mesa
+the centre head is under-confident (max approximately `0.1` against a `0.15`
+threshold), so most foreground components received a single fallback seed and
+adjacent rooms merged into one mask. `decode_ensemble` now decodes both the
+fine-resolution centre seeds and the distance seeds from the blended map, then
+suppresses duplicate masks by IoU. It is selected by a thresholds JSON key
+(`decoder: ensemble`) and is still selected on inner validation, never on the
+fold-0 holdout.
+
+### Clean fold-0 measurements
+
+All runs below were trained after the current stats rebuild; `clean1`,
+`clean_multi`, and `clean_all` hold inner-validation sites out of fit and
+exclude the Perry-Mesa synthetic source. Fold 0 is 26 references `>=5 m2`.
+
+| run | decoder / thresholds | recall | matched | predictions | precision | FP area km2/km2 |
+|---|---|---:|---:|---:|---:|---:|
+| `clean_multi` | single, inner-val selected | 0.1154 | 3/26 | 5 | 0.600 | 0.0008 |
+| `clean1` | single, inner-val selected | 0.1154 | 3/26 | 36 | 0.083 | 0.0091 |
+| `clean_all` | single, pre-registered protocol | 0.1538 | 4/26 | 125 | 0.032 | 0.0212 |
+| `clean_all` | ensemble, pre-registered protocol | **0.2692** | **7/26** | 353 | 0.020 | 0.0345 |
+
+The ensemble doubles clean fold-0 recall (3 to 7 matches) but precision falls
+to `0.020`. The precision-first operating point remains 3/26 with 5 candidates.
+Neither point passes the gates: recall must be `>=0.60` and precision
+`>=0.41`; the false-positive-area limit (`<=0.20`) is still met. The clean
+small-structure arm scores `0/4` on the frozen sample box diagnostic; the v21
+sample ensemble is a different pipeline and is not implied here.
+
+The encoded decoder is model-agnostic, but the thresholds are model-specific.
+The inner-validation selector and the decoder are in
+`src/earthmark/frontier/instance_eval.py` and
+`src/earthmark/frontier/small_structure_train.py`. The leaderboard and
+provenance are maintained by:
+
+```bash
+python scripts/hillclimb_fold0.py leaderboard
+cat runs/omni/hillclimb.json
+```
