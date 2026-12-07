@@ -284,10 +284,9 @@ def build_naip_bands(
             msg = f"NAIP coverage for {crop!r} is only {valid.mean():.3f} valid"
             raise ValueError(msg)
         if not valid.all():
-            nearest = ndi.distance_transform_edt(
-                ~valid, return_distances=False, return_indices=True
+            nearest = np.asarray(
+                ndi.distance_transform_edt(~valid, return_distances=False, return_indices=True)
             )
-            assert isinstance(nearest, tuple)  # scipy returns per-axis index arrays
             output = output[:, nearest[0], nearest[1]]
     for index in range(4):
         band = output[index]

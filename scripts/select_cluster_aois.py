@@ -97,10 +97,11 @@ def _offset(lat: float, lon: float, distance_m: float, bearing_deg: float) -> tu
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--max-aois", type=int, default=10)
-    parser.add_argument("--eps-m", type=float, default=2500.0)
-    parser.add_argument("--min-points", type=int, default=3)
-    parser.add_argument("--offset-m", type=float, default=450.0)
+    parser.add_argument("--max-aois", type=int, default=30)
+    parser.add_argument("--eps-m", type=float, default=3000.0)
+    parser.add_argument("--min-points", type=int, default=2)
+    parser.add_argument("--offsets-m", default="350,550,750")
+    parser.add_argument("--per-cluster", type=int, default=3)
     parser.add_argument("--out", type=Path, default=OUT)
     args = parser.parse_args()
     points = _points()
@@ -120,34 +121,43 @@ def main() -> None:
         clusters.append({"lat": lat, "lon": lon, "members": members, "count": len(members)})
     clusters.sort(key=lambda item: (-item["count"], item["lat"]))
     selected: list[dict[str, Any]] = []
+    offsets = [float(item) for item in args.offsets_m.split(",") if item.strip()]
     for cluster_index, cluster in enumerate(clusters):
         if len(selected) >= args.max_aois:
             break
-        for bearing in (0.0, 90.0, 180.0, 270.0, 45.0, 135.0, 225.0, 315.0):
-            lat, lon = _offset(cluster["lat"], cluster["lon"], args.offset_m, bearing)
-            if not (31.2 <= lat <= 37.1 and -114.9 <= lon <= -109.0):
-                continue
-            if any(_haversine_m(lat, lon, c[0], c[1]) < 300.0 for c in crops):
-                continue
-            if any(_haversine_m(lat, lon, p["lat"], p["lon"]) < 180.0 for p in points):
-                continue
-            if any(_haversine_m(lat, lon, row["lat"], row["lon"]) < 1500.0 for row in selected):
-                continue
-            name = f"cluster_{cluster_index:02d}_{lat:.3f}_m{abs(lon):.3f}".replace(".", "_")
-            selected.append(
-                {
-                    "name": name,
-                    "lat": round(lat, 6),
-                    "lon": round(lon, 6),
-                    "bearing_deg": bearing,
-                    "cluster_size": cluster["count"],
-                    "nearest_known_m": round(
-                        min(_haversine_m(lat, lon, p["lat"], p["lon"]) for p in points), 1
-                    ),
-                    "note": "sampling AOI near public ruin-like records; land status not checked",
-                }
-            )
-            break
+        selected_here = 0
+        for offset_m in offsets:
+            for bearing in (0.0, 90.0, 180.0, 270.0, 45.0, 135.0, 225.0, 315.0):
+                lat, lon = _offset(cluster["lat"], cluster["lon"], offset_m, bearing)
+                if not (31.2 <= lat <= 37.1 and -114.9 <= lon <= -109.0):
+                    continue
+                if any(_haversine_m(lat, lon, c[0], c[1]) < 300.0 for c in crops):
+                    continue
+                if any(_haversine_m(lat, lon, p["lat"], p["lon"]) < 180.0 for p in points):
+                    continue
+                if any(_haversine_m(lat, lon, row["lat"], row["lon"]) < 800.0 for row in selected):
+                    continue
+                name = f"cluster_{cluster_index:02d}_{lat:.3f}_m{abs(lon):.3f}".replace(".", "_")
+                selected.append(
+                    {
+                        "name": name,
+                        "lat": round(lat, 6),
+                        "lon": round(lon, 6),
+                        "bearing_deg": bearing,
+                        "offset_m": offset_m,
+                        "cluster_size": cluster["count"],
+                        "nearest_known_m": round(
+                            min(_haversine_m(lat, lon, p["lat"], p["lon"]) for p in points), 1
+                        ),
+                        "note": (
+                            "sampling AOI near public ruin-like records; land status not checked"
+                        ),
+                    }
+                )
+                selected_here += 1
+                break
+            if selected_here >= args.per_cluster or len(selected) >= args.max_aois:
+                break
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(selected, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(f"ruin-like points={len(points)} clusters={len(clusters)} selected={len(selected)}")
