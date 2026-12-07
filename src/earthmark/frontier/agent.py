@@ -15,36 +15,41 @@ import os
 import re
 import threading
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final, cast
 
 import httpx
 import numpy as np
 
-from .config import TYPE_NAMES
+from earthmark.frontier.config import TYPE_NAMES
+from earthmark.frontier.views import montage
 
-AGENT_CLASSES = TYPE_NAMES + ("modern", "natural")
-from .views import montage
+if TYPE_CHECKING:
+    from pathlib import Path
+
+AGENT_CLASSES = (*TYPE_NAMES, "modern", "natural")
 
 JEV_ENDPOINT: Final[str] = "https://api.typesafe.ai/v1/systemone"
 JEV_MODEL: Final[str] = "jev-1.14.0"
-JEV_RATE_PER_MTOK: Final[float] = 0.042
+JEV_INPUT_RATE_PER_MTOK: Final[float] = 0.042  # output-token pricing is not published
 MAX_JEV_USD: Final[float] = 25.0
 OLLAMA_URL: Final[str] = "http://127.0.0.1:11434/api/generate"
-PROMPT: Final[str] = """You are a terrain-only archaeological analyst.
+PROMPT: Final[str] = (
+    """You are a terrain-only archaeological analyst.
 The image is a multi-view terrain montage (SVF, openness, LRM, hillshade).
 Decide whether an ancient built structure is present. Ignore modern buildings,
 roads, parking lots, fences, vehicles and other modern infrastructure. Look for
 filled outer footprints, wall lines, compounds, room blocks, mounds and canals.
 Do not guess a location and do not mention coordinates.
 Return ONLY compact JSON with exactly:
-{"archaeological": true|false, "class": "enclosure|compound|mound|linear|hydrology|modern|natural", "confidence": 0.0-1.0, "evidence": "one short sentence"}
 """
-JSON_RE: Final[re.Pattern[str]] = re.compile(r"\{.*\}", re.S)
+    '{"archaeological": true|false, "class": '
+    '"enclosure|compound|mound|linear|hydrology|modern|natural", '
+    '"confidence": 0.0-1.0, "evidence": "one short sentence"}\n'
+)
+JSON_RE: Final[re.Pattern[str]] = re.compile(r"\{.*\}", re.DOTALL)
 
 
-class TeacherUnavailable(RuntimeError):
+class TeacherUnavailable(RuntimeError):  # ruff: ignore[error-suffix-on-exception-name] - public name imported by cli and tests
     """Raised when a teacher backend cannot produce a valid answer."""
 
 
@@ -109,7 +114,8 @@ def parse_json(raw: str) -> dict[str, Any]:
         msg = f"invalid teacher JSON: {exc}"
         raise TeacherUnavailable(msg) from exc
     if not isinstance(data, dict):
-        raise TeacherUnavailable("teacher JSON is not an object")
+        msg_0 = "teacher JSON is not an object"
+        raise TeacherUnavailable(msg_0)
     arch = data.get("archaeological")
     cls = str(data.get("class", "natural")).lower()
     confidence = data.get("confidence")
@@ -131,10 +137,12 @@ def parse_json(raw: str) -> dict[str, Any]:
 
 
 def _png_bytes(views: np.ndarray) -> bytes:
-    import cv2  # noqa: PLC0415
+    import cv2
 
     array = np.asarray(views)
-    image = array if array.ndim == 3 and array.shape[2] == 3 and array.shape[0] > 3 else montage(views)
+    image = (
+        array if array.ndim == 3 and array.shape[2] == 3 and array.shape[0] > 3 else montage(views)
+    )
     if image.dtype != np.uint8:
         image = np.clip(image, 0.0, 1.0)
         image = (image * 255.0).astype(np.uint8)
@@ -147,7 +155,7 @@ def _png_bytes(views: np.ndarray) -> bytes:
 
 def candidate_montage(views: np.ndarray, polygon: Any) -> np.ndarray:
     """Render the standard terrain montage with one candidate outline."""
-    import cv2  # noqa: PLC0415
+    import cv2
 
     image = montage(views).copy()
     coordinates = np.asarray(polygon.exterior.coords[:-1], dtype=np.float32)
@@ -156,8 +164,12 @@ def candidate_montage(views: np.ndarray, polygon: Any) -> np.ndarray:
         scale_x = image.shape[1] / max(width, 1)
         scale_y = image.shape[0] / max(height, 1)
         points = np.rint(coordinates * np.asarray([scale_x, scale_y])).astype(np.int32)
-        cv2.polylines(image, [points.reshape(-1, 1, 2)], True, (255, 255, 255), 2)
-        cv2.polylines(image, [points.reshape(-1, 1, 2)], True, (220, 60, 40), 1)
+        cv2.polylines(
+            image, [points.reshape(-1, 1, 2)], isClosed=True, color=(255, 255, 255), thickness=2
+        )
+        cv2.polylines(
+            image, [points.reshape(-1, 1, 2)], isClosed=True, color=(220, 60, 40), thickness=1
+        )
     return image
 
 
@@ -185,7 +197,7 @@ class QwenVerifier:
         try:
             data = json.loads(self.cache_path.read_text(encoding="utf-8"))
             return data if isinstance(data, dict) else {}
-        except (OSError, json.JSONDecodeError):
+        except OSError, json.JSONDecodeError:
             return {}
 
     def _save_cache(self) -> None:
@@ -214,8 +226,10 @@ class QwenVerifier:
         errors: list[str] = []
         parsed = None
         raw = ""
-        for _attempt in range(2):
-            raw = self._generate(image, prompt if _attempt == 0 else prompt + "\nReturn ONLY the JSON object.")
+        for attempt in range(2):
+            raw = self._generate(
+                image, prompt if attempt == 0 else prompt + "\nReturn ONLY the JSON object."
+            )
             try:
                 parsed = parse_json(raw)
                 break
@@ -280,19 +294,21 @@ class QwenVerifier:
         data = response.json()
         text = str(data.get("response", ""))
         if not text:
-            raise TeacherUnavailable("Ollama returned an empty response")
+            msg = "Ollama returned an empty response"
+            raise TeacherUnavailable(msg)
         return text
 
     def _mlx(self, image: bytes, prompt: str) -> str:
-        import tempfile  # noqa: PLC0415
-        from pathlib import Path as _Path  # noqa: PLC0415
+        import tempfile
+        from pathlib import Path as _Path
 
-        from mlx_vlm import generate, load  # noqa: PLC0415
-        from mlx_vlm.prompt_utils import apply_chat_template  # noqa: PLC0415
+        from mlx_vlm import generate, load
+        from mlx_vlm.prompt_utils import apply_chat_template
 
         if self._mlx_model is None or self._mlx_processor is None:
             self._mlx_model, self._mlx_processor = load(self.model)
-        model, processor = self._mlx_model, self._mlx_processor
+        model: Any = self._mlx_model
+        processor: Any = self._mlx_processor
         formatted = apply_chat_template(processor, model.config, prompt, num_images=1)
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
             handle.write(image)
@@ -301,7 +317,7 @@ class QwenVerifier:
             result = generate(
                 model,
                 processor,
-                formatted,
+                cast("str", formatted),
                 image=str(path),
                 max_tokens=220,
                 temperature=0.0,
@@ -311,13 +327,14 @@ class QwenVerifier:
         return str(getattr(result, "text", result))
 
     def _transformers(self, image: bytes, prompt: str) -> str:
-        from io import BytesIO  # noqa: PLC0415
+        from io import BytesIO
 
-        import torch  # noqa: PLC0415
-        from PIL import Image  # noqa: PLC0415
-        from transformers import AutoModelForImageTextToText, AutoProcessor  # noqa: PLC0415
+        import torch
+        from PIL import Image
+        from transformers import AutoModelForImageTextToText, AutoProcessor
 
         processor = AutoProcessor.from_pretrained(self.model)
+        assert processor is not None  # transformers stubs model the optional tokenizer fallback
         model = AutoModelForImageTextToText.from_pretrained(
             self.model, torch_dtype=torch.float32, device_map="auto"
         )
@@ -328,7 +345,9 @@ class QwenVerifier:
                 "content": [{"type": "image"}, {"type": "text", "text": prompt}],
             }
         ]
-        text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        text = processor.apply_chat_template(
+            cast("Any", messages), tokenize=False, add_generation_prompt=True
+        )
         inputs = processor(text=[text], images=[image_obj], return_tensors="pt").to(model.device)
         with torch.no_grad():
             output = model.generate(**inputs, max_new_tokens=220, do_sample=False)
@@ -356,17 +375,23 @@ class JevTeacher:
         self.max_usd = max_usd
         self.endpoint = endpoint
         self._cache = self._load_json(cache_path)
-        self._usage = self._load_json(budget_path) or {"input_tokens": 0, "output_tokens": 0, "usd": 0.0}
+        self._usage = self._load_json(budget_path, strict=True) or {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "usd": 0.0,
+        }
         self._lock = threading.Lock()
 
     @staticmethod
-    def _load_json(path: Path | None) -> dict[str, Any]:
+    def _load_json(path: Path | None, *, strict: bool = False) -> dict[str, Any]:
         if path is None or not path.is_file():
             return {}
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             return data if isinstance(data, dict) else {}
-        except (OSError, json.JSONDecodeError):
+        except OSError, json.JSONDecodeError:
+            if strict:
+                raise
             return {}
 
     def _persist(self) -> None:
@@ -387,7 +412,8 @@ class JevTeacher:
 
     def verify(self, views: np.ndarray, *, rotate: bool = False) -> JevVerdict:
         if not self.api_key:
-            raise TeacherUnavailable("TYPESAFE_API_KEY is not set")
+            msg = "TYPESAFE_API_KEY is not set"
+            raise TeacherUnavailable(msg)
         image = _png_bytes(np.rot90(views, 2, axes=(1, 2)) if rotate else views)
         key = hashlib.sha256(image + self.model.encode()).hexdigest()
         with self._lock:
@@ -395,22 +421,25 @@ class JevTeacher:
             if cached:
                 return JevVerdict(**cached)
             if float(self._usage.get("usd", 0.0)) >= self.max_usd:
-                raise TeacherUnavailable(f"Jev budget exhausted at ${self.max_usd:.2f}")
+                msg = f"Jev budget exhausted at ${self.max_usd:.2f}"
+                raise TeacherUnavailable(msg)
         questions = {
             "is_archaeological": {
                 "type": "noul",
-                "instructions": "Is this an ancient built structure rather than modern or natural terrain? IMG0",
+                "instructions": (
+                    "Is this an ancient built structure rather than modern or natural terrain? IMG0"
+                ),
             },
             "is_modern": {
                 "type": "noul",
-                "instructions": "Does this show a modern building, road, parking lot, or earthwork? IMG0",
+                "instructions": (
+                    "Does this show a modern building, road, parking lot, or earthwork? IMG0"
+                ),
             },
             "structure_type": {
                 "type": "choice",
                 "instructions": "What kind of structure is visible?",
-                "criteria": {
-                    name: name.replace("_", " ") for name in TYPE_NAMES
-                },
+                "criteria": {name: name.replace("_", " ") for name in TYPE_NAMES},
             },
             "boundary_quality": {
                 "type": "score",
@@ -447,7 +476,8 @@ class JevTeacher:
             timeout=120.0,
         )
         if response.status_code >= 400:
-            raise TeacherUnavailable(f"Jev HTTP {response.status_code}: {response.text[:300]}")
+            msg = f"Jev HTTP {response.status_code}: {response.text[:300]}"
+            raise TeacherUnavailable(msg)
         body = response.json()
         answers = body.get("answers", {})
         usage = body.get("usage", {})
@@ -472,9 +502,15 @@ class JevTeacher:
             raise TeacherUnavailable(msg) from exc
         with self._lock:
             self._cache[key] = verdict.as_dict()
-            self._usage["input_tokens"] = int(self._usage.get("input_tokens", 0)) + verdict.input_tokens
-            self._usage["output_tokens"] = int(self._usage.get("output_tokens", 0)) + verdict.output_tokens
-            self._usage["usd"] = float(self._usage.get("input_tokens", 0)) / 1e6 * JEV_RATE_PER_MTOK
+            self._usage["input_tokens"] = (
+                int(self._usage.get("input_tokens", 0)) + verdict.input_tokens
+            )
+            self._usage["output_tokens"] = (
+                int(self._usage.get("output_tokens", 0)) + verdict.output_tokens
+            )
+            self._usage["usd"] = (
+                float(self._usage.get("input_tokens", 0)) / 1e6 * JEV_INPUT_RATE_PER_MTOK
+            )
             self._persist()
         return verdict
 
@@ -516,27 +552,3 @@ class TeacherEnsemble:
             except TeacherUnavailable as exc:
                 result["jev_error"] = str(exc)
         return result
-
-
-def teacher_smoke(
-    *,
-    views: np.ndarray,
-    model: str,
-    backend: str,
-    cache_dir: Path,
-) -> dict[str, Any]:
-    """Call one public/synthetic montage twice; report cache/backend/failure."""
-    verifier = QwenVerifier(model=model, backend=backend, cache_path=cache_dir / "qwen_cache.json")
-    first = verifier.verify(views)
-    second = verifier.verify(views)
-    return {
-        "backend": first.backend,
-        "first": first.as_dict(),
-        "second": second.as_dict(),
-        "cached_equal": first.as_dict() == second.as_dict(),
-        "cache_path": str(cache_dir / "qwen_cache.json"),
-    }
-
-
-def utc_now() -> str:
-    return datetime.now(UTC).isoformat()

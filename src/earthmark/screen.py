@@ -16,17 +16,14 @@ import json
 import logging
 import shutil
 import time
-from collections.abc import Mapping
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 import numpy as np
-import torch
 from rasterio.transform import Affine
 
-from .config import RegionConfig, project_path
-from .infer import (
+from earthmark.config import RegionConfig, project_path
+from earthmark.infer import (
     MIN_VALID_FRACTION,
     NMS_RADIUS_M,
     finalise_candidates,
@@ -38,7 +35,7 @@ from .infer import (
     write_candidates,
     write_prob_grid,
 )
-from .model import (
+from earthmark.model import (
     PATCH_THRESHOLD,
     UNET_LOW_THRESHOLD,
     ContextUNet,
@@ -48,7 +45,14 @@ from .model import (
     predict_patch_grid,
     resolve_device,
 )
-from .types import Candidate
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from pathlib import Path
+
+    import torch
+
+    from earthmark.types import Candidate
 
 LOGGER = logging.getLogger(__name__)
 
@@ -95,7 +99,7 @@ def _load_manifest(
         except ValueError:
             parsed = None
         if isinstance(parsed, dict):
-            manifest = dict(parsed)
+            manifest = {str(key): value for key, value in parsed.items()}
             if (
                 manifest.get("version") == MANIFEST_VERSION
                 and manifest.get("region") == cfg.region
@@ -361,11 +365,15 @@ def _screen_sync(
         manifest_path, cfg=cfg, stride_coarse=stride_coarse, stride_fine=stride_fine
     )
     entries_raw = manifest.get("tiles")
-    entries: dict[str, object] = entries_raw if isinstance(entries_raw, dict) else {}
+    entries: dict[str, object] = (
+        {str(key): value for key, value in entries_raw.items()}
+        if isinstance(entries_raw, dict)
+        else {}
+    )
     manifest["tiles"] = entries
 
     device_obj = resolve_device(device)
-    from .infer import _checkpoint_channels  # noqa: PLC0415 - shared checkpoint probe
+    from earthmark.infer import _checkpoint_channels
 
     patch_channels = _checkpoint_channels(patch_ckpt, fallback=6)
     unet_channels = _checkpoint_channels(unet_ckpt, fallback=6)

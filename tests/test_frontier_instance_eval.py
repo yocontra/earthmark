@@ -28,7 +28,23 @@ def test_instance_oracle_ceiling_is_above_gates(tmp_path: Path) -> None:
     assert report["human_count_all"] == 100
     assert report["recall_iou30"] >= 0.60
     assert report["sample_passed"] == 4
-    assert report["fp_per_km2_mean"] == 0.0
+    assert report["fp_per_km2_mean"] <= 1e-12
+
+
+def test_instance_manifest_is_native_resolution_with_fixed_stats() -> None:
+    if not MANIFEST.is_file():
+        pytest.skip("local Arizona instance tiles absent")
+    from earthmark.frontier.instance_data import INSTANCE_GSD_M
+
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    assert manifest["gsd_m"] == INSTANCE_GSD_M
+    assert manifest["stats"].endswith("instance_stats.json")
+    for row in manifest["tiles"]:
+        assert row["mpp"] == pytest.approx(INSTANCE_GSD_M, abs=0.002)
+    stats = json.loads(Path(manifest["stats"]).read_text(encoding="utf-8"))
+    assert len(stats["low"]) == 10
+    assert len(stats["high"]) == 10
+    assert all(high > low for low, high in zip(stats["low"], stats["high"], strict=True))
 
 
 def test_instance_patch_sampling_keeps_center_targets() -> None:
@@ -71,9 +87,7 @@ def test_greedy_match_prefers_higher_iou_over_larger_area() -> None:
     noisy_big = np.zeros((24, 24), dtype=bool)
     noisy_big[2:17, 2:17] = True
     exact = reference.copy()
-    ref_ious, matched = greedy_match_instances(
-        [reference], [noisy_big, exact], iou_threshold=0.30
-    )
+    ref_ious, matched = greedy_match_instances([reference], [noisy_big, exact], iou_threshold=0.30)
     assert matched == 1
     assert ref_ious == [pytest.approx(1.0)]
 
@@ -82,8 +96,14 @@ def test_infer_instance_aoi_uses_saved_thresholds_and_fg_scores(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import earthmark.frontier.instance_infer as instance_infer
+    from earthmark.frontier import instance_infer
 
+    stats_dir = tmp_path / "data" / "frontier" / "raw" / "arizona"
+    stats_dir.mkdir(parents=True)
+    (stats_dir / "instance_stats.json").write_text(
+        json.dumps({"low": [0.0] * 10, "high": [1.0] * 10}),
+        encoding="utf-8",
+    )
     model_dir = tmp_path / "run" / "localizer_arizona_instance_all"
     model_dir.mkdir(parents=True)
     model_path = model_dir / "best.pt"
@@ -116,7 +136,10 @@ def test_infer_instance_aoi_uses_saved_thresholds_and_fg_scores(
     monkeypatch.setattr(
         instance_infer,
         "build_crop_views",
-        lambda _root, _crop, out_px, fast=False: (np.zeros((8, out_px, out_px), dtype=np.float32), {}),
+        lambda _root, _crop, out_px, fast=False: (
+            np.zeros((8, out_px, out_px), dtype=np.float32),
+            {},
+        ),
     )
     monkeypatch.setattr(
         instance_infer,
@@ -193,7 +216,7 @@ def test_infer_all_routes_arizona_crops_to_instance_detector(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import earthmark.frontier.infer as infer_mod
-    import earthmark.frontier.instance_infer as instance_infer
+    from earthmark.frontier import instance_infer
 
     calls: list[tuple[str, str]] = []
     az_model = tmp_path / "localizer_arizona_instance_all" / "best.pt"
@@ -203,7 +226,9 @@ def test_infer_all_routes_arizona_crops_to_instance_detector(
     default_model.parent.mkdir(parents=True)
     default_model.write_bytes(b"ter")
 
-    def fake_instance_aoi(*, root: Path, crop: str, model_path: Path, device: str | None = None) -> dict[str, object]:
+    def fake_instance_aoi(
+        *, root: Path, crop: str, model_path: Path, device: str | None = None
+    ) -> dict[str, object]:
         calls.append(("instance", crop))
         return {"crop": crop, "proposals": 0}
 
@@ -223,3 +248,103 @@ def test_infer_all_routes_arizona_crops_to_instance_detector(
         instance_arizona=True,
     )
     assert calls == [("instance", "circlestone"), ("legacy", "chactun_demo")]
+
+
+def test_synthetic_filter_drops_fold0_source_terrain(tmp_path: Path) -> None:
+    from earthmark.frontier.small_structure_train import _synthetic_paths  # ruff: ignore[import-private-name]
+
+    synthetic_dir = tmp_path / "instance_synthetic"
+    synthetic_dir.mkdir()
+    for name in ("synthetic_000.npz", "synthetic_017.npz"):
+        (synthetic_dir / name).write_bytes(b"stub")
+    (tmp_path / "instance_synthetic_manifest.json").write_text(
+        json.dumps(
+            {
+                "records": [
+                    {
+                        "tile": "synthetic_000.npz",
+                        "source": "data_hires/derived/flagstaff/dem_1m.tif",
+                    },
+                    {
+                        "tile": "synthetic_017.npz",
+                        "source": "data_hires/derived/perry_mesa/dem_1m.tif",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    selected = _synthetic_paths(synthetic_dir, set())
+    assert [path.name for path in selected] == ["synthetic_000.npz"]
+
+
+def test_fold0_split_excludes_inner_validation_and_dedupes(tmp_path: Path) -> None:
+    from earthmark.frontier.small_structure_train import _split_fit_val  # ruff: ignore[import-private-name]
+
+    casa = tmp_path / "casa_grande.npz"
+    casa.write_bytes(b"stub")
+    fit, val = _split_fit_val(
+        [casa, casa, tmp_path / "tuzigoot.npz"], inner_val_sites=("casa_grande",)
+    )
+    assert [path.stem for path in val] == ["casa_grande"]
+    assert [path.stem for path in fit] == ["tuzigoot"]
+
+
+def test_fold0_split_rejects_holdout_in_fit(tmp_path: Path) -> None:
+    from earthmark.frontier.small_structure_train import _split_fit_val  # ruff: ignore[import-private-name]
+
+    with pytest.raises(ValueError, match="fold-0 holdout"):
+        _split_fit_val(
+            [tmp_path / "perry_mesa_s1.npz", tmp_path / "tuzigoot.npz"],
+            inner_val_sites=(),
+        )
+
+
+def test_suppress_duplicate_instances_keeps_highest_score() -> None:
+    from earthmark.frontier.instance_eval import suppress_duplicate_instances
+
+    mask = np.zeros((8, 8), dtype=bool)
+    mask[2:6, 2:6] = True
+    other = np.zeros((8, 8), dtype=bool)
+    other[2:6, 2:6] = True
+    kept = suppress_duplicate_instances([mask, other], scores=[0.2, 0.9], iou_threshold=0.5)
+    assert len(kept) == 1
+    assert kept[0].sum() == mask.sum()
+    assert suppress_duplicate_instances([mask], max_area_px=4) == []
+
+
+def test_decode_instances_rejects_unknown_seed_mode() -> None:
+    from earthmark.frontier.instance_eval import decode_instances
+
+    maps = [np.zeros((16, 16), dtype=np.float32) for _ in range(4)]
+    with pytest.raises(ValueError, match="seed mode"):
+        decode_instances(*maps, seed_mode="not-a-mode")
+
+
+def test_decode_ensemble_returns_a_single_object_mask() -> None:
+    from earthmark.frontier.instance_eval import decode_ensemble
+
+    shape = (32, 32)
+    fg = np.zeros(shape, dtype=np.float32)
+    dist = np.zeros(shape, dtype=np.float32)
+    center = np.zeros(shape, dtype=np.float32)
+    boundary = np.zeros(shape, dtype=np.float32)
+    fg[8:24, 8:24] = 0.95
+    dist[8:24, 8:24] = 0.9
+    center[15, 15] = 0.95
+    boundary[8:24, 8] = 0.9
+    boundary[8:24, 23] = 0.9
+    maps = (fg, dist, center, boundary)
+    instances = decode_ensemble(maps, maps, fg_threshold=0.5, peak_threshold=0.1)
+    assert instances
+    assert instances[0][15, 15]
+    assert instances[0].sum() >= 36
+
+
+def test_instance_stats_digest_detects_normalization_change() -> None:
+    from earthmark.frontier.instance_data import instance_stats_digest
+
+    base = {"low": [0.0] * 10, "high": [1.0] * 10}
+    assert instance_stats_digest(base) == instance_stats_digest({**base, "tiles": ["x"]})
+    changed = {"low": [0.0] * 10, "high": [1.0] * 9 + [2.0]}
+    assert instance_stats_digest(base) != instance_stats_digest(changed)

@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import shutil
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 import cv2
 import numpy as np
@@ -30,7 +30,7 @@ EXTENT_KEYS: Final[tuple[str, ...]] = ("west", "south", "east", "north", "half_m
 
 def _render_derived(
     crop: str,
-    meta: dict[str, object],
+    meta: dict[str, Any],
     transformer: Transformer,
 ) -> np.ndarray | None:
     source = DERIVED_DIR / crop / "hillshade_315.tif"
@@ -56,7 +56,7 @@ def _render_derived(
     return cv2.resize(image, (SIZE, SIZE), interpolation=cv2.INTER_CUBIC)
 
 
-def _legacy_same_extent(crop: str, meta: dict[str, object]) -> Path | None:
+def _legacy_same_extent(crop: str, meta: dict[str, Any]) -> Path | None:
     png = LEGACY_DIR / f"{crop}.png"
     sidecar = LEGACY_DIR / f"{crop}.json"
     if not png.is_file() or not sidecar.is_file():

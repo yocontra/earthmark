@@ -22,7 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import subprocess
+import subprocess  # ruff: ignore[suspicious-subprocess-import] - invokes the local codex CLI by design
 from pathlib import Path
 from typing import Any
 
@@ -81,7 +81,7 @@ def _codex(prompt: str, images: list[Path]) -> str:
     command = ["codex", "exec", "--skip-git-repo-check", "-s", "read-only", prompt]
     for image in images:
         command.extend(["-i", str(image)])
-    result = subprocess.run(  # noqa: S603 - fixed codex CLI
+    result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] - fixed codex CLI
         command,
         capture_output=True,
         text=True,
@@ -116,7 +116,7 @@ def _candidates(path: Path) -> list[dict[str, Any]]:
     return out
 
 
-def _refine(crop: str) -> tuple[str, bool, str]:  # noqa: PLR0911
+def _refine(crop: str) -> tuple[str, bool, str]:
     source = CODE_FILL / crop / "structures.geojson"
     sat = SAT_DIR / f"{crop}.png"
     lidar = LIDAR_DIR / crop / "structure_legacy.png"
@@ -130,7 +130,11 @@ def _refine(crop: str) -> tuple[str, bool, str]:  # noqa: PLR0911
     out = CODE_FILL / crop / "structures.refined.geojson"
     if out.exists():
         return crop, True, "cached"
-    prompt = PROMPT.replace("{candidates}", json.dumps(candidates, separators=(",", ":")))
+    candidate_json = json.dumps(candidates, separators=(",", ":"))
+    prompt = PROMPT.replace(
+        "{candidates}",  # ruff: ignore[missing-f-string-syntax] - literal placeholder
+        candidate_json,
+    )
     try:
         payload = _json(_codex(prompt, [sat, lidar]))
     except (OSError, RuntimeError, ValueError) as exc:

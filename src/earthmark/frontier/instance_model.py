@@ -2,11 +2,24 @@
 
 from __future__ import annotations
 
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast, override
 
 import torch
-import torch.nn.functional as F
+import torch.nn.functional as F  # ruff: ignore[lowercase-imported-as-non-lowercase] -- torch FFN idiom
 from torch import nn
+
+if TYPE_CHECKING:
+
+    class Conv2dLike(Protocol):
+        """The 3x3 stem conv that timm exposes as ``stem_0``."""
+
+        out_channels: int
+        kernel_size: tuple[int, int]
+        stride: tuple[int, int]
+        padding: tuple[int, int]
+        bias: torch.Tensor | None
+        weight: torch.Tensor
+
 
 IN_CHANNELS: Final[int] = 10
 DEFAULT_THRESHOLDS: Final[dict[str, float]] = {
@@ -21,17 +34,17 @@ class ConvNextInstanceUNet(nn.Module):
 
     def __init__(self, *, in_channels: int = IN_CHANNELS, pretrained: bool = False) -> None:
         super().__init__()
-        import timm  # noqa: PLC0415
+        import timm
 
-        self.encoder = timm.create_model(
+        self.encoder: Any = timm.create_model(
             "convnext_tiny",
             pretrained=pretrained,
             features_only=True,
             out_indices=(0, 1, 2, 3),
         )
         if in_channels != 3:
-            conv = self.encoder.stem_0
-            stem = nn.Conv2d(
+            conv = cast("Conv2dLike", self.encoder.stem_0)
+            stem: nn.Conv2d = nn.Conv2d(
                 in_channels,
                 conv.out_channels,
                 kernel_size=conv.kernel_size,
@@ -51,7 +64,7 @@ class ConvNextInstanceUNet(nn.Module):
             self.encoder.stem_0 = stem
         for name, parameter in self.encoder.named_parameters():
             if name.startswith("stages_0"):
-                parameter.requires_grad_(False)
+                parameter.requires_grad_(requires_grad=False)
 
         self.terrain_stem1 = nn.Sequential(
             nn.Conv2d(6, 24, 3, padding=1),
@@ -88,9 +101,9 @@ class ConvNextInstanceUNet(nn.Module):
         self.dist = nn.Conv2d(32, 1, 1)
         self.center = nn.Conv2d(32, 1, 1)
         self.boundary = nn.Conv2d(32, 1, 1)
-        nn.init.constant_(self.fg.bias, -2.94)
-        nn.init.constant_(self.boundary.bias, -2.94)
-        nn.init.constant_(self.center.bias, -2.19)
+        nn.init.constant_(cast("torch.Tensor", self.fg.bias), -2.94)
+        nn.init.constant_(cast("torch.Tensor", self.boundary.bias), -2.94)
+        nn.init.constant_(cast("torch.Tensor", self.center.bias), -2.19)
 
     @staticmethod
     def _decoder(in_channels: int, out_channels: int) -> nn.Sequential:
@@ -102,6 +115,7 @@ class ConvNextInstanceUNet(nn.Module):
             nn.GELU(),
         )
 
+    @override
     def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
         terrain = self.terrain_stem1(x[:, :6].contiguous())
         naip = self.naip_stem1(x[:, 6:10].contiguous())
@@ -124,11 +138,15 @@ class ConvNextInstanceUNet(nn.Module):
         }
 
 
-def build_instance_localizer(*, in_channels: int = IN_CHANNELS, pretrained: bool = False) -> ConvNextInstanceUNet:
+def build_instance_localizer(
+    *, in_channels: int = IN_CHANNELS, pretrained: bool = False
+) -> ConvNextInstanceUNet:
     return ConvNextInstanceUNet(in_channels=in_channels, pretrained=pretrained)
 
 
-def focal_bce(logits: torch.Tensor, target: torch.Tensor, *, alpha: float = 0.75, gamma: float = 2.0) -> torch.Tensor:
+def focal_bce(
+    logits: torch.Tensor, target: torch.Tensor, *, alpha: float = 0.75, gamma: float = 2.0
+) -> torch.Tensor:
     target = target.clamp(0.0, 1.0)
     bce = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
     probability = torch.sigmoid(logits)
@@ -162,13 +180,11 @@ def instance_loss(
     dist: torch.Tensor,
     center: torch.Tensor,
     boundary: torch.Tensor,
-) -> tuple[torch.Tensor, dict[str, float]]:
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     pos_weight = torch.tensor(4.0, device=output["fg"].device)
     fg_loss = 0.5 * F.binary_cross_entropy_with_logits(
         output["fg"], fg, pos_weight=pos_weight
-    ) + 0.5 * batch_focal_tversky(
-        output["fg"], fg, alpha=0.5, beta=0.5, gamma=1.0
-    )
+    ) + 0.5 * batch_focal_tversky(output["fg"], fg, alpha=0.5, beta=0.5, gamma=1.0)
     dist_probability = torch.sigmoid(output["dist"])
     dist_weight = 1.0 + 4.0 * fg
     dist_loss = (F.smooth_l1_loss(dist_probability, dist, reduction="none") * dist_weight).mean()

@@ -14,9 +14,8 @@ import logging
 import math
 import re
 import shutil
-from collections.abc import Sequence
 from pathlib import Path
-from typing import Literal, Protocol, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 from urllib.parse import urlparse
 
 import anyio
@@ -29,9 +28,13 @@ from rasterio.transform import array_bounds
 from rasterio.warp import transform_bounds
 from rasterio.windows import from_bounds
 
-from .config import AoiConfig, RegionConfig
-from .geo import bbox_around, bbox_intersects
-from .types import BBox, DemTile, LidarTile
+from earthmark.geo import bbox_around, bbox_intersects
+from earthmark.types import BBox, DemTile, LidarTile
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from earthmark.config import AoiConfig, RegionConfig
 
 logger = logging.getLogger(__name__)
 
@@ -67,9 +70,9 @@ class _TileSource(Protocol):
 
 def _make_source() -> _TileSource:
     """Build the national 3DEP adapter (deferred import avoids cycles)."""
-    from .regions.us_3dep import US3DEP  # noqa: PLC0415
+    from earthmark.regions.us_3dep import US3DEP
 
-    return cast(_TileSource, US3DEP())
+    return cast("_TileSource", US3DEP())
 
 
 # --------------------------------------------------------------------------
@@ -134,7 +137,7 @@ def _check_disk(out_dir: Path, required_bytes: int) -> None:
 async def _dem_tiles(cfg: RegionConfig, aoi: str, source: _TileSource) -> list[DemTile]:
     try:
         result = await source.aoi_tiles(cfg, aoi, "dem")
-        return [cast(DemTile, tile) for tile in result]
+        return [cast("DemTile", tile) for tile in result]
     except AttributeError, NotImplementedError:
         return list(await source.query_dem(_aoi_bbox(cfg, aoi)))
 
@@ -142,7 +145,7 @@ async def _dem_tiles(cfg: RegionConfig, aoi: str, source: _TileSource) -> list[D
 async def _lidar_tiles(cfg: RegionConfig, aoi: str, source: _TileSource) -> list[LidarTile]:
     try:
         result = await source.aoi_tiles(cfg, aoi, "lidar")
-        return [cast(LidarTile, tile) for tile in result]
+        return [cast("LidarTile", tile) for tile in result]
     except AttributeError, NotImplementedError:
         return list(await source.query_lidar(_aoi_bbox(cfg, aoi)))
 
@@ -287,7 +290,7 @@ async def select_dem_for_aoi(cfg: RegionConfig, aoi: str, out_dir: Path) -> Path
         tile, fraction = item
         return (
             round(fraction, 6),
-            int(tile.project == preferred and preferred != ""),
+            int(tile.project == preferred and bool(preferred)),
             tile.tile_id,
         )
 
@@ -383,13 +386,13 @@ async def fetch_aoi(cfg: RegionConfig, aoi: str, kind: Kind, out_dir: Path) -> l
                 await source.download(tile.url, dest, tile.size_bytes)
             except (OSError, RuntimeError, httpx.HTTPError) as exc:
                 logger.warning("skipping LiDAR tile %s: %s", tile.tile_id, exc)
-                cast(list[dict[str, object]], manifest_lidar["failures"]).append(
+                cast("list[dict[str, object]]", manifest_lidar["failures"]).append(
                     {"tile_id": tile.tile_id, "url": tile.url, "error": str(exc)}
                 )
                 continue
             paths.append(dest)
             status = "downloaded"
-        cast(list[dict[str, object]], manifest_lidar["files"]).append(
+        cast("list[dict[str, object]]", manifest_lidar["files"]).append(
             {
                 "tile_id": tile.tile_id,
                 "name": tile.name,

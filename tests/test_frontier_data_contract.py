@@ -3,9 +3,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
 import rasterio
 
-from earthmark.frontier.dataset import _read_mask
+from earthmark.frontier.dataset import _read_mask  # ruff: ignore[import-private-name] -- testing the private mask reader
 from earthmark.frontier.proposals import (
     candidate_features,
     localizer_candidates,
@@ -22,7 +23,7 @@ MASK_DIR = ROOT / "data/frontier/raw/chactun/masks/masks"
 def test_chactun_mask_polarity_known_tiles() -> None:
     structure_path = MASK_DIR / "tile_220_mask_building.tif"
     if not structure_path.is_file():
-        return
+        pytest.skip("Chactún mask tile absent")
     with rasterio.open(structure_path) as ds:
         raw = ds.read(1)
         shape = raw.shape
@@ -43,6 +44,10 @@ def test_derive_chactun_views_uses_all_panels() -> None:
     changed = panels.copy()
     changed[1] = np.clip(changed[1] + 0.25, 0.0, 1.0)
     assert not np.allclose(views, derive_chactun_views(changed))
+    for panel in range(panels.shape[0]):
+        changed = panels.copy()
+        changed[panel] = np.clip(changed[panel] + 0.25, 0.0, 1.0)
+        assert not np.allclose(views, derive_chactun_views(changed))
 
 
 def test_synthetic_target_is_filled_footprint() -> None:

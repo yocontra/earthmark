@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
+import subprocess  # ruff: ignore[suspicious-subprocess-import] - invokes the local codex CLI by design
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -56,12 +56,12 @@ def _raw_laz(crop: str) -> Path:
 
 
 def _run_pdal(stages: list[dict[str, Any]]) -> None:
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".json", delete=False) as handle:
         json.dump({"pipeline": stages}, handle)
         path = Path(handle.name)
     try:
-        subprocess.run(  # noqa: S603
-            ["pdal", "pipeline", str(path)],  # noqa: S607
+        subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+            ["pdal", "pipeline", str(path)],  # ruff: ignore[start-process-with-partial-path]
             check=True,
             capture_output=True,
             text=True,
@@ -90,9 +90,7 @@ def _legacy_align(image: Image.Image, out_dir: Path) -> Image.Image:
     target_height = int(data["target_height_px"])
     top = int(data["top_px"])
     canvas = Image.new("L", (PNG_SIZE, PNG_SIZE), 32)
-    canvas.paste(
-        image.resize((PNG_SIZE, target_height), Image.Resampling.LANCZOS), (0, top)
-    )
+    canvas.paste(image.resize((PNG_SIZE, target_height), Image.Resampling.LANCZOS), (0, top))
     return canvas
 
 
@@ -189,7 +187,7 @@ def main() -> int:
         try:
             info = render(crop)
             print(json.dumps(info, indent=2))
-        except Exception as exc:  # noqa: BLE001 - batch continues on unavailable sources
+        except Exception as exc:  # ruff: ignore[blind-except] - batch continues on unavailable sources
             print(f"skip {crop}: {exc}")
     return 0
 

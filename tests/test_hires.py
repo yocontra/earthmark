@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import geopandas as gpd
 import pytest
 from shapely import wkt
 from shapely.geometry import box
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 from earthmark.config import AoiConfig, GateConfig, RegionConfig
 from earthmark.hires import (
@@ -137,4 +140,4 @@ def test_hi_res_groups_sites_within_520m_and_forces_sample() -> None:
 
 def test_sample_features_are_the_four_named_targets() -> None:
     assert SAMPLE_FEATURES == ("circlestone", "cane_spring_a", "cane_spring_b", "queen_valley")
-    assert SAMPLE_BBOX_CENTER_MAX_M == 5.0
+    assert SAMPLE_BBOX_CENTER_MAX_M == 5.0  # ruff: ignore[float-equality-comparison] -- exact plan constant

@@ -13,11 +13,10 @@ import asyncio
 import json
 import logging
 import math
+import operator
 import time
-from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final, cast
 
 import geopandas as gpd
 import numpy as np
@@ -33,8 +32,8 @@ from shapely.geometry import Point, shape
 from shapely.ops import transform as shapely_transform
 from shapely.ops import unary_union
 
-from .config import project_path
-from .hires import (
+from earthmark.config import project_path
+from earthmark.hires import (
     COMPONENT_MERGE_M,
     COMPONENT_MIN_AREA_M2,
     HIRES_RESOLUTION_M,
@@ -45,7 +44,7 @@ from .hires import (
     UNET_INPUT_PX,
     UNET_WEIGHT,
 )
-from .model import (
+from earthmark.model import (
     NODATA_VALUE,
     PATCH_SIZE,
     PATCH_THRESHOLD,
@@ -63,14 +62,17 @@ from .model import (
     rank_candidates,
     resolve_device,
 )
-from .types import Candidate, Rank
+from earthmark.types import Candidate, Rank
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+    from pathlib import Path
 
 LOGGER = logging.getLogger(__name__)
 
 NMS_RADIUS_M: Final = 20.0
 UNET_PEAK_RADIUS_PX: Final = 128
 MIN_VALID_FRACTION: Final = 0.05
-OVERLAY_DPI: Final = 140
 GEOJSON_SUFFIXES: Final = frozenset({".geojson", ".json"})
 EARTH_RADIUS_M: Final = 6_371_008.8
 DEFAULT_BENCHMARK_CROP_PX: Final = 1024
@@ -118,10 +120,12 @@ def _write_json(path: Path, payload: Mapping[str, object]) -> None:
 def _checkpoint_config(path: Path) -> dict[str, object]:
     try:
         payload = torch.load(path, map_location="cpu", weights_only=False)
-    except (OSError, RuntimeError):
+    except OSError, RuntimeError:
         return {}
-    if isinstance(payload, dict) and isinstance(payload.get("config"), dict):
-        return payload["config"]
+    if isinstance(payload, dict):
+        config = payload.get("config")
+        if isinstance(config, dict):
+            return {str(key): value for key, value in config.items()}
     return {}
 
 
@@ -129,7 +133,7 @@ def _checkpoint_channels(path: Path, *, fallback: int) -> int:
     """Infer the input-channel count from a checkpoint's first convolution."""
     try:
         state = torch.load(path, map_location="cpu", weights_only=True)
-    except (OSError, RuntimeError):
+    except OSError, RuntimeError:
         return fallback
     if not isinstance(state, dict):
         return fallback
@@ -165,8 +169,8 @@ def read_stack(path: Path) -> tuple[np.ndarray, Affine, str, float]:
 
 def valid_fraction(stack: np.ndarray) -> float:
     finite = np.isfinite(stack)
-    sentinel = np.abs(stack - NODATA_VALUE) < SENTINEL_TOLERANCE
-    valid = finite.all(axis=0) & ~sentinel.any(axis=0)
+    nodata_mask = np.abs(stack - NODATA_VALUE) < SENTINEL_TOLERANCE
+    valid = finite.all(axis=0) & ~nodata_mask.any(axis=0)
     return float(valid.mean()) if valid.size else 0.0
 
 
@@ -324,13 +328,13 @@ def write_candidates(candidates: Sequence[Candidate], path: Path) -> Path:
 def _optional_float(row: Any, key: str) -> float | None:
     try:
         value = row[key]  # type: ignore[index]
-    except (KeyError, IndexError):
+    except KeyError, IndexError:
         return None
     if value is None:
         return None
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
     return number if math.isfinite(number) else None
 
@@ -344,7 +348,7 @@ def _pair_value(row: Any, x_key: str, y_key: str) -> tuple[float, float] | None:
 def _text_value(row: Any, key: str) -> str:
     try:
         value = row[key]  # type: ignore[index]
-    except (KeyError, IndexError):
+    except KeyError, IndexError:
         return ""
     return str(value) if value is not None else ""
 
@@ -352,7 +356,8 @@ def _text_value(row: Any, key: str) -> str:
 def _rank_value(raw: object) -> Rank:
     value = str(raw)
     if value in {"I", "II", "III"}:
-        return value
+        # cast: membership above guarantees one of the Rank literals.
+        return cast("Rank", value)
     return "III"
 
 
@@ -360,7 +365,8 @@ def read_candidates(path: Path) -> list[Candidate]:
     """Load candidates written by :func:`write_candidates`."""
     frame = gpd.read_file(path)
     candidates: list[Candidate] = []
-    for _, row in frame.iterrows():
+    for _, series in frame.iterrows():
+        row = series.to_dict()
         candidates.append(
             Candidate(
                 candidate_id=str(row["candidate_id"]),
@@ -728,8 +734,10 @@ def _benchmark_sync(
     per_tile = ((10_000 - PATCH_SIZE) // stride_coarse + 1) ** 2
     projected_hours = per_tile * statewide_tiles / rate / 3600.0
     lines = [
-        f"benchmark aoi={aoi} device={device_obj} "
-        f"coarse_stride={stride_coarse}m random-init backbone",
+        (
+            f"benchmark aoi={aoi} device={device_obj} "
+            f"coarse_stride={stride_coarse}m random-init backbone"
+        ),
         f"windows={windows} elapsed={elapsed:.2f}s rate={rate:.1f} windows/s",
         f"per_10km_tile_windows={per_tile} statewide_tiles={statewide_tiles}",
         f"projected_hours={projected_hours:.1f}",
@@ -768,7 +776,7 @@ async def benchmark_aoi(
 
 def _resize_stack_window(window: np.ndarray, size: int) -> np.ndarray:
     """Resize a (C, H, W) window to (C, size, size) with bilinear sampling."""
-    from PIL import Image  # noqa: PLC0415
+    from PIL import Image
 
     channels = []
     for band in window:
@@ -783,7 +791,7 @@ def _resize_stack_window(window: np.ndarray, size: int) -> np.ndarray:
 
 
 def _resize_probability(probability: np.ndarray, height: int, width: int) -> np.ndarray:
-    from PIL import Image  # noqa: PLC0415
+    from PIL import Image
 
     image = Image.fromarray(probability.astype(np.float32), mode="F")
     return np.array(
@@ -831,12 +839,13 @@ def predict_unet_aoi(
             tensor = torch.from_numpy(np.ascontiguousarray(resized)).unsqueeze(0).to(device_obj)
             probability = torch.sigmoid(unet(tensor))[0, 0].cpu().numpy().copy()
             if flip:
-                flipped = torch.from_numpy(
-                    np.ascontiguousarray(resized[:, :, ::-1])
-                ).unsqueeze(0).to(device_obj)
+                flipped = (
+                    torch.from_numpy(np.ascontiguousarray(resized[:, :, ::-1]))
+                    .unsqueeze(0)
+                    .to(device_obj)
+                )
                 probability = (
-                    probability
-                    + torch.sigmoid(unet(flipped))[0, 0].cpu().numpy()[:, ::-1]
+                    probability + torch.sigmoid(unet(flipped))[0, 0].cpu().numpy()[:, ::-1]
                 ) / 2.0
             if probability.shape != (native, native):
                 probability = _resize_probability(probability, native, native)
@@ -897,7 +906,7 @@ def segment_components(
     device: torch.device | str | None = None,
 ) -> list[Candidate]:
     """Threshold, morphologically merge, vectorize, and score mask components."""
-    from .hires import COMPONENT_MAX_AREA_M2, Thresholds  # noqa: PLC0415 - avoid a module-level cycle
+    from earthmark.hires import COMPONENT_MAX_AREA_M2, Thresholds
 
     if not isinstance(thresholds, Thresholds):
         msg = "thresholds must be a Thresholds instance"
@@ -908,7 +917,10 @@ def segment_components(
     merge_px = max(1, round(COMPONENT_MERGE_M / resolution_m / 2.0))
     structure = np.ones((2 * merge_px + 1, 2 * merge_px + 1), dtype=bool)
     merged = ndimage.binary_closing(binary, structure=structure)
-    labels, count = ndimage.label(merged, structure=np.ones((3, 3), dtype=bool))
+    # cast: scipy's ndimage.label stub loses its tuple return type.
+    labels, count = cast(
+        "tuple[np.ndarray, int]", ndimage.label(merged, structure=np.ones((3, 3), dtype=bool))
+    )
     min_cells = max(1, round(COMPONENT_MIN_AREA_M2 / (resolution_m * resolution_m)))
     max_cells = max(min_cells + 1, round(COMPONENT_MAX_AREA_M2 / (resolution_m * resolution_m)))
     transformer = Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
@@ -962,9 +974,7 @@ def segment_components(
             unet_score=float(unet_score),
             area_m2=float(geometry.area),
             bbox=(
-                float(
-                    transformer.transform(minx, miny)[0]
-                ),
+                float(transformer.transform(minx, miny)[0]),
                 float(transformer.transform(minx, miny)[1]),
                 float(transformer.transform(maxx, maxy)[0]),
                 float(transformer.transform(maxx, maxy)[1]),
@@ -975,7 +985,7 @@ def segment_components(
             bbox_size_m=(float(maxx - minx), float(maxy - miny)),
         )
         rated.append((score, candidate))
-    rated.sort(key=lambda item: item[0], reverse=True)
+    rated.sort(key=operator.itemgetter(0), reverse=True)
     # Merge/drop components within 5 m of a better-scoring kept component.
     kept: list[tuple[float, Candidate]] = []
     kept_geoms: list[object] = []

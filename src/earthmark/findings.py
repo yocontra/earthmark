@@ -14,8 +14,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import anyio
 import geopandas as gpd
@@ -25,16 +24,20 @@ import pandas as pd
 import rasterio
 from matplotlib import colormaps
 from PIL import Image, ImageDraw
-from rasterio.coords import BoundingBox
 from rasterio.enums import Resampling
 from rasterio.warp import transform as warp_transform
 from rasterio.warp import transform_bounds
 from rasterio.windows import from_bounds
 from scipy import ndimage
 
-from .config import ROOT, WebConfig, load_web
-from .geo import haversine_m
-from .types import Candidate, Finding, VerificationLevel
+from earthmark.config import ROOT, WebConfig, load_web_config
+from earthmark.geo import haversine_m
+from earthmark.types import Candidate, Finding, VerificationLevel
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from rasterio.coords import BoundingBox
 
 IMAGE_PX = 1024
 PANEL_M = 600.0
@@ -81,7 +84,7 @@ def _square_bounds(
     half = min(half, width / 2.0, height / 2.0)
     x = min(max(cx, dataset_bounds.left + half), dataset_bounds.right - half)
     y = min(max(cy, dataset_bounds.bottom + half), dataset_bounds.top - half)
-    return (x - half, y - half, x + half, y + half)
+    return (float(x - half), float(y - half), float(x + half), float(y + half))
 
 
 def _to_crs(crs: rasterio.crs.CRS, lon: float, lat: float) -> tuple[float, float]:
@@ -120,16 +123,6 @@ def _read_band(
     except rasterio.errors.RasterioError, OSError:
         return None
     return np.asarray(arr, dtype=np.float32)
-
-
-def _finite_percentiles(arr: np.ndarray) -> tuple[float, float]:
-    valid = arr[np.isfinite(arr)]
-    if valid.size == 0:
-        return 0.0, 1.0
-    lo, hi = np.percentile(valid, (2.0, 98.0))
-    if not math.isfinite(lo) or not math.isfinite(hi) or hi <= lo:
-        return float(valid.min()), float(max(valid.max(), valid.min() + 1.0))
-    return float(lo), float(hi)
 
 
 def _to_rgb(arr: np.ndarray, cmap_name: str, lo: float, hi: float) -> np.ndarray:
@@ -542,8 +535,10 @@ def _packet_notes(candidate: Candidate, images: dict[str, str], level: Verificat
         "## Model",
         f"- AOI: {candidate.aoi}",
         f"- Rank: {candidate.rank}",
-        f"- Final score: {candidate.score:.3f} (patch {candidate.patch_score:.3f}, "
-        f"U-Net {candidate.unet_score:.3f})",
+        (
+            f"- Final score: {candidate.score:.3f} (patch {candidate.patch_score:.3f}, "
+            f"U-Net {candidate.unet_score:.3f})"
+        ),
         f"- Model run: {candidate.model_run_id or 'unknown'}",
         f"- Verification level: {level}",
         "",
@@ -575,14 +570,6 @@ def _packet_notes(candidate: Candidate, images: dict[str, str], level: Verificat
 # --------------------------------------------------------------------------- #
 # Satellite imagery
 # --------------------------------------------------------------------------- #
-async def _web_config() -> WebConfig:
-    """Load configs/web.yaml regardless of the working directory."""
-    path = ROOT / "configs" / "web.yaml"
-    if path.is_file():
-        return await load_web(str(path))
-    return WebConfig()
-
-
 async def _fetch_satellite(
     config: WebConfig,
     bounds: tuple[float, float, float, float],
@@ -641,7 +628,7 @@ async def verify_finding(
     satellite_ok = False
     if satellite and packet.bounds_4326 is not None:
         satellite_ok = await _fetch_satellite(
-            await _web_config(), packet.bounds_4326, packet_dir / "satellite.jpg"
+            await load_web_config(), packet.bounds_4326, packet_dir / "satellite.jpg"
         )
     if satellite_ok:
         packet.images["satellite.jpg"] = "satellite.jpg"
@@ -680,20 +667,13 @@ async def verify_finding(
 
     public_lat: float | None = None
     public_lon: float | None = None
-    if not sensitive:
-        public_lat = round(candidate.lat, 4)
-        public_lon = round(candidate.lon, 4)
 
     evidence = tuple(f"verification/{finding_id}/{name}" for name in sorted(packet.images))
     tail = finding_id.rsplit("_", 1)[-1][-6:] or finding_id
-    name = (
-        f"{candidate.aoi.replace('_', ' ').title()} candidate {tail}"
-        if not sensitive
-        else f"Potential earthwork {tail}"
-    )
+    name = f"Potential earthwork {tail}"
     return Finding(
         finding_id=finding_id,
-        site_id=candidate.source if candidate.source in PUBLIC_AOIS else "",
+        site_id=candidate.aoi if candidate.aoi in PUBLIC_AOIS else "",
         name=name,
         region="az",
         county=AOI_COUNTY.get(candidate.aoi, ""),

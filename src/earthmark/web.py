@@ -22,8 +22,8 @@ import geopandas as gpd
 import jinja2
 import pandas as pd
 
-from .config import ROOT, WebConfig, load_web
-from .types import Finding
+from earthmark.config import ROOT, load_web_config
+from earthmark.types import Finding
 
 TEMPLATE_DIR = ROOT / "web" / "templates"
 STATIC_DIR = ROOT / "web" / "static"
@@ -333,7 +333,9 @@ def _packet_extent(context: dict[str, Any]) -> float:
 def _nearest_site(context: dict[str, Any]) -> tuple[str, float | None]:
     name = context.get("nearest_known_site")
     distance = context.get("distance_to_nearest_known_site_m")
-    site = name.strip() if isinstance(name, str) and name.strip() else ""
+    site = ""
+    if isinstance(name, str):
+        site = str(name).strip()
     metres = float(distance) if isinstance(distance, (int, float)) and distance > 0 else None
     return site, metres
 
@@ -645,7 +647,7 @@ def _build_view_sync(
 # --------------------------------------------------------------------------- #
 # Metrics
 # --------------------------------------------------------------------------- #
-def _format_value(value: Any) -> str:  # noqa: PLR0911
+def _format_value(value: Any) -> str:
     if value is None:
         value = "—"
     if isinstance(value, bool):
@@ -697,6 +699,11 @@ def _read_metrics(source: Path) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _has_image(view: FindingView, name: str) -> bool:
+    value = view.images.get(name)
+    return value is not None and len(value) > 0
+
+
 def _metrics_tables(parsed: dict[str, Any]) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
     raw: list[tuple[str, str]] = []
     per_fold: list[tuple[str, str]] = []
@@ -706,7 +713,7 @@ def _metrics_tables(parsed: dict[str, Any]) -> tuple[list[tuple[str, str]], list
                 if not isinstance(metrics, dict):
                     continue
                 summary = ", ".join(
-                    f"{_metric_label(name)} {_format_value(metric)}"
+                    f"{_metric_label(str(name))} {_format_value(metric)}"
                     for name, metric in list(metrics.items())[:_MAX_FOLD_METRICS]
                 )
                 per_fold.append((str(fold), summary))
@@ -845,14 +852,6 @@ def _build_metrics_sync(path: Path, out_dir: Path) -> MetricsView:
 # --------------------------------------------------------------------------- #
 # Site build
 # --------------------------------------------------------------------------- #
-async def _web_config() -> WebConfig:
-    """Load configs/web.yaml regardless of the working directory."""
-    path = ROOT / "configs" / "web.yaml"
-    if path.is_file():
-        return await load_web(str(path))
-    return WebConfig()
-
-
 def _jinja_env() -> jinja2.Environment:
     return jinja2.Environment(
         loader=jinja2.FileSystemLoader(str(TEMPLATE_DIR)),
@@ -957,7 +956,7 @@ async def build_site(
     include_restricted: bool = False,
 ) -> Path:
     """Render the static site.  Returns the output directory."""
-    config = await _web_config()
+    config = await load_web_config()
     findings = await asyncio.to_thread(_load_findings_sync, findings_path)
     if not include_restricted:
         findings = [item for item in findings if item.public]
@@ -1021,14 +1020,14 @@ async def build_site(
         (
             view
             for view in ranked_views
-            if view.images.get("satellite")
-            and view.images.get("lidar_1m_hs315")
-            and view.images.get("overlay")
+            if _has_image(view, "satellite")
+            and _has_image(view, "lidar_1m_hs315")
+            and _has_image(view, "overlay")
         ),
         None,
     )
     if hero is None:
-        hero = next((view for view in ranked_views if view.images.get("lidar_1m_hs315")), None)
+        hero = next((view for view in ranked_views if _has_image(view, "lidar_1m_hs315")), None)
     index_html = env.get_template("index.html").render(
         **base_context,
         root="",

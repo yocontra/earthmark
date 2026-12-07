@@ -15,13 +15,13 @@ from typing import Any, Final
 import cv2
 import numpy as np
 
-from .agent import QwenVerifier, candidate_montage
-from .crops import build_crop_views, crop_meta, crop_mpp
-from .jev_calibrate import FloatMicroJev
-from .jev_data import sequence
-from .localizer import DEFAULT_THRESHOLD, load_localizer, predict_probability
-from .micro_jev import QuantizedMicroJev
-from .proposals import (
+from earthmark.frontier.agent import QwenVerifier, candidate_montage
+from earthmark.frontier.crops import build_crop_views, crop_meta, crop_mpp
+from earthmark.frontier.jev_calibrate import FloatMicroJev
+from earthmark.frontier.jev_data import sequence
+from earthmark.frontier.localizer import DEFAULT_THRESHOLD, load_localizer, predict_probability
+from earthmark.frontier.micro_jev import QuantizedMicroJev
+from earthmark.frontier.proposals import (
     Candidate,
     candidate_features,
     localizer_candidates,
@@ -30,13 +30,13 @@ from .proposals import (
     sam_candidates,
     sam_image_candidates,
 )
-from .views import build_views_from_aoi, resize_views
-from .world_model import WorldModel
+from earthmark.frontier.views import build_views_from_aoi, resize_views
+from earthmark.frontier.world_model import WorldModel
 
 OUTPUT_SIZE: Final[int] = 1024
 MAX_PROPOSALS: Final[int] = 50
 MAX_CANDIDATES: Final[int] = 1500
-ROOT_DEFAULT: Final[Path] = Path(".")
+ROOT_DEFAULT: Final[Path] = Path()
 _LOCALIZER_CACHE: dict[tuple[str, str], Any] = {}
 _WORLD_CACHE: dict[tuple[str, str], WorldModel] = {}
 _PACKET_CACHE: dict[str, QuantizedMicroJev] = {}
@@ -67,7 +67,7 @@ def _checkpoint_threshold(localizer_path: Path) -> float:
     if sibling.is_file():
         try:
             return float(json.loads(sibling.read_text(encoding="utf-8"))["threshold"])
-        except (KeyError, TypeError, ValueError, OSError):
+        except KeyError, TypeError, ValueError, OSError:
             pass
     return DEFAULT_THRESHOLD
 
@@ -130,9 +130,7 @@ def candidate_proposals(
     else:
         sam_items, sam_backend = sam_candidates(views)
         morphology_items = morphology_candidates(views, resolution_m=resolution_m)
-    merged = merge_candidates(
-        [localizer_items, sam_items, naip_items, morphology_items]
-    )
+    merged = merge_candidates([localizer_items, sam_items, naip_items, morphology_items])
     if not merged:
         return []
     world_key = (str(world.resolve()) if world is not None else "", str(device))
@@ -155,11 +153,9 @@ def candidate_proposals(
         model_path = micro_jev.with_suffix(".pt")
         if model_path.is_file() and calibration_path.is_file():
             try:
-                if "float_calibration" in json.loads(
-                    calibration_path.read_text(encoding="utf-8")
-                ):
+                if "float_calibration" in json.loads(calibration_path.read_text(encoding="utf-8")):
                     float_scorer = FloatMicroJev.load(model_path, calibration_path)
-            except (OSError, ValueError, KeyError):
+            except OSError, ValueError, KeyError:
                 float_scorer = None
     qwen_key = str((root / "data" / "frontier" / "cache" / "qwen_infer.json").resolve())
     qwen = _QWEN_CACHE.get(qwen_key)
@@ -171,13 +167,11 @@ def candidate_proposals(
         _QWEN_CACHE[qwen_key] = qwen
     qwen_results: dict[int, Any] = {}
     if use_teacher:
-        for index, candidate in enumerate(
-            sorted(merged, key=lambda item: (-item.score, -item.area_m2))[:12]
-        ):
+        for candidate in sorted(merged, key=lambda item: (-item.score, -item.area_m2))[:12]:
             try:
                 rendered = candidate_montage(views, candidate.polygon)
                 qwen_results[id(candidate)] = qwen.verify(rendered)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # ruff: ignore[blind-except]
                 qwen_results[id(candidate)] = {"error": str(exc)}
     scored: list[Candidate] = []
     for index, candidate in enumerate(merged):
@@ -344,14 +338,16 @@ def infer_all(
     instance_arizona: bool = False,
 ) -> dict[str, Any]:
     if crops is None:
-        crops = sorted(path.stem for path in (root / "data_hires" / "annotation_crops").glob("*.png"))
+        crops = sorted(
+            path.stem for path in (root / "data_hires" / "annotation_crops").glob("*.png")
+        )
     sample_crops = arizona_crops or set()
     results = []
     for crop in crops:
         use_arizona = crop in sample_crops and localizer_arizona is not None
         try:
             if use_arizona and instance_arizona:
-                from .instance_infer import infer_instance_aoi
+                from earthmark.frontier.instance_infer import infer_instance_aoi
 
                 assert localizer_arizona is not None
                 results.append(
@@ -375,6 +371,6 @@ def infer_all(
                         arizona=use_arizona,
                     )
                 )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # ruff: ignore[blind-except]
             results.append({"crop": crop, "error": f"{type(exc).__name__}: {exc}"})
     return {"crops": len(results), "results": results}

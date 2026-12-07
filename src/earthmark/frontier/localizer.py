@@ -4,21 +4,20 @@ from __future__ import annotations
 
 import json
 import time
-from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final, cast, override
 
 import cv2
 import numpy as np
 import torch
-import torch.nn.functional as F
+import torch.nn.functional as F  # ruff: ignore[lowercase-imported-as-non-lowercase] - torch idiom
 from shapely.geometry import Polygon
 from torch import nn
 from torch.utils.data import DataLoader
 
-from ..model import resolve_device
-from .augment import augment
-from .config import LOCALIZER_BANDS
-from .dataset import (
+from earthmark.frontier.augment import augment
+from earthmark.frontier.config import LOCALIZER_BANDS
+from earthmark.frontier.corpus import read_manifest
+from earthmark.frontier.dataset import (
     ChactunDataset,
     ChactunLocalizerDataset,
     MixedLocalizerDataset,
@@ -26,12 +25,14 @@ from .dataset import (
     NpzLocalizerDataset,
     SyntheticDataset,
 )
-from .corpus import read_manifest
+from earthmark.model import resolve_device
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 IN_CHANNELS: Final[int] = len(LOCALIZER_BANDS)
 MIN_AREA_M2: Final[float] = 3.0
 MAX_AREA_M2: Final[float] = 50_000.0
-PIXEL_AREA_M2: Final[float] = 0.25
 DEFAULT_THRESHOLD: Final[float] = 0.45
 DEFAULT_STEPS_PER_EPOCH: Final[int] = 128
 GRAD_ACCUM: Final[int] = 4
@@ -46,9 +47,9 @@ class ConvNextUNet(nn.Module):
 
     def __init__(self, *, in_channels: int = IN_CHANNELS, pretrained: bool = False) -> None:
         super().__init__()
-        import timm  # noqa: PLC0415
+        import timm
 
-        self.encoder = timm.create_model(
+        self.encoder: Any = timm.create_model(
             "convnext_tiny",
             pretrained=pretrained,
             features_only=True,
@@ -100,6 +101,7 @@ class ConvNextUNet(nn.Module):
         self.aux = nn.Conv2d(32, 4, 1)
         self.in_channels = in_channels
 
+    @override
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         features = self.encoder(x)
         out = self.reduce(features[-1])
@@ -107,7 +109,7 @@ class ConvNextUNet(nn.Module):
             out = F.interpolate(out, size=skip.shape[-2:], mode="bilinear", align_corners=False)
             out = decoder(torch.cat([out, skip], dim=1))
         out = F.interpolate(out, size=x.shape[-2:], mode="bilinear", align_corners=False)
-        return self.head(out)
+        return cast("torch.Tensor", self.head(out))
 
 
 def build_localizer(*, in_channels: int = IN_CHANNELS, pretrained: bool = False) -> ConvNextUNet:
@@ -197,9 +199,7 @@ def _loaders(
     if manifest is not None and manifest.is_file():
         rows = read_manifest(manifest)
         chactun = [
-            row
-            for row in rows
-            if row.get("source") == "chactun" and row.get("split") == "train"
+            row for row in rows if row.get("source") == "chactun" and row.get("split") == "train"
         ]
         if chactun:
             real = (
@@ -242,11 +242,7 @@ def _validation_rows(manifest: Path | None) -> list[dict[str, Any]]:
     if manifest is None or not manifest.is_file():
         return []
     rows = read_manifest(manifest)
-    return [
-        row
-        for row in rows
-        if row.get("source") == "chactun" and row.get("split") == "val"
-    ]
+    return [row for row in rows if row.get("source") == "chactun" and row.get("split") == "val"]
 
 
 def select_threshold(
@@ -259,7 +255,7 @@ def select_threshold(
     tile_dir: Path | None = None,
     exclude: set[str] | None = None,
 ) -> float:
-    """Choose the threshold maximizing pixel F1 on training-only tiles."""
+    """Choose the threshold maximizing pixel F1 on validation-split tiles."""
     if domain in NPZ_DOMAINS:
         if tile_dir is None or not tile_dir.is_dir():
             return DEFAULT_THRESHOLD
@@ -327,7 +323,7 @@ def train_localizer(
         raise ValueError(msg)
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed)
-    np.random.seed(seed)
+    np.random.seed(seed)  # ruff: ignore[numpy-legacy-random] - global reproducibility for dataset jitter
     dev = _device(device)
     model = build_localizer(pretrained=pretrained).to(dev)
     resume_step = 0
@@ -350,12 +346,16 @@ def train_localizer(
     iterator = iter(loader)
     step = 0
     micro_step = 0
-    limit = max_steps if max_steps is not None else (20 if smoke else epochs * DEFAULT_STEPS_PER_EPOCH)
+    limit = (
+        max_steps if max_steps is not None else (20 if smoke else epochs * DEFAULT_STEPS_PER_EPOCH)
+    )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(limit, 1))
     history: list[dict[str, float]] = []
     started = time.time()
     best = float("inf")
-    best_state = {key: value.detach().clone() for key, value in model.state_dict().items()}
+    best_state: dict[str, torch.Tensor] | None = None
+    if domain not in NPZ_DOMAINS:
+        best_state = {key: value.detach().clone() for key, value in model.state_dict().items()}
     model.train()
     optimizer.zero_grad(set_to_none=True)
     last_loss = 1.0
@@ -387,7 +387,6 @@ def train_localizer(
             total_step = resume_step + step
             if step % 5 == 0 or step == 1:
                 history.append({"step": float(total_step), "loss": last_loss})
-                print(f"step={total_step} loss={last_loss:.4f}", flush=True)
             if step % 100 == 0:
                 torch.save(
                     {
@@ -407,13 +406,14 @@ def train_localizer(
                 )
             if last_loss < best:
                 best = last_loss
-                best_state = {
-                    key: value.detach().clone() for key, value in model.state_dict().items()
-                }
+                if best_state is not None:
+                    best_state = {
+                        key: value.detach().clone() for key, value in model.state_dict().items()
+                    }
     total_steps = resume_step + step
-    if not history or history[-1]["step"] != float(total_steps):
+    if not history or history[-1]["step"] != float(total_steps):  # ruff: ignore[float-equality-comparison] - integral step counter
         history.append({"step": float(total_steps), "loss": last_loss})
-    if domain not in NPZ_DOMAINS:
+    if best_state is not None:
         model.load_state_dict(best_state)
     model.eval()
     val_rows = _validation_rows(manifest)
@@ -549,7 +549,9 @@ def polygons_from_mask(
     max_area_m2: float = MAX_AREA_M2,
 ) -> list[Polygon]:
     """Polygonize a binary mask and filter by metric area."""
-    contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contours, _ = cv2.findContours(
+        mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
     polygons: list[Polygon] = []
     pixel_area = resolution_m * resolution_m
     for contour in contours:
@@ -558,7 +560,7 @@ def polygons_from_mask(
         area = float(cv2.contourArea(contour)) * pixel_area
         if area < min_area_m2 or area > max_area_m2:
             continue
-        simplified = cv2.approxPolyDP(contour, 0.8, True).reshape(-1, 2).astype(float)
+        simplified = cv2.approxPolyDP(contour, 0.8, closed=True).reshape(-1, 2).astype(float)
         if len(simplified) < 3:
             continue
         polygon = Polygon([(float(x), float(y)) for x, y in simplified])

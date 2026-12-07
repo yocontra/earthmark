@@ -1,7 +1,7 @@
 # Native-resolution lidar terrain (QL1 point clouds)
 
-Status: **working acquisition + terrain pipeline; five AOIs complete, one has no
-public lidar.** This page documents the raw USGS 3DEP lidar path used to replace
+Status: **working acquisition + terrain pipeline; five of the six priority AOIs
+complete, one has no public lidar.** This page documents the raw USGS 3DEP lidar path used to replace
 the 1 m DEM local-relief renders in `data_hires/lidar_crops/`. Measured results
 and the A/B are in `runs/hires/source_audit/lidar/REPORT.md`.
 

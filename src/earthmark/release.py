@@ -11,7 +11,7 @@ import json
 import os
 import re
 import shutil
-import subprocess
+import subprocess  # ruff: ignore[suspicious-subprocess-import] - fixed argv, no shell
 from pathlib import Path
 
 import anyio
@@ -99,34 +99,6 @@ _EXTERNAL_SCRIPT_RE = re.compile(
 # --------------------------------------------------------------------------- #
 # Files
 # --------------------------------------------------------------------------- #
-_GENERATED = {
-    "data",
-    "runs",
-    "review",
-    "review_site",
-    "web/dist",
-    "data_hires",
-    "runs/hires",
-    "review_hires",
-}
-
-
-def _is_generated(relative: Path) -> bool:
-    posix = relative.as_posix()
-    return posix in _GENERATED or posix.startswith(
-        (
-            "data/",
-            "runs/",
-            "review/",
-            "review_site/",
-            "web/dist/",
-            "data_hires/",
-            "runs/hires/",
-            "review_hires/",
-        )
-    )
-
-
 def _walk_files(root: Path) -> list[Path]:
     files: list[Path] = []
     for current, dirnames, filenames in os.walk(root):
@@ -138,16 +110,18 @@ def _walk_files(root: Path) -> list[Path]:
             not in {".git", ".venv", "node_modules", "__pycache__", ".ruff_cache", ".pytest_cache"}
             and not (relative / name)
             .as_posix()
-            .startswith((
-            "data/",
-            "runs/",
-            "review/",
-            "review_site/",
-            "web/dist/",
-            "data_hires/",
-            "runs/hires/",
-            "review_hires/",
-        ))
+            .startswith(
+                (
+                    "data/",
+                    "runs/",
+                    "review/",
+                    "review_site/",
+                    "web/dist/",
+                    "data_hires/",
+                    "runs/hires/",
+                    "review_hires/",
+                )
+            )
         ]
         files.extend(Path(current) / name for name in filenames)
     return files
@@ -159,7 +133,7 @@ def _tracked_files(root: Path) -> list[Path]:
         completed = None
         if git is not None:
             try:
-                completed = subprocess.run(  # noqa: S603
+                completed = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
                     [git, "-C", str(root), "ls-files", "-z"],
                     capture_output=True,
                     check=False,
@@ -217,7 +191,7 @@ def _load_sensitive(root: Path) -> tuple[list[tuple[str, float, float]], list[st
         gpkg = directory / "findings.gpkg"
         if gpkg.exists():
             try:
-                import geopandas as gpd  # noqa: PLC0415
+                import geopandas as gpd
 
                 frame = pd.DataFrame(gpd.read_file(gpkg))
             except (OSError, ValueError) as exc:
@@ -246,8 +220,7 @@ def _load_sensitive(root: Path) -> tuple[list[tuple[str, float, float]], list[st
 def _coord_variants(lat: float, lon: float) -> tuple[str, ...]:
     values: list[str] = []
     for decimals in (4, 5, 6, 7):
-        values.append(f"{lat:.{decimals}f}")
-        values.append(f"{lon:.{decimals}f}")
+        values.extend((f"{lat:.{decimals}f}", f"{lon:.{decimals}f}"))
     return tuple(values)
 
 

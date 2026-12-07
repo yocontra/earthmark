@@ -1,5 +1,5 @@
-# ruff: noqa: ANN001, ANN202, ARG001, E501, E741, EM102, F841, PERF401, PLR2004, RUF046, S310
 #!/usr/bin/env python3
+# ruff: file-ignore[missing-type-function-argument, missing-return-type-private-function, unused-function-argument, line-too-long, ambiguous-variable-name, f-string-in-exception, unused-variable, manual-list-comprehension, unnecessary-cast-to-int, suspicious-url-open-usage]
 """Acquire the sharpest public Arizona orthoimagery for the hi-res AOIs.
 
 Primary source is the Arizona Geographic Information Council (AZGeo) 2023 NAIP
@@ -27,6 +27,7 @@ import hashlib
 import io
 import json
 import math
+import operator
 import time
 import urllib.error
 import urllib.parse
@@ -34,6 +35,7 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 import numpy as np
 import rasterio
@@ -42,12 +44,14 @@ from pyproj import Transformer
 from rasterio.enums import Resampling
 from rasterio.warp import reproject, transform_bounds
 
+if TYPE_CHECKING:
+    from affine import Affine
+
 ROOT = Path(__file__).resolve().parents[1]
 CROP_DIR = ROOT / "data_hires" / "annotation_crops"
 OUT_DIR = ROOT / "data_hires" / "sat_hi" / "az"
 AUDIT_DIR = ROOT / "runs" / "hires" / "source_audit" / "sat_az"
 USER_AGENT = "earthmark-hires/1.0"
-TARGET_GSD_M = 0.30
 MAX_TOTAL_BYTES = 3 * 1024**3  # operator disk cap for this ticket
 
 PRIORITY_AOIS = ("circlestone", "cane_spring", "queen_valley", "tuzigoot")
@@ -60,6 +64,20 @@ EXTRA_AOIS = (
 ALL_AOIS = PRIORITY_AOIS + EXTRA_AOIS
 
 
+type JsonDict = dict[str, Any]
+
+
+class CropMeta(TypedDict):
+    center_lat: float
+    center_lon: float
+    west: float
+    south: float
+    east: float
+    north: float
+    half_m: int
+    size: list[int]
+
+
 @dataclass(frozen=True)
 class Source:
     key: str
@@ -70,7 +88,6 @@ class Source:
     license: str
     license_url: str
     terms: str
-    export: str = "image_server"
     notes: str = ""
 
 
@@ -134,7 +151,7 @@ def _http(url: str, *, timeout: int = 240, retries: int = 4) -> tuple[bytes, str
         try:
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read(), resp.headers.get("Content-Type", "")
+                return bytes(resp.read()), str(resp.headers.get("Content-Type", ""))
         except urllib.error.HTTPError as exc:  # retry 5xx only
             last = exc
             if exc.code < 500 or attempt == retries - 1:
@@ -147,7 +164,7 @@ def _http(url: str, *, timeout: int = 240, retries: int = 4) -> tuple[bytes, str
     raise RuntimeError(f"request failed: {url}") from last
 
 
-def _json(url: str) -> dict:
+def _json(url: str) -> JsonDict:
     return json.loads(_http(url)[0].decode("utf-8"))
 
 
@@ -155,18 +172,17 @@ def _json(url: str) -> dict:
 # AOI / geometry helpers
 
 
-def load_crop(aoi: str) -> dict:
+def load_crop(aoi: str) -> CropMeta:
     path = CROP_DIR / f"{aoi}.json"
     if not path.exists():
         raise SystemExit(f"missing crop metadata: {path}")
-    return json.loads(path.read_text(encoding="utf-8"))
+    return cast("CropMeta", json.loads(path.read_text(encoding="utf-8")))
 
 
-def _extent_4326(meta: dict) -> tuple[float, float, float, float]:
-    return (meta["west"], meta["south"], meta["east"], meta["north"])
+_extent_4326 = operator.itemgetter("west", "south", "east", "north")
 
 
-def _metric_bbox(meta: dict) -> tuple[float, float, float, float]:
+def _metric_bbox(meta: CropMeta) -> tuple[float, float, float, float]:
     """Bounding box of the 4326 crop rectangle in EPSG:32612."""
     tr = Transformer.from_crs(CRS_4326, CRS_32612, always_xy=True)
     west, south, east, north = _extent_4326(meta)
@@ -191,15 +207,11 @@ CRS_4326 = "EPSG:4326"
 CRS_32612 = "EPSG:32612"
 
 
-def _round_gsd(size_px: int, extent_m: float) -> float:
-    return extent_m / size_px
-
-
 # --------------------------------------------------------------------------- #
 # Source adapters
 
 
-def azgeo_catalog(aoi_meta: dict) -> dict:
+def azgeo_catalog(aoi_meta: CropMeta) -> JsonDict:
     """Return the 0.3 m NAIP catalog item covering the AOI centre."""
     lon, lat = aoi_meta["center_lon"], aoi_meta["center_lat"]
     d = 0.0004
@@ -228,7 +240,7 @@ def azgeo_catalog(aoi_meta: dict) -> dict:
     native = [it for it in items if it.get("LowPS", 9) < 1.0]
     if not native:
         raise RuntimeError(f"no native NAIP item at {lon},{lat}: {items[:3]}")
-    item = min(native, key=lambda it: it["LowPS"])
+    item = min(native, key=operator.itemgetter("LowPS"))
     name = item["Name"]
     parts = name.split("_")
     date = next((p for p in parts if len(p) == 8 and p.startswith("20")), "")
@@ -241,7 +253,7 @@ def azgeo_catalog(aoi_meta: dict) -> dict:
     }
 
 
-def export_geotiff(source: Source, meta: dict, native: dict) -> tuple[bytes, dict]:
+def export_geotiff(source: Source, meta: CropMeta, native: JsonDict) -> tuple[bytes, JsonDict]:
     """Export a native-resolution GeoTIFF in EPSG:32612 and return (bytes, request info)."""
     west, south, east, north = _metric_bbox(meta)
     gsd = source.native_gsd_m
@@ -280,7 +292,7 @@ def _now() -> str:
 # Fetch
 
 
-def _write_native(raw: bytes, path: Path) -> dict:
+def _write_native(raw: bytes, path: Path) -> JsonDict:
     """Re-write the export as a compressed, tiled GeoTIFF and return its facts."""
     with rasterio.open(io.BytesIO(raw)) as src:
         profile = src.profile.copy()
@@ -327,13 +339,13 @@ def _write_native(raw: bytes, path: Path) -> dict:
     }
 
 
-def _display_png(native_path: Path, out_path: Path, max_side: int) -> dict:
+def _display_png(native_path: Path, out_path: Path, max_side: int) -> JsonDict:
     with rasterio.open(native_path) as ds:
         rgb = np.transpose(ds.read([1, 2, 3]), (1, 2, 0)).astype(np.uint8)
     h, w = rgb.shape[:2]
     scale = max_side / max(h, w)
     size = (max(1, round(w * scale)), max(1, round(h * scale)))
-    im = Image.fromarray(rgb, "RGB").resize(size, Image.LANCZOS)
+    im = Image.fromarray(rgb, "RGB").resize(size, Image.Resampling.LANCZOS)
     im.save(out_path, optimize=False)  # PNG is lossless; keep it fast
     return {
         "file": out_path.name,
@@ -344,7 +356,7 @@ def _display_png(native_path: Path, out_path: Path, max_side: int) -> dict:
     }
 
 
-def fetch_aoi(aoi: str, source_key: str = "azgeo_naip2023", *, force: bool = False) -> dict:
+def fetch_aoi(aoi: str, source_key: str = "azgeo_naip2023", *, force: bool = False) -> JsonDict:
     source = SOURCES[source_key]
     meta = load_crop(aoi)
     out = OUT_DIR / aoi
@@ -406,6 +418,7 @@ def fetch_aoi(aoi: str, source_key: str = "azgeo_naip2023", *, force: bool = Fal
         "license": source.license,
         "license_url": source.license_url,
         "terms": source.terms,
+        "notes": source.notes,
         "sha256": native["sha256"],
         "resampled": resampled,
         "detail": "resampled" if resampled else "native",
@@ -440,7 +453,7 @@ def fetch_aoi(aoi: str, source_key: str = "azgeo_naip2023", *, force: bool = Fal
     (out / "crop.json").write_text(json.dumps(crop, indent=2) + "\n", encoding="utf-8")
     print(
         f"[fetch] {aoi}: {native['width']}x{native['height']} @ "
-        f"{native['gsd_x_m']:.3f} m, {native['file_bytes']/1e6:.2f} MB, "
+        f"{native['gsd_x_m']:.3f} m, {native['file_bytes'] / 1e6:.2f} MB, "
         f"{record['acquisition_date']} ({cat['image_id']})"
     )
     return record
@@ -450,7 +463,7 @@ def fetch_aoi(aoi: str, source_key: str = "azgeo_naip2023", *, force: bool = Fal
 # A/B comparison
 
 
-def _gray_from_native(path: Path) -> tuple[np.ndarray, tuple, str]:
+def _gray_from_native(path: Path) -> tuple[np.ndarray, Affine, str]:
     with rasterio.open(path) as ds:
         rgb = ds.read([1, 2, 3]).astype(np.float32)
         transform, crs = ds.transform, ds.crs
@@ -458,7 +471,7 @@ def _gray_from_native(path: Path) -> tuple[np.ndarray, tuple, str]:
     return gray, transform, str(crs)
 
 
-def _old_export_extent(aoi: str) -> dict:
+def _old_export_extent(aoi: str) -> JsonDict:
     """Ask the legacy source what extent it actually rendered into the 1024 PNG.
 
     ``make_crops.py`` passes a lon/lat bbox whose degree sides differ (a 120 m
@@ -486,20 +499,22 @@ def _old_export_extent(aoi: str) -> dict:
     }
 
 
-def _current_raster(aoi: str) -> tuple[np.ndarray, tuple, str, dict]:
+def _current_raster(aoi: str) -> tuple[np.ndarray, Affine, str, JsonDict]:
     meta = load_crop(aoi)
     im = Image.open(CROP_DIR / f"{aoi}.png").convert("L")
     arr = np.asarray(im, dtype=np.float32)
     actual = _old_export_extent(aoi)
     west, south, east, north = actual["bbox"]
-    transform = rasterio.transform.from_bounds(
-        west, south, east, north, arr.shape[1], arr.shape[0]
-    )
+    transform = rasterio.transform.from_bounds(west, south, east, north, arr.shape[1], arr.shape[0])
     return arr, transform, CRS_4326, actual
 
 
 def _reproject(
-    arr: np.ndarray, transform: tuple, crs: str, dst_shape: tuple, dst_transform: tuple
+    arr: np.ndarray,
+    transform: Affine,
+    crs: str,
+    dst_shape: tuple[int, int],
+    dst_transform: Affine,
 ) -> np.ndarray:
     fill = -9999.0
     dst = np.full(dst_shape, fill, dtype=np.float32)
@@ -527,16 +542,12 @@ def _lap_var(arr: np.ndarray, border: float = 0.1) -> float:
         return float("nan")
     crop = np.where(finite, crop, 0.0)
     lap = (
-        -4 * crop[1:-1, 1:-1]
-        + crop[:-2, 1:-1]
-        + crop[2:, 1:-1]
-        + crop[1:-1, :-2]
-        + crop[1:-1, 2:]
+        -4 * crop[1:-1, 1:-1] + crop[:-2, 1:-1] + crop[2:, 1:-1] + crop[1:-1, :-2] + crop[1:-1, 2:]
     )
     return float(np.nanvar(lap))
 
 
-def _oversample_probe(source: Source, meta: dict) -> dict:
+def _oversample_probe(source: Source, meta: CropMeta) -> JsonDict:
     """Measure whether 0.15 m / 0.075 m exports contain real detail or interpolation."""
     west, south, east, north = _metric_bbox(meta)
     span_w = east - west
@@ -564,12 +575,12 @@ def _oversample_probe(source: Source, meta: dict) -> dict:
                 "unique_fraction": round(unique, 8),
                 "mean_abs_dx": round(dx, 3),
             }
-        except Exception as exc:  # noqa: BLE001 - audit records failures
+        except Exception as exc:  # ruff: ignore[blind-except] - audit records failures
             out[f"{gsd:.2f}"] = {"error": f"{type(exc).__name__}: {exc}"}
     return out
 
 
-def compare_aoi(aoi: str) -> dict:
+def compare_aoi(aoi: str) -> JsonDict:
     out = OUT_DIR / aoi
     meta_path = out / "meta.json"
     if not meta_path.exists():
@@ -753,9 +764,9 @@ PROBES = (
 )
 
 
-def _probe_service(probe: Probe, aoi: str) -> dict:
+def _probe_service(probe: Probe, aoi: str) -> JsonDict:
     meta = load_crop(aoi)
-    row: dict = {"probe": probe.key, "aoi": aoi, "url": probe.url, "kind": probe.kind}
+    row: JsonDict = {"probe": probe.key, "aoi": aoi, "url": probe.url, "kind": probe.kind}
     try:
         if probe.kind in {"image_server", "public_6inch", "public_6cm_local"}:
             info = _json(f"{probe.url}?f=json")
@@ -802,7 +813,7 @@ def _probe_service(probe: Probe, aoi: str) -> dict:
             ac = np.asarray(Image.open(io.BytesIO(rawc)).convert("L"))
             row["covered_coarse"] = bool((ac < 250).mean() > 0.05 and ac.std() > 2)
             # oversampled request -> interpolation signature
-            params["size"] = f"{size[0]*4},{size[1]*4}"
+            params["size"] = f"{size[0] * 4},{size[1] * 4}"
             raw4, _ = _http(f"{probe.url}/export?{urllib.parse.urlencode(params)}", timeout=180)
             a4 = np.asarray(Image.open(io.BytesIO(raw4)).convert("L"))
             row["unique_fraction_at_4x"] = round(len(np.unique(a4)) / a4.size, 8)
@@ -846,7 +857,7 @@ def _probe_service(probe: Probe, aoi: str) -> dict:
     except urllib.error.HTTPError as exc:
         row["http"] = exc.code
         row["error"] = str(exc.reason)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # ruff: ignore[blind-except]
         row["error"] = f"{type(exc).__name__}: {exc}"
     return row
 
@@ -855,7 +866,9 @@ def audit_sources(aois: tuple[str, ...]) -> None:
     AUDIT_DIR.mkdir(parents=True, exist_ok=True)
     rows = []
     for probe in PROBES:
-        for aoi in aois if probe.key in {"maricopa_2023", "maricopa_2024", "maricopa_2025"} else (aois[0],):
+        for aoi in (
+            aois if probe.key in {"maricopa_2023", "maricopa_2024", "maricopa_2025"} else (aois[0],)
+        ):
             rows.append(_probe_service(probe, aoi))
     (AUDIT_DIR / "source_probe.json").write_text(
         json.dumps(rows, indent=2) + "\n", encoding="utf-8"
@@ -863,7 +876,7 @@ def audit_sources(aois: tuple[str, ...]) -> None:
     comp_path = AUDIT_DIR / "comparison.json"
     comp = json.loads(comp_path.read_text(encoding="utf-8")) if comp_path.exists() else {}
     _write_report(rows, comp)
-    print(f"[audit] wrote {AUDIT_DIR/'REPORT.md'}")
+    print(f"[audit] wrote {AUDIT_DIR / 'REPORT.md'}")
 
 
 # --------------------------------------------------------------------------- #
@@ -878,48 +891,50 @@ def _fmt(v, nd=3, dash="-"):
     return str(v)
 
 
-def _write_report(rows: list[dict], comp: dict) -> None:
-    by_key: dict[str, dict] = {}
+def _write_report(rows: list[JsonDict], comp: JsonDict) -> None:
+    by_key: dict[str, JsonDict] = {}
     for row in rows:
         by_key.setdefault(row["probe"], row)
 
     lines: list[str] = []
-    lines.append("# Arizona hi-res orthoimagery source audit")
-    lines.append("")
-    lines.append(f"Generated: {_now()} by `scripts/fetch_hires_az.py`.")
-    lines.append("")
-    lines.append("## Bottom line")
-    lines.append("")
-    lines.append(
-        "The sharpest **public** statewide orthoimagery covering these AOIs is the "
-        "**2023 NAIP 30 cm** mosaic hosted by AZGeo. It is native 0.30 m, not an "
-        "upsample. The current `USGSNAIPImagery` crops already contain this same "
-        "2023 flight (correlation 0.96-0.99 at 0.3 m), so **no public source adds "
-        "ground resolution**. No 0.15 m product exists publicly for these AOIs. "
-        "This is not a resolution win."
+    lines.extend(
+        (
+            "# Arizona hi-res orthoimagery source audit",
+            "",
+            f"Generated: {_now()} by `scripts/fetch_hires_az.py`.",
+            "",
+            "## Bottom line",
+            "",
+            (
+                "The sharpest **public** statewide orthoimagery covering these AOIs is the "
+                "**2023 NAIP 30 cm** mosaic hosted by AZGeo. It is native 0.30 m, not an "
+                "upsample. The current `USGSNAIPImagery` crops already contain this same "
+                "2023 flight (correlation 0.96-0.99 at 0.3 m), so **no public source adds "
+                "ground resolution**. No 0.15 m product exists publicly for these AOIs. "
+                "This is not a resolution win."
+            ),
+            "",
+            (
+                "It is still a real fidelity correction. The legacy `make_crops.py` export "
+                "requests a square 1024 px image from a lon/lat bbox whose degree sides are "
+                "unequal. ArcGIS expands the latitude side, so the stored PNGs cover "
+                "**1.20-1.23x more ground N-S than their JSON bounds claim** and have "
+                "anisotropic pixels (~0.117 m E-W, ~0.141 m N-S at 33.5 deg). Labels mapped "
+                "through those JSON bounds are therefore stretched vertically: up to ~12 m "
+                "at the edge of a 120 m crop and ~26 m at the edge of the 240 m crops. "
+                "The native export honours the JSON bounds with square 0.300 m pixels. "
+                "Laplacian at a common 0.3 m grid is **mixed** (0.65-1.76x, median ~1.2x) "
+                "because the legacy 2.6x upsample leaves interpolation ringing; it is not "
+                "evidence of extra ground detail. Information content is equal; geometry "
+                "and metadata are corrected."
+            ),
+            "",
+            "## Source decision table",
+            "",
+            "| Source | Native GSD | Coverage of priority AOIs | Date | License | Verdict |",
+            "|---|---|---|---|---|---|",
+        )
     )
-    lines.append("")
-    lines.append(
-        "It is still a real fidelity correction. The legacy `make_crops.py` export "
-        "requests a square 1024 px image from a lon/lat bbox whose degree sides are "
-        "unequal. ArcGIS expands the latitude side, so the stored PNGs cover "
-        "**1.20-1.23x more ground N-S than their JSON bounds claim** and have "
-        "anisotropic pixels (~0.117 m E-W, ~0.141 m N-S at 33.5 deg). Labels mapped "
-        "through those JSON bounds are therefore stretched vertically: up to ~12 m "
-        "at the edge of a 120 m crop and ~26 m at the edge of the 240 m crops. "
-        "The native export honours the JSON bounds with square 0.300 m pixels. "
-        "Laplacian at a common 0.3 m grid is **mixed** (0.65-1.76x, median ~1.2x) "
-        "because the legacy 2.6x upsample leaves interpolation ringing; it is not "
-        "evidence of extra ground detail. Information content is equal; geometry "
-        "and metadata are corrected."
-    )
-    lines.append("")
-    lines.append("## Source decision table")
-    lines.append("")
-    lines.append(
-        "| Source | Native GSD | Coverage of priority AOIs | Date | License | Verdict |"
-    )
-    lines.append("|---|---|---|---|---|---|")
     verdicts = {
         "azgeo_naip2023": "**Adopted** — native 0.30 m, statewide, public domain",
         "usgs_naip": "Current baseline — same 2023 flight, upsampled rendering, no per-image metadata",
@@ -1015,21 +1030,27 @@ def _write_report(rows: list[dict], comp: dict) -> None:
             f"{licenses[key]} | {verdicts[key]} |"
         )
     lines.append("")
-    total_mb = sum(
-        p.stat().st_size for p in OUT_DIR.rglob("*") if p.is_file()
-    ) / 1e6 if OUT_DIR.exists() else 0.0
-    lines.append(
-        f"Total stored for this ticket: **{total_mb:.1f} MB** ({len(comp)} AOIs), "
-        f"well below the 3 GB cap."
+    total_mb = (
+        sum(p.stat().st_size for p in OUT_DIR.rglob("*") if p.is_file()) / 1e6
+        if OUT_DIR.exists()
+        else 0.0
     )
-    lines.append("")
-    lines.append("## Acquired AOIs")
-    lines.append("")
-    lines.append(
-        "| AOI | Extent (m) | Native px | GSD (m) | Date | Native MB | "
-        "Lap@0.6 cur/nat | Lap@0.3 cur/nat | Old N-S stretch | Corr@0.3 | Verdict |"
+    lines.extend(
+        (
+            (
+                f"Total stored for this ticket: **{total_mb:.1f} MB** ({len(comp)} AOIs), "
+                f"well below the 3 GB cap."
+            ),
+            "",
+            "## Acquired AOIs",
+            "",
+            (
+                "| AOI | Extent (m) | Native px | GSD (m) | Date | Native MB | "
+                "Lap@0.6 cur/nat | Lap@0.3 cur/nat | Old N-S stretch | Corr@0.3 | Verdict |"
+            ),
+            "|---|---|---|---|---|---|---|---|---|---|---|",
+        )
     )
-    lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
     for aoi in ALL_AOIS:
         rec_path = OUT_DIR / aoi / "meta.json"
         if not rec_path.exists():
@@ -1046,7 +1067,7 @@ def _write_report(rows: list[dict], comp: dict) -> None:
         lines.append(
             f"| {aoi} | {_fmt(span_w, 0)} | {rec['native_size_px'][0]}x"
             f"{rec['native_size_px'][1]} | {_fmt(rec['native_gsd_m'], 4)} | "
-            f"{rec['acquisition_date']} | {rec['file_bytes']/1e6:.2f} | "
+            f"{rec['acquisition_date']} | {rec['file_bytes'] / 1e6:.2f} | "
             f"{_fmt(c.get('lap_var_common_0p6_current'), 1)} / "
             f"{_fmt(c.get('lap_var_common_0p6_native'), 1)} | "
             f"{_fmt(c.get('lap_var_common_0p3_current'), 1)} / "
@@ -1054,71 +1075,75 @@ def _write_report(rows: list[dict], comp: dict) -> None:
             f"{_fmt(c.get('old_png_anisotropy'), 3)} | "
             f"{_fmt(c.get('corr_common_0p3'), 4)} | {verdict} |"
         )
-    lines.append("")
-    lines.append("## Method and honest caveats")
-    lines.append("")
-    lines.append(
-        "1. Extent is copied verbatim from `data_hires/annotation_crops/<aoi>.json`; "
-        "the metric bbox is that rectangle projected to UTM 12N. Shift between "
-        "requested and returned bounds is recorded per AOI in `meta.json` "
-        "(`bounds_shift_m`), and is < 0.5 m."
+    lines.extend(
+        (
+            "",
+            "## Method and honest caveats",
+            "",
+            (
+                "1. Extent is copied verbatim from `data_hires/annotation_crops/<aoi>.json`; "
+                "the metric bbox is that rectangle projected to UTM 12N. Shift between "
+                "requested and returned bounds is recorded per AOI in `meta.json` "
+                "(`bounds_shift_m`), and is < 0.5 m."
+            ),
+            (
+                "2. `native.tif` is an EPSG:32612 GeoTIFF at the measured export GSD "
+                "(0.29992 m, not exactly 0.3 due to pixel rounding), 4 bands RGB+NIR, "
+                "deflate-compressed. `display_2048.png` / `display_1024.png` are Lanczos "
+                "renders and are flagged `resampled: true`; they are for viewing/annotation, "
+                "not measurement."
+            ),
+            (
+                "3. **Do not treat 0.15 m exports as 0.15 m data.** Requesting 0.15 m from "
+                "the 0.30 m service returns a 4x pixel count with no new information. The "
+                "`oversample_probe` field in `comparison.json` records the unique-value "
+                "fraction and mean neighbour difference at 0.30/0.15/0.075 m: it collapses "
+                "by ~4x per halving, the signature of interpolation, not detail."
+            ),
+            (
+                "4. Laplacian variance is scale-dependent. Values are computed on identical "
+                "common grids for both images (0.6 m and 0.3 m in UTM 12N, central 80% crop). "
+                "The 0.3 m comparison is the meaningful one; it is mixed in sign because the "
+                "legacy PNG is an upsampled 4326 rendering whose interpolation ringing can "
+                "inflate high-frequency energy. Correlation 0.95-0.99 against the same "
+                "source is the reliable statement: the information is the same."
+            ),
+            (
+                "5. The legacy PNG extent is recovered by querying the USGS export endpoint "
+                "with the same bbox/size and using the returned extent; that is the extent "
+                "actually rendered into the stored PNG. The JSON bounds in "
+                "`data_hires/annotation_crops/*.json` do **not** describe the stored pixels "
+                "N-S. This is recorded per AOI in `comparison.json` "
+                "(`old_png_actual_bounds_4326`, `old_png_anisotropy`)."
+            ),
+            (
+                "6. Maricopa County's public map service advertises a 0.0746 m cache LOD for "
+                "2023/2024/2025, but pixel tests show ~0.3 m effective detail (unique-value "
+                "fraction falls 16x from 0.30 m to 0.075 m). The county sells 3-inch/6-inch "
+                "products; those are licensed deliverables, not public services, and nothing "
+                "is published about derivative rights on the public cache. Not adopted."
+            ),
+            (
+                "7. Rejected on licensing/terms: Google, Bing, Esri World Imagery and any "
+                "vendor tile cache whose terms forbid derivative storage or redistribution. "
+                "No such pixels are stored in this repository."
+            ),
+            "",
+            "## Reproduction",
+            "",
+            "```bash",
+            "uv run python scripts/fetch_hires_az.py all --all",
+            "# priority four only:",
+            "uv run python scripts/fetch_hires_az.py all --priority",
+            "```",
+            "",
+            "Artifacts:",
+            "",
+            "- `data_hires/sat_hi/az/<aoi>/{native.tif,display_2048.png,display_1024.png,meta.json,crop.json}`",
+            "- `runs/hires/source_audit/sat_az/{REPORT.md,comparison.json,source_probe.json}`",
+            "",
+        )
     )
-    lines.append(
-        "2. `native.tif` is an EPSG:32612 GeoTIFF at the measured export GSD "
-        "(0.29992 m, not exactly 0.3 due to pixel rounding), 4 bands RGB+NIR, "
-        "deflate-compressed. `display_2048.png` / `display_1024.png` are Lanczos "
-        "renders and are flagged `resampled: true`; they are for viewing/annotation, "
-        "not measurement."
-    )
-    lines.append(
-        "3. **Do not treat 0.15 m exports as 0.15 m data.** Requesting 0.15 m from "
-        "the 0.30 m service returns a 4x pixel count with no new information. The "
-        "`oversample_probe` field in `comparison.json` records the unique-value "
-        "fraction and mean neighbour difference at 0.30/0.15/0.075 m: it collapses "
-        "by ~4x per halving, the signature of interpolation, not detail."
-    )
-    lines.append(
-        "4. Laplacian variance is scale-dependent. Values are computed on identical "
-        "common grids for both images (0.6 m and 0.3 m in UTM 12N, central 80% crop). "
-        "The 0.3 m comparison is the meaningful one; it is mixed in sign because the "
-        "legacy PNG is an upsampled 4326 rendering whose interpolation ringing can "
-        "inflate high-frequency energy. Correlation 0.95-0.99 against the same "
-        "source is the reliable statement: the information is the same."
-    )
-    lines.append(
-        "5. The legacy PNG extent is recovered by querying the USGS export endpoint "
-        "with the same bbox/size and using the returned extent; that is the extent "
-        "actually rendered into the stored PNG. The JSON bounds in "
-        "`data_hires/annotation_crops/*.json` do **not** describe the stored pixels "
-        "N-S. This is recorded per AOI in `comparison.json` "
-        "(`old_png_actual_bounds_4326`, `old_png_anisotropy`)."
-    )
-    lines.append(
-        "6. Maricopa County's public map service advertises a 0.0746 m cache LOD for "
-        "2023/2024/2025, but pixel tests show ~0.3 m effective detail (unique-value "
-        "fraction falls 16x from 0.30 m to 0.075 m). The county sells 3-inch/6-inch "
-        "products; those are licensed deliverables, not public services, and nothing "
-        "is published about derivative rights on the public cache. Not adopted."
-    )
-    lines.append(
-        "7. Rejected on licensing/terms: Google, Bing, Esri World Imagery and any "
-        "vendor tile cache whose terms forbid derivative storage or redistribution. "
-        "No such pixels are stored in this repository."
-    )
-    lines.append("")
-    lines.append("## Reproduction")
-    lines.append("")
-    lines.append("```bash")
-    lines.append("uv run python scripts/fetch_hires_az.py all --all")
-    lines.append("# priority four only:")
-    lines.append("uv run python scripts/fetch_hires_az.py all --priority")
-    lines.append("```")
-    lines.append("")
-    lines.append("Artifacts:")
-    lines.append("")
-    lines.append("- `data_hires/sat_hi/az/<aoi>/{native.tif,display_2048.png,display_1024.png,meta.json,crop.json}`")
-    lines.append("- `runs/hires/source_audit/sat_az/{REPORT.md,comparison.json,source_probe.json}`")
-    lines.append("")
     (AUDIT_DIR / "REPORT.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -1135,7 +1160,7 @@ def _selected(args) -> tuple[str, ...]:
         bad = [a for a in args.aoi if a not in ALL_AOIS]
         if bad:
             raise SystemExit(f"unknown AOI(s): {bad}; choose from {ALL_AOIS}")
-        return tuple(args.aoi)
+        return tuple(str(a) for a in args.aoi)
     return PRIORITY_AOIS
 
 
@@ -1145,7 +1170,7 @@ def _disk_guard() -> None:
         total = sum(p.stat().st_size for p in OUT_DIR.rglob("*") if p.is_file())
     if total > MAX_TOTAL_BYTES:
         raise SystemExit(
-            f"output already {total/1e9:.2f} GB, above {MAX_TOTAL_BYTES/1e9:.0f} GB cap"
+            f"output already {total / 1e9:.2f} GB, above {MAX_TOTAL_BYTES / 1e9:.0f} GB cap"
         )
 
 

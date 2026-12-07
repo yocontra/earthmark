@@ -11,12 +11,14 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
-from types import ModuleType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from PIL import Image, ImageDraw
 from shapely.geometry import Polygon
+
+if TYPE_CHECKING:
+    from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -99,7 +101,7 @@ def test_merges_adjacent_fragments_into_one_compound(tmp_path: Path) -> None:
     assert "east room" in item["description"]
     assert item["area_px"] > 20 * 40  # merged, not one of the halves
     assert item["source"] == "codex_fill"
-    assert item["score"] == 0.0
+    assert item["score"] == 0.0  # ruff: ignore[float-equality-comparison] -- exact merged score
 
 
 def test_rejects_sub_five_square_metre_sliver(tmp_path: Path) -> None:
@@ -132,7 +134,7 @@ def test_rejects_long_thin_road_or_wall(tmp_path: Path) -> None:
 
 def test_rejects_slender_l_shaped_artifact(tmp_path: Path) -> None:
     # 160x12 px bar plus a 12x40 px foot: aspect ~4, fill ~0.35.
-    bent_bar = [
+    bent_bar: list[list[float]] = [
         [100, 100],
         [260, 100],
         [260, 112],
@@ -156,7 +158,7 @@ def test_rejects_slender_l_shaped_artifact(tmp_path: Path) -> None:
 
 def test_output_is_valid_pixel_space_and_ids_are_stable(tmp_path: Path) -> None:
     outside = _square(-10, -10, 40, 40)
-    bowtie = [[300, 300], [360, 360], [360, 300], [300, 360]]
+    bowtie: list[list[float]] = [[300, 300], [360, 360], [360, 300], [300, 360]]
     multipolygon = _feature(_square(500, 500, 540, 540), geometry_type="MultiPolygon")
     _write_crop(
         tmp_path,
@@ -404,9 +406,7 @@ def test_refined_geojson_precedes_original_and_reads_reason(tmp_path: Path) -> N
             }
         ],
     }
-    (directory / "structures.refined.geojson").write_text(
-        json.dumps(refined), encoding="utf-8"
-    )
+    (directory / "structures.refined.geojson").write_text(json.dumps(refined), encoding="utf-8")
     suggestions = _load(tmp_path)
     assert len(suggestions) == 1
     assert suggestions[0]["name"] == "refined room"

@@ -33,13 +33,13 @@ runs/hires/
 review_hires/
 data/
 runs/
-review/
-review_site/
-web/dist/
-*.gpkg
-*.laz
-*.las
-*.tif
-*.tiff
-*.pt
-*.pth
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+.ty_cache/
+.coverage
+.coverage.*
+htmlcov/
+dist/
+build/

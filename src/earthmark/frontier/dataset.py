@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, override
 
 import cv2
 import numpy as np
@@ -11,9 +11,9 @@ import rasterio
 import torch
 from torch.utils.data import Dataset
 
-from .config import LOCALIZER_BANDS
-from .synthetic import generate
-from .views import derive_chactun_views, derive_views, resize_views
+from earthmark.frontier.config import LOCALIZER_BANDS
+from earthmark.frontier.synthetic import generate
+from earthmark.frontier.views import derive_chactun_views, derive_views, resize_views
 
 MAX_TRAIN_MASKS: int = 5000
 
@@ -29,6 +29,7 @@ class SyntheticDataset(Dataset[dict[str, Any]]):
     def __len__(self) -> int:
         return self.length
 
+    @override
     def __getitem__(self, index: int) -> dict[str, Any]:
         tile = generate(self.seed + index, size=self.size)
         return {
@@ -62,15 +63,6 @@ def _chactun_label(row: dict[str, Any], shape: tuple[int, int]) -> np.ndarray:
     return label
 
 
-def _pct(band: np.ndarray) -> np.ndarray:
-    values = band[np.isfinite(band)]
-    if values.size == 0:
-        return np.zeros_like(band, dtype=np.float32)
-    low, high = np.percentile(values, [2.0, 98.0])
-    span = max(float(high - low), 1e-6)
-    return np.clip((band - low) / span, 0.0, 1.0).astype(np.float32)
-
-
 class ChactunDataset(Dataset[dict[str, Any]]):
     """Public Chactún visualisations plus exact building/platform/aguada masks."""
 
@@ -82,7 +74,9 @@ class ChactunDataset(Dataset[dict[str, Any]]):
         view_mode: Literal["terrain", "chactun"] = "terrain",
     ) -> None:
         self.rows = [
-            row for row in rows if row.get("source") == "chactun" and Path(str(row["dem_path"])).is_file()
+            row
+            for row in rows
+            if row.get("source") == "chactun" and Path(str(row["dem_path"])).is_file()
         ][:MAX_TRAIN_MASKS]
         self.size = size
         if view_mode not in {"terrain", "chactun"}:
@@ -96,6 +90,7 @@ class ChactunDataset(Dataset[dict[str, Any]]):
     def __len__(self) -> int:
         return len(self.rows)
 
+    @override
     def __getitem__(self, index: int) -> dict[str, Any]:
         row = self.rows[index]
         with rasterio.open(row["dem_path"]) as ds:
@@ -160,10 +155,8 @@ class NpzLocalizerDataset(Dataset[dict[str, Any]]):
         positive_center: float = 0.0,
     ) -> None:
         blocked = exclude or set()
-        available = [
-            path for path in sorted(paths) if path.is_file() and path.stem not in blocked
-        ]
-        self.paths = available[:limit] if limit else available
+        available = [path for path in sorted(paths) if path.is_file() and path.stem not in blocked]
+        self.paths = available[:limit] if limit is not None and limit != 0 else available
         self.size = size
         self.patch_size = patch_size
         self.positive_center = positive_center
@@ -174,6 +167,7 @@ class NpzLocalizerDataset(Dataset[dict[str, Any]]):
     def __len__(self) -> int:
         return len(self.paths)
 
+    @override
     def __getitem__(self, index: int) -> dict[str, Any]:
         with np.load(self.paths[index]) as data:
             views = data["views"].astype(np.float32)
@@ -181,26 +175,29 @@ class NpzLocalizerDataset(Dataset[dict[str, Any]]):
         if self.patch_size is not None and views.shape[-1] > self.patch_size:
             side = self.patch_size
             fg = np.argwhere(mask > 0.5)
-            if fg.size and np.random.rand() < self.positive_center:
-                y, x = fg[int(np.random.randint(len(fg)))]
+            if fg.size and np.random.rand() < self.positive_center:  # ruff: ignore[numpy-legacy-random] - global seed
+                y, x = fg[int(np.random.randint(len(fg)))]  # ruff: ignore[numpy-legacy-random] - global seed
                 jitter = side // 4
-                y += int(np.random.randint(-jitter, jitter + 1))
-                x += int(np.random.randint(-jitter, jitter + 1))
+                y += int(np.random.randint(-jitter, jitter + 1))  # ruff: ignore[numpy-legacy-random] - global seed
+                x += int(np.random.randint(-jitter, jitter + 1))  # ruff: ignore[numpy-legacy-random] - global seed
             else:
-                y = int(np.random.randint(0, views.shape[-2] - side + 1))
-                x = int(np.random.randint(0, views.shape[-1] - side + 1))
+                y = int(np.random.randint(0, views.shape[-2] - side + 1))  # ruff: ignore[numpy-legacy-random] - global seed
+                x = int(np.random.randint(0, views.shape[-1] - side + 1))  # ruff: ignore[numpy-legacy-random] - global seed
             y = int(np.clip(y - side // 2, 0, views.shape[-2] - side))
             x = int(np.clip(x - side // 2, 0, views.shape[-1] - side))
             views = views[:, y : y + side, x : x + side]
             mask = mask[y : y + side, x : x + side]
         if views.shape[0] < len(LOCALIZER_BANDS):
             views = np.concatenate(
-                [views, np.zeros((len(LOCALIZER_BANDS) - views.shape[0], *views.shape[1:]), dtype=np.float32)]
+                [
+                    views,
+                    np.zeros(
+                        (len(LOCALIZER_BANDS) - views.shape[0], *views.shape[1:]), dtype=np.float32
+                    ),
+                ]
             )
         if self.size is not None and views.shape[-1] != self.size:
-            interpolation = (
-                cv2.INTER_AREA if views.shape[-1] >= self.size else cv2.INTER_LINEAR
-            )
+            interpolation = cv2.INTER_AREA if views.shape[-1] >= self.size else cv2.INTER_LINEAR
             views = np.stack(
                 [
                     cv2.resize(band, (self.size, self.size), interpolation=interpolation)
@@ -241,6 +238,7 @@ class MixedWeakDataset(Dataset[dict[str, Any]]):
     def __len__(self) -> int:
         return self.length
 
+    @override
     def __getitem__(self, index: int) -> dict[str, Any]:
         # Interleave sources without the old 500-synthetic/500-real blocks.
         mixed = ((index * 2_654_435_761) % 1000) / 1000.0
@@ -271,10 +269,9 @@ class MixedLocalizerDataset(Dataset[dict[str, Any]]):
     def __len__(self) -> int:
         return self.length
 
+    @override
     def __getitem__(self, index: int) -> dict[str, Any]:
-        choose_synthetic = self.real is None or (
-            (index % 1000) / 1000.0 < self.synthetic_fraction
-        )
+        choose_synthetic = self.real is None or ((index % 1000) / 1000.0 < self.synthetic_fraction)
         if choose_synthetic:
             return self.synthetic[index]
         assert self.real is not None

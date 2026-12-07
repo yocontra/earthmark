@@ -7,25 +7,27 @@ are the same components used by inference. No Arizona row is accepted.
 from __future__ import annotations
 
 import json
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from .agent import QwenVerifier, candidate_montage
-from .config import TYPE_NAMES
-from .corpus import read_manifest, verify_no_human
-from .dataset import ChactunLocalizerDataset
-from .jev_data import sequence
-from .localizer import load_localizer, predict_probability
-from .micro_jev import FEATURES, STEPS
-from .proposals import (
+from earthmark.frontier.agent import QwenVerifier, candidate_montage
+from earthmark.frontier.config import TYPE_NAMES
+from earthmark.frontier.corpus import read_manifest, verify_no_human
+from earthmark.frontier.dataset import ChactunLocalizerDataset
+from earthmark.frontier.jev_data import sequence
+from earthmark.frontier.localizer import load_localizer, predict_probability
+from earthmark.frontier.micro_jev import FEATURES, STEPS
+from earthmark.frontier.proposals import (
     candidate_features,
     localizer_candidates,
     merge_candidates,
     morphology_candidates,
 )
-from .world_model import WorldModel
+from earthmark.frontier.world_model import WorldModel
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 TYPE_LOOKUP = {name: index for index, name in enumerate(TYPE_NAMES)}
 
@@ -46,7 +48,7 @@ def _threshold(localizer_path: Path) -> float:
     if sibling.is_file():
         try:
             return float(json.loads(sibling.read_text(encoding="utf-8"))["threshold"])
-        except (KeyError, TypeError, ValueError, OSError):
+        except KeyError, TypeError, ValueError, OSError:
             return 0.45
     return 0.45
 
@@ -55,7 +57,6 @@ def _sample_rows(
     *,
     manifest: Path,
     limit: int,
-    view_mode: str,
 ) -> list[dict[str, Any]]:
     rows = [
         row
@@ -78,21 +79,24 @@ def build_external_jevs(
     world_path: Path | None = None,
     use_qwen: bool = True,
     qwen_limit: int = 500,
-    view_mode: str = "chactun",
 ) -> dict[str, Any]:
     guard = verify_no_human(manifest)
     if not guard.ok:
         msg = f"external Jev build refused: {guard.violations[:3]}"
         raise RuntimeError(msg)
-    rows = _sample_rows(manifest=manifest, limit=limit, view_mode=view_mode)
-    dataset = ChactunLocalizerDataset(rows) if view_mode == "chactun" else ChactunLocalizerDataset(rows)
+    rows = _sample_rows(manifest=manifest, limit=limit)
+    dataset = ChactunLocalizerDataset(rows)
     model = load_localizer(localizer_path, device=device)
     world = (
         WorldModel.load(world_path, device=device)
         if world_path is not None and world_path.is_file()
         else WorldModel(device=device)
     )
-    qwen = QwenVerifier(cache_path=out.parent / "qwen_cache.json", backend="auto") if use_qwen else None
+    qwen = (
+        QwenVerifier(cache_path=out.parent / "qwen_cache.json", backend="auto")
+        if use_qwen
+        else None
+    )
     threshold = _threshold(localizer_path)
     sequences: list[np.ndarray] = []
     targets: list[dict[str, float]] = []
@@ -140,7 +144,7 @@ def build_external_jevs(
                 try:
                     verdict = qwen.verify(candidate_montage(views, candidate.polygon))
                     qwen_used += 1
-                except Exception:  # noqa: BLE001
+                except Exception:  # ruff: ignore[blind-except]
                     qwen_failures += 1
                     verdict = None
             elif qwen is not None:
@@ -153,11 +157,7 @@ def build_external_jevs(
             )
             sequences.append(sequence(features, seed=tile_index * 100 + candidate_index))
             sites.append(str(sample["tile_id"]))
-            teacher_arch = (
-                float(verdict.probability)
-                if verdict is not None
-                else arch
-            )
+            teacher_arch = float(verdict.probability) if verdict is not None else arch
             targets.append(
                 {
                     "arch": arch,
@@ -182,16 +182,22 @@ def build_external_jevs(
         "type": np.asarray([target["type"] for target in targets], dtype=np.int64),
         "boundary": np.asarray([target["boundary"] for target in targets], dtype=np.int64),
         "uncertainty": np.asarray([target["uncertainty"] for target in targets], dtype=np.float32),
-        "teacher_arch": np.asarray([target["teacher_arch"] for target in targets], dtype=np.float32),
-        "teacher_modern": np.asarray([target["teacher_modern"] for target in targets], dtype=np.float32),
-        "teacher_natural": np.asarray([target["teacher_natural"] for target in targets], dtype=np.float32),
+        "teacher_arch": np.asarray(
+            [target["teacher_arch"] for target in targets], dtype=np.float32
+        ),
+        "teacher_modern": np.asarray(
+            [target["teacher_modern"] for target in targets], dtype=np.float32
+        ),
+        "teacher_natural": np.asarray(
+            [target["teacher_natural"] for target in targets], dtype=np.float32
+        ),
         "site": np.asarray(sites),
     }
     assert data["sequence"].shape[1:] == (STEPS, FEATURES)
     out.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(out, **data)
+    np.savez_compressed(out, **data, allow_pickle=False)
     summary = {
-        "rows": int(len(sequences)),
+        "rows": len(sequences),
         "positives": int((data["arch"] > 0.5).sum()),
         "negatives": int((data["arch"] <= 0.5).sum()),
         "tiles": len(dataset),
@@ -202,7 +208,6 @@ def build_external_jevs(
         "qwen_skipped": int(qwen_skipped),
         "qwen_failures": int(qwen_failures),
         "qwen_backend": "requested" if qwen is not None else "disabled",
-        "view_mode": view_mode,
         "path": str(out),
     }
     (out.with_suffix(".json")).write_text(

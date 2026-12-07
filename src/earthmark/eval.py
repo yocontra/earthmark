@@ -32,9 +32,9 @@ from shapely.errors import ShapelyError
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import transform as shapely_transform
 
-from .config import CONFIG_DIR, EvalConfig, RegionConfig, project_path
-from .geo import haversine_m
-from .types import Candidate, Confidence, Feature, Rank
+from earthmark.config import CONFIG_DIR, EvalConfig, RegionConfig, project_path
+from earthmark.geo import haversine_m
+from earthmark.types import Candidate, Confidence, Feature, Rank
 
 LOGGER = logging.getLogger(__name__)
 
@@ -123,7 +123,7 @@ def _loads_wgs84(geometry_wkt: str) -> BaseGeometry:
         msg = "feature geometry is empty"
         raise EvalError(msg)
     if srid != WGS84_EPSG:
-        from pyproj import CRS, Transformer  # noqa: PLC0415 - projected labels only
+        from pyproj import CRS, Transformer
 
         try:
             transformer = Transformer.from_crs(
@@ -141,7 +141,8 @@ def _loads_wgs84(geometry_wkt: str) -> BaseGeometry:
         if not (LAT_MIN <= miny <= LAT_MAX and LAT_MIN <= maxy <= LAT_MAX):
             msg = "WKT latitude outside EPSG:4326 bounds; prefix projected WKT with SRID=<epsg>"
             raise EvalError(msg)
-    return geom
+    # cast: shapely.ops.transform is stubbed as returning Any.
+    return cast("BaseGeometry", geom)
 
 
 def _ground_truth(feature: Feature, max_m: float, diameter_factor: float) -> _GroundTruth:
@@ -423,15 +424,6 @@ def _site_flags(
     return flags
 
 
-def _site_detection(
-    preds: Sequence[Candidate],
-    gts: Sequence[Feature],
-    radius_m: float,
-) -> tuple[int, int]:
-    flags = _site_flags(preds, gts, radius_m)
-    return sum(1 for detected in flags.values() if detected), len(flags)
-
-
 def _safe_key(value: str) -> str:
     return _SAFE_KEY_RE.sub("_", value.lower()).strip("_") or "unknown"
 
@@ -634,7 +626,7 @@ def _breakdown_metrics(
         metrics[f"fold.{key}.tp"] = float(matched)
         metrics[f"fold.{key}.fn"] = float(len(features) - matched)
         metrics[f"fold.{key}.recall"] = _divide(float(matched), float(len(features)))
-    if pred_folds:
+    if pred_folds is not None:
         fold_predictions: dict[int, list[Candidate]] = defaultdict(list)
         for candidate in selected:
             fold = pred_folds.get(candidate.candidate_id)
@@ -814,13 +806,13 @@ def _parse_bbox(value: object) -> tuple[float, float, float, float]:
 
 def _rank(value: object) -> Rank:
     if value in {"I", "II", "III"}:
-        return cast(Rank, value)
+        return cast("Rank", value)
     return "III"
 
 
 def _confidence(value: object) -> Confidence:
     if value in {"high", "medium", "low"}:
-        return cast(Confidence, value)
+        return cast("Confidence", value)
     return "medium"
 
 
@@ -897,21 +889,22 @@ def _candidate_from_record(
 
 
 def _read_geodata(path: Path) -> list[dict[str, object]]:
-    import geopandas as gpd  # noqa: PLC0415 - heavy geospatial stack
+    import geopandas as gpd
 
     frame: gpd.GeoDataFrame | None = None
     if path.suffix.lower() == ".gpkg":
         layers = gpd.list_layers(path)["name"].tolist()
         preferred = "candidates" if "candidates" in layers else (layers[0] if layers else None)
         if preferred is not None:
-            frame = gpd.read_file(path, layer=str(preferred))
+            # cast: the geopandas stub does not narrow read_file to GeoDataFrame.
+            frame = cast("gpd.GeoDataFrame", gpd.read_file(path, layer=str(preferred)))
     if frame is None:
-        frame = gpd.read_file(path)
-    if frame.crs is not None and frame.crs.to_epsg() != WGS84_EPSG:
+        frame = cast("gpd.GeoDataFrame", gpd.read_file(path))
+    if frame.crs is not None and frame.crs.to_epsg() != WGS84_EPSG:  # ty: ignore[redundant-condition-strict] - runtime CRS may be unset
         frame = frame.to_crs(WGS84_EPSG)
     records: list[dict[str, object]] = []
     for _, row in frame.iterrows():
-        record = cast(dict[str, object], row.to_dict())
+        record = cast("dict[str, object]", row.to_dict())
         geometry = row.geometry
         if isinstance(geometry, BaseGeometry) and not geometry.is_empty:
             record["geometry"] = geometry
@@ -923,10 +916,10 @@ def _read_prediction_records(path: Path) -> list[dict[str, object]]:
     suffix = path.suffix.lower()
     if suffix == ".parquet":
         frame = pd.read_parquet(path)
-        return cast(list[dict[str, object]], frame.to_dict(orient="records"))
+        return cast("list[dict[str, object]]", frame.to_dict(orient="records"))
     if suffix == ".csv":
         frame = pd.read_csv(path)
-        return cast(list[dict[str, object]], frame.to_dict(orient="records"))
+        return cast("list[dict[str, object]]", frame.to_dict(orient="records"))
     return _read_geodata(path)
 
 
@@ -982,7 +975,7 @@ def _read_json(path: Path) -> dict[str, object]:
     if not isinstance(raw, dict):
         msg = f"expected JSON object in {path}"
         raise TypeError(msg)
-    return cast(dict[str, object], raw)
+    return cast("dict[str, object]", raw)
 
 
 def _load_meta(run_dir: Path) -> dict[str, object]:
@@ -998,17 +991,17 @@ def _load_meta(run_dir: Path) -> dict[str, object]:
 
 
 def _raster_area_km2(path: Path) -> float:
-    import rasterio  # noqa: PLC0415 - only when a stack is available
+    import rasterio
 
     try:
         with rasterio.open(path) as dataset:
             left, bottom, right, top = dataset.bounds
             if dataset.crs is not None and dataset.crs.is_projected:
-                return abs((right - left) * (top - bottom)) / 1_000_000.0
+                return float(abs((right - left) * (top - bottom)) / 1_000_000.0)
             mid_lat = (bottom + top) / 2.0
             width_m = (right - left) * METERS_PER_DEGREE * math.cos(math.radians(mid_lat))
             height_m = (top - bottom) * METERS_PER_DEGREE
-            return abs(width_m * height_m) / 1_000_000.0
+            return float(abs(width_m * height_m) / 1_000_000.0)
     except OSError, ValueError:
         LOGGER.warning("could not read stack extent from %s", path)
         return math.nan
@@ -1019,6 +1012,9 @@ def _area_km2_from_meta(meta: Mapping[str, object]) -> float:
     if math.isfinite(area) and area > 0.0:
         return area
     resolution = _as_float(meta.get("resolution_m"))
+    stride = _as_float(meta.get("stride"))
+    if not math.isfinite(stride) or stride <= 0.0:
+        stride = 1.0
     shape = meta.get("grid_shape")
     if (
         isinstance(shape, (list, tuple))
@@ -1029,7 +1025,8 @@ def _area_km2_from_meta(meta: Mapping[str, object]) -> float:
         rows = _as_float(shape[0])
         cols = _as_float(shape[1])
         if math.isfinite(rows) and math.isfinite(cols):
-            return rows * cols * resolution * resolution / 1_000_000.0
+            cell_m = resolution * stride
+            return rows * cols * cell_m * cell_m / 1_000_000.0
     stack = _as_str(meta.get("stack"))
     if stack and Path(stack).exists():
         return _raster_area_km2(Path(stack))
@@ -1044,7 +1041,7 @@ def _load_region_for_run(meta: Mapping[str, object]) -> RegionConfig | None:
     path = CONFIG_DIR / "regions" / f"{region}.yaml"
     if not path.exists():
         return None
-    import yaml  # noqa: PLC0415 - only for optional metadata lookup
+    import yaml
 
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -1111,7 +1108,7 @@ def _filter_ground_truth(
             raise EvalError(msg)
         selected = with_fold
     if aois and region_cfg is not None:
-        from .labels import aoi_bbox  # noqa: PLC0415 - avoids a module import cycle
+        from earthmark.labels import aoi_bbox
 
         boxes: list[tuple[float, float, float, float]] = []
         for name in aois:
@@ -1209,14 +1206,14 @@ def _warn_if_stale_metrics(run_dir: Path) -> None:
 
 
 def _load_features(labels_gpkg: Path) -> list[Feature]:
-    import geopandas as gpd  # noqa: PLC0415 - heavy geospatial stack
+    import geopandas as gpd
 
     if not labels_gpkg.exists():
         msg = f"labels file does not exist: {labels_gpkg}"
         raise EvalError(msg)
     layers: list[str] = []
     if labels_gpkg.suffix.lower() == ".gpkg":
-        layers = gpd.list_layers(labels_gpkg)["name"].tolist()
+        layers = [str(name) for name in gpd.list_layers(labels_gpkg)["name"].tolist()]
     if layers:
         layer = "features" if "features" in layers else layers[0]
         frame = gpd.read_file(labels_gpkg, layer=str(layer))
@@ -1268,8 +1265,8 @@ def _resolve_stack(meta: Mapping[str, object], aoi: str) -> Path | None:
 
 def _save_crop(stack_path: Path, lat: float, lon: float, out_path: Path) -> bool:
     """Save a 256 px LRM crop with a center crosshair; return success."""
-    import rasterio  # noqa: PLC0415 - only needed when a stack exists
-    from pyproj import CRS, Transformer  # noqa: PLC0415
+    import rasterio
+    from pyproj import CRS, Transformer
 
     try:
         with rasterio.open(stack_path) as dataset:
@@ -1563,20 +1560,29 @@ def _write_report(
             "",
             "## Bootstrap (by site, 95% CI)",
             "",
-            f"- Recall: {_fmt(metrics.get('bootstrap.recall_lower', math.nan))} "
-            f"to {_fmt(metrics.get('bootstrap.recall_upper', math.nan))}",
-            f"- Site detection: {_fmt(metrics.get('bootstrap.site_detection_lower', math.nan))} "
-            f"to {_fmt(metrics.get('bootstrap.site_detection_upper', math.nan))}",
+            (
+                f"- Recall: {_fmt(metrics.get('bootstrap.recall_lower', math.nan))} "
+                f"to {_fmt(metrics.get('bootstrap.recall_upper', math.nan))}"
+            ),
+            (
+                f"- Site detection: "
+                f"{_fmt(metrics.get('bootstrap.site_detection_lower', math.nan))} "
+                f"to {_fmt(metrics.get('bootstrap.site_detection_upper', math.nan))}"
+            ),
             "",
             "## Error gallery",
             "",
         ]
     )
     if gallery:
-        lines.append(f"{len(gallery)} entries written to `error_gallery/index.json`.")
-        lines.append("")
-        lines.append("| Kind | Id | Score | Crop |")
-        lines.append("|---|---|---|---|")
+        lines.extend(
+            (
+                f"{len(gallery)} entries written to `error_gallery/index.json`.",
+                "",
+                "| Kind | Id | Score | Crop |",
+                "|---|---|---|---|",
+            )
+        )
         for entry in gallery:
             kind = _as_str(entry.get("kind"))
             identifier = _as_str(entry.get("candidate_id")) or _as_str(entry.get("feature_id"))
@@ -1808,8 +1814,10 @@ def _compare_sync(names: Sequence[str], out: Path) -> Path:
     lines = [
         "# Baseline and model comparison",
         "",
-        "| Model | AP | R@P0.3 | R@P0.5 | R@P0.7 | P@R0.5 | P@R0.7 "
-        "| Precision | Recall | FP/km2 | Screening | Rank I prec |",
+        (
+            "| Model | AP | R@P0.3 | R@P0.5 | R@P0.7 | P@R0.5 | P@R0.7 "
+            "| Precision | Recall | FP/km2 | Screening | Rank I prec |"
+        ),
         "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for row in rows:

@@ -44,8 +44,10 @@ def align(crop: str) -> dict[str, object] | None:
     new_height = float(native_size[1]) * float(gsd)
     target_height = max(1, min(DISPLAY_PX, round(DISPLAY_PX * new_height / old_height)))
     top = (DISPLAY_PX - target_height) // 2
-    image = Image.open(source).convert("L").resize(
-        (DISPLAY_PX, target_height), Image.Resampling.LANCZOS
+    image = (
+        Image.open(source)
+        .convert("L")
+        .resize((DISPLAY_PX, target_height), Image.Resampling.LANCZOS)
     )
     canvas = Image.new("L", (DISPLAY_PX, DISPLAY_PX), 32)
     canvas.paste(image, (0, top))
@@ -60,9 +62,7 @@ def align(crop: str) -> dict[str, object] | None:
         "top_px": top,
         "note": "display alignment to legacy stretched annotation crop; not a measurement grid",
     }
-    output.with_suffix(".json").write_text(
-        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
-    )
+    output.with_suffix(".json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return manifest
 
 
@@ -76,7 +76,7 @@ def main() -> int:
         crops = [item.strip() for item in args.crops.split(",") if item.strip()]
     for crop in crops:
         result = align(crop)
-        print(f"{crop}: {'ok' if result else 'skipped'}", flush=True)
+        print(f"{crop}: {'ok' if result is not None else 'skipped'}", flush=True)
     return 0
 
 

@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 from functools import partial
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import anyio
 import pandas as pd
 
-from earthmark.config import RegionConfig
 from earthmark.regions.us_3dep import US3DEP
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from earthmark.config import RegionConfig
 
 
 async def build_coverage(cfg: RegionConfig, out: Path) -> Path:
@@ -32,7 +36,7 @@ async def build_coverage(cfg: RegionConfig, out: Path) -> Path:
     out.parent.mkdir(parents=True, exist_ok=True)
     frame = pd.DataFrame(rows)
     await anyio.to_thread.run_sync(partial(frame.to_csv, out, index=False))
-    inventory = out.parent / "az_projects.txt"
+    inventory = out.parent / f"{cfg.region}_projects.txt"
     await anyio.Path(inventory).write_text("\n".join(projects) + "\n", encoding="utf-8")
     return out
 

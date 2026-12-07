@@ -15,16 +15,18 @@ import shutil
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path, PurePosixPath
-from typing import Any, Final, Literal, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, overload
 from urllib.parse import urlparse
-from xml.etree import ElementTree as ET
+from xml.etree import ElementTree as ET  # ruff: ignore[suspicious-xml-etree-import] - trusted USGS/AWS XML payloads
 
 import anyio
 import httpx
 
-from earthmark.config import RegionConfig
 from earthmark.geo import bbox_around
 from earthmark.types import BBox, DemTile, LidarTile
+
+if TYPE_CHECKING:
+    from earthmark.config import RegionConfig
 
 TNM_PRODUCTS_URL: Final = "https://tnmaccess.nationalmap.gov/api/v1/products"
 DEM_DATASET: Final = "Digital Elevation Model (DEM) 1 meter"
@@ -43,7 +45,7 @@ _MIN_FREE_BYTES: Final = 10 * 1024**3
 _REQUEST_HEADERS: Final = {"User-Agent": USER_AGENT}
 
 # Project ids look like ``AZ_NorthCentral_B23`` / ``AZ_MaricopaPinal_2020_B20``.
-_PROJECT_RE: Final = re.compile(r"\b([A-Z]{2}_[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*)\b")
+_PROJECT_RE: Final[re.Pattern[str]] = re.compile(r"\b([A-Z]{2}_[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*)\b")
 
 _DATASETS: Final[dict[str, str]] = {"dem": DEM_DATASET, "lidar": LIDAR_DATASET}
 
@@ -156,7 +158,10 @@ def _as_int(value: Any) -> int | None:
 
 
 def _as_text(value: Any) -> str:
-    return value.strip() if isinstance(value, str) else ""
+    if isinstance(value, str):
+        text: str = value
+        return text.strip()
+    return ""
 
 
 def _bbox_param(bbox: BBox) -> str:
@@ -185,7 +190,7 @@ def _project_from_item(item: Mapping[str, Any]) -> str:
             continue
         match = _PROJECT_RE.search(value)
         if match is not None:
-            return match.group(1)
+            return str(match.group(1))
     return ""
 
 
@@ -509,11 +514,11 @@ class US3DEP:
                     "delimiter": "/",
                     "max-keys": str(_MAX_PAGE),
                 }
-                if token:
+                if token is not None:
                     params["continuation-token"] = token
                 payload = await self._get_bytes(client, S3_BUCKET_URL, params=params)
                 try:
-                    root = ET.fromstring(payload)  # noqa: S314 - trusted AWS endpoint
+                    root = ET.fromstring(payload)  # ruff: ignore[suspicious-xml-element-tree-usage] - trusted AWS endpoint
                 except ET.ParseError as exc:
                     raise QueryError(S3_BUCKET_URL) from exc
                 for element in root.iter():
@@ -599,7 +604,8 @@ class US3DEP:
         except httpx.TransportError as exc:
             raise _RetryableDownloadError(None) from exc
 
-    async def _file_size(self, path: Path) -> int:
+    @staticmethod
+    async def _file_size(path: Path) -> int:
         anyio_path = anyio.Path(path)
         try:
             if not await anyio_path.exists():
@@ -608,7 +614,8 @@ class US3DEP:
         except OSError:
             return -1
 
-    async def _require_disk(self, parent: Path, expected_size: int) -> None:
+    @staticmethod
+    async def _require_disk(parent: Path, expected_size: int) -> None:
         free = await _free_disk_bytes(parent)
         required = max(_MIN_FREE_BYTES, expected_size)
         if free < required:
@@ -624,6 +631,6 @@ def _local_name(tag: str) -> str:
 
 def _xml_text(element: ET.Element, name: str) -> str:
     for child in element:
-        if _local_name(child.tag) == name and child.text:
+        if _local_name(child.tag) == name and child.text is not None:
             return child.text.strip()
     return ""

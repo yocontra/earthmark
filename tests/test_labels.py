@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import geopandas as gpd
 import numpy as np
@@ -15,6 +15,9 @@ from pyproj import Transformer
 from shapely.geometry import Point
 
 from earthmark.config import AoiConfig, RegionConfig
+
+if TYPE_CHECKING:
+    from pathlib import Path
 from earthmark.labels import (
     assign_splits,
     bootstrap_labels,

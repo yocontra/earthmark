@@ -1,5 +1,5 @@
-# ruff: noqa: E501
 #!/usr/bin/env python3
+# ruff: file-ignore[line-too-long]
 """Ask ChatGPT/Codex to fill each archaeological footprint red, then export GeoJSON."""
 
 from __future__ import annotations
@@ -7,7 +7,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
-import subprocess
+import subprocess  # ruff: ignore[suspicious-subprocess-import] - invokes the local codex CLI by design
 from pathlib import Path
 
 PROMPT = """Annotate the attached aerial image. Paint every archaeological structure
@@ -35,7 +35,7 @@ def run(image: Path, out_root: Path) -> tuple[str, bool, str]:
         "-i",
         str(image),
     ]
-    result = subprocess.run(  # noqa: S603 - fixed codex CLI
+    result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] - fixed codex CLI
         command, capture_output=True, text=True, check=False, timeout=1200
     )
     (out / "codex.log").write_text(

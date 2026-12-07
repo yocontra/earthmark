@@ -18,7 +18,7 @@ from pathlib import Path
 import rasterio
 from rasterio.transform import from_bounds
 
-from earthmark.config import load_region
+from earthmark.config import AoiConfig, load_region
 from earthmark.terrain import build_terrain
 
 SERVICE = (
@@ -28,12 +28,14 @@ USER_AGENT = "earthmark/0.1"
 MAX_PX = 4096
 
 
-def _bbox(aoi: dict[str, object]) -> tuple[float, float, float, float]:
-    if "bbox" in aoi:
-        b = aoi["bbox"]
-        return (float(b[0]), float(b[1]), float(b[2]), float(b[3]))
-    lat, lon = aoi["center"]  # type: ignore[misc]
-    radius = float(aoi["buffer_m"])
+def _bbox(aoi: AoiConfig) -> tuple[float, float, float, float]:
+    if aoi.bbox is not None:
+        return aoi.bbox
+    if aoi.center is None:
+        msg = f"AOI has neither bbox nor center: {aoi.role}"
+        raise ValueError(msg)
+    lat, lon = aoi.center
+    radius = float(aoi.buffer_m)
     dlat = radius / 111_320.0
     dlon = radius / (111_320.0 * max(math.cos(math.radians(float(lat))), 1e-6))
     return (float(lon) - dlon, float(lat) - dlat, float(lon) + dlon, float(lat) + dlat)
@@ -55,10 +57,10 @@ def _fetch_dem(bbox: tuple[float, float, float, float], dest: Path) -> Path:
             "f": "image",
         }
     )
-    request = urllib.request.Request(  # noqa: S310 - fixed https host
+    request = urllib.request.Request(  # ruff: ignore[suspicious-url-open-usage] - fixed https host
         f"{SERVICE}?{query}", headers={"User-Agent": USER_AGENT}
     )
-    data = urllib.request.urlopen(request, timeout=300).read()  # noqa: S310
+    data = urllib.request.urlopen(request, timeout=300).read()  # ruff: ignore[suspicious-url-open-usage]
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(data)
     return dest
@@ -72,12 +74,12 @@ def _write_geotiff(source: Path, dest: Path, bbox: tuple[float, float, float, fl
         crs = ds.crs
         nodata = ds.nodata
     if crs is None:
-        from pyproj import CRS  # noqa: PLC0415
-        from rasterio.warp import transform_bounds  # noqa: PLC0415
+        from pyproj import CRS
+        from rasterio.warp import transform_bounds
 
         crs = CRS.from_epsg(26912)
         bounds = transform_bounds("EPSG:4326", crs, *bbox)
-        transform = from_bounds(*bounds, transform=crs, width=data.shape[1], height=data.shape[0])
+        transform = from_bounds(*bounds, width=data.shape[1], height=data.shape[0])
     with rasterio.open(
         dest,
         "w",
@@ -95,7 +97,7 @@ def _write_geotiff(source: Path, dest: Path, bbox: tuple[float, float, float, fl
     return dest
 
 
-async def build_one(name: str, aoi: dict[str, object], data_root: Path) -> str:
+async def build_one(name: str, aoi: AoiConfig, data_root: Path) -> str:
     out_dir = data_root / "derived" / name
     if (out_dir / "stack.tif").exists() and (out_dir / "terrain_qa.json").exists():
         return f"{name}: cached"
@@ -125,9 +127,9 @@ async def main() -> int:
     root = Path(cfg.data_root)
     for name in names:
         try:
-            message = await build_one(name, cfg.aois[name].model_dump(), root)
+            message = await build_one(name, cfg.aois[name], root)
             print(message, flush=True)
-        except Exception as exc:  # noqa: BLE001 - batch continues
+        except Exception as exc:  # ruff: ignore[blind-except] - batch continues
             print(f"{name}: FAIL {exc}", flush=True)
     return 0
 

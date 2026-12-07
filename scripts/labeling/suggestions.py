@@ -18,7 +18,7 @@ import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import cv2
 import numpy as np
@@ -154,7 +154,7 @@ def _suggestions_from_fragments(
     return suggestions
 
 
-def _load_frontier_predictions(crop: str, root: Path) -> list[dict[str, Any]]:  # noqa: PLR0912
+def _load_frontier_predictions(crop: str, root: Path) -> list[dict[str, Any]]:
     """Load frontend-ready wall lines and closed structure proposals."""
     path = Path(root) / "data_hires" / "frontier" / "predictions" / f"{crop}.json"
     if not path.is_file():
@@ -339,8 +339,12 @@ def _chaikin(points: list[tuple[float, float]], iterations: int = 2) -> list[tup
         out: list[tuple[float, float]] = []
         for index, first in enumerate(ring):
             second = ring[(index + 1) % len(ring)]
-            out.append((0.75 * first[0] + 0.25 * second[0], 0.75 * first[1] + 0.25 * second[1]))
-            out.append((0.25 * first[0] + 0.75 * second[0], 0.25 * first[1] + 0.75 * second[1]))
+            out.extend(
+                (
+                    (0.75 * first[0] + 0.25 * second[0], 0.75 * first[1] + 0.25 * second[1]),
+                    (0.25 * first[0] + 0.75 * second[0], 0.25 * first[1] + 0.75 * second[1]),
+                )
+            )
         ring = out
     return ring
 
@@ -373,7 +377,7 @@ def _smooth_part(part: Polygon, size: float) -> Polygon | None:
         return None
 
 
-def _clean_part(part: Polygon, size: float) -> Polygon | None:  # noqa: PLR0911
+def _clean_part(part: Polygon, size: float) -> Polygon | None:
     if part.is_empty:
         return None
     clipped = _clip(part, size)
@@ -450,7 +454,10 @@ def _passes_filters(part: Polygon, px_per_m: float) -> bool:
 def _aspect_and_fill(part: Polygon) -> tuple[float, float]:
     if part.is_empty or part.area <= 0:
         return math.inf, 0.0
-    rect = part.minimum_rotated_rectangle
+    # ``minimum_rotated_rectangle`` is an untyped property in shapely 2.x.
+    rect = cast("Polygon | None", part.minimum_rotated_rectangle)
+    if rect is None or rect.is_empty:
+        return math.inf, 0.0
     corners = list(rect.exterior.coords)[:QUAD_SIDES]
     if len(corners) < QUAD_SIDES:
         return math.inf, 0.0
@@ -461,7 +468,7 @@ def _aspect_and_fill(part: Polygon) -> tuple[float, float]:
     shortest = min(sides)
     if shortest <= MIN_SIDE_LENGTH:
         return math.inf, 0.0
-    return longest / shortest, part.area / rect.area
+    return longest / shortest, float(part.area) / float(rect.area)
 
 
 def _dedupe(parts: list[tuple[Polygon, list[_Fragment]]]) -> list[tuple[Polygon, list[_Fragment]]]:
@@ -561,12 +568,8 @@ def _load_vector_fragments(crop: str, root: Path) -> list[_Fragment]:
             continue
         properties = feature.get("properties")
         props = properties if isinstance(properties, dict) else {}
-        name = str(
-            props.get("name") or props.get("kind") or feature.get("name") or ""
-        ).strip()
-        description = str(
-            props.get("description") or feature.get("reason") or ""
-        ).strip()
+        name = str(props.get("name") or props.get("kind") or feature.get("name") or "").strip()
+        description = str(props.get("description") or feature.get("reason") or "").strip()
         fragments.extend(
             _Fragment(polygon=polygon, name=name, description=description, source=SOURCE)
             for polygon in _geometry_polygons(feature.get("geometry"))

@@ -1,62 +1,76 @@
-.PHONY: setup codex-refine coverage fetch terrain sites annotate labels patches chips eval train infer screen findings web release-check test reference-freeze reference-verify reference-guard
+.PHONY: setup lint fmt type check codex-refine coverage fetch terrain sites annotate labels patches chips eval train infer screen findings web release-check test reference-freeze reference-verify reference-guard
 
 codex-refine:
-	uv run python scripts/refine_codex_multimodal.py all
+	uv run --extra frontier python scripts/refine_codex_multimodal.py all
 
 setup:
-	uv sync
-	uv run python -m pytest -q
+	uv sync --all-extras
+	uv run --extra frontier python -m pytest -q
+
+lint:
+	uv run --extra frontier ruff check .
+
+fmt:
+	uv run --extra frontier ruff format .
+
+type:
+	uv run --extra frontier ty check
+
+check: lint type
+	uv run --extra frontier ruff format --check .
+	@if grep -rnE '^[[:space:]]*lazy[[:space:]]+(import|from)[[:space:]]' --include='*.py' src tests scripts web; then \
+		echo "error: Python 3.15 lazy imports are banned; keep imports eager"; exit 1; fi
 
 coverage:
-	uv run earthmark coverage --region az --out data/regions/az_coverage.csv
+	uv run --extra frontier earthmark coverage --region az --out data/regions/az_coverage.csv
 
 fetch:
-	uv run earthmark fetch --region az --aoi circlestone --kind dem
+	uv run --extra frontier earthmark fetch --region az --aoi circlestone --kind dem
 
 terrain:
-	uv run earthmark terrain --region az --aoi circlestone --resolution 1
+	uv run --extra frontier earthmark terrain --region az --aoi circlestone --resolution 1
 
 sites:
-	uv run earthmark sites build --region az
+	uv run --extra frontier earthmark sites build --region az
 
 labels:
-	uv run earthmark labels validate --region az
+	uv run --extra frontier earthmark labels validate --region az
 
 patches:
-	uv run earthmark patches build --region az --resolution 1 --size 112
+	uv run --extra frontier earthmark patches build --region az --resolution 1 --size 112
 
 chips:
-	uv run earthmark chips build --region az --resolution 1 --size 512
+	uv run --extra frontier earthmark chips build --region az --resolution 1 --size 512
 
 eval:
-	uv run earthmark eval compare --runs "baseline_random baseline_classical baseline_dino patch_unet_test"
+	uv run --extra frontier earthmark eval compare --runs "baseline_random baseline_classical baseline_dino patch_unet_test"
 
 train:
-	uv run earthmark train --config configs/train_az.yaml
+	uv run --extra frontier earthmark train --config configs/train_az.yaml
 
 infer:
-	uv run earthmark infer --aoi circlestone
+	uv run --extra frontier earthmark infer --aoi circlestone
 
 screen:
-	uv run earthmark screen --region az --stride-coarse 50 --stride-fine 5
+	uv run --extra frontier earthmark screen --region az --stride-coarse 50 --stride-fine 5
 
 findings:
-	uv run earthmark findings verify --limit 200
+	uv run --extra frontier earthmark findings verify --limit 200
 
 web:
-	uv run python web/build.py
+	uv run --extra frontier python web/build.py
 
 test:
-	uv run python -m pytest -q
+	uv run --extra frontier python -m pytest -q
 
 release-check:
-	uv run earthmark release-check
+	uv run --extra frontier earthmark release-check
 
 reference-freeze:
-	uv run python scripts/freeze_reference_data.py
+	uv run --extra frontier python scripts/freeze_reference_data.py
 
 reference-verify:
-	uv run python scripts/freeze_reference_data.py --verify
+	uv run --extra frontier python scripts/freeze_reference_data.py --verify
 
 reference-guard:
-	uv run python scripts/freeze_reference_data.py --guard-export "$(or $(DEST),data_hires/labels/reviewed_labels.gpkg)"
+	uv run --extra frontier python scripts/freeze_reference_data.py --guard-export "$(or $(DEST),data_hires/labels/reviewed_labels.gpkg)"

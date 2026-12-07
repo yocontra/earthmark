@@ -10,11 +10,10 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import operator
 import random
-from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import geopandas as gpd
 import numpy as np
@@ -23,11 +22,16 @@ import rasterio
 from pyproj import Transformer
 from shapely import wkt
 from shapely.geometry import Point
-from shapely.geometry.base import BaseGeometry
 
-from .config import AoiConfig, RegionConfig, project_path
-from .geo import bbox_around, haversine_m
-from .types import Confidence, Feature
+from earthmark.config import AoiConfig, RegionConfig, project_path
+from earthmark.geo import bbox_around, haversine_m
+from earthmark.types import Confidence, Feature
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from pathlib import Path
+
+    from shapely.geometry.base import BaseGeometry
 
 CANONICAL_TYPES: tuple[str, ...] = (
     "circular_enclosure",
@@ -142,7 +146,7 @@ def _test_bboxes(cfg: RegionConfig) -> list[tuple[float, float, float, float]]:
 
 
 def _canonical_role(role: str) -> str:
-    from .hires import normalize_role  # noqa: PLC0415 - avoids an import cycle at module load
+    from earthmark.hires import normalize_role
 
     return normalize_role(role)
 
@@ -278,8 +282,8 @@ def _site_aoi(row: pd.Series, cfg: RegionConfig) -> str:
     explicit = _text(row.get("aoi"))
     if explicit and explicit in cfg.aois:
         return explicit
-    lat = float(row["lat"])
-    lon = float(row["lon"])
+    lat = float(cast("float", row["lat"]))
+    lon = float(cast("float", row["lon"]))
     for name, aoi in cfg.aois.items():
         if aoi.role == "negative":
             continue
@@ -288,7 +292,7 @@ def _site_aoi(row: pd.Series, cfg: RegionConfig) -> str:
     return ""
 
 
-def _bootstrap_sync(  # noqa: PLR0912 - registry filtering is a flat checklist
+def _bootstrap_sync(
     cfg: RegionConfig,
     sites_path: Path,
     out_gpkg: Path,
@@ -319,8 +323,8 @@ def _bootstrap_sync(  # noqa: PLR0912 - registry filtering is a flat checklist
     stacked = {name for name in cfg.aois if (derived_dir / name / "stack.tif").exists()}
     curated_sources = {"openstreetmap", "osm", "seed", "instagram"}
     for _, row in sites.iterrows():
-        lat = float(row["lat"])
-        lon = float(row["lon"])
+        lat = float(cast("float", row["lat"]))
+        lon = float(cast("float", row["lon"]))
         if not (math.isfinite(lat) and math.isfinite(lon)):
             continue
         aoi = _site_aoi(row, cfg)
@@ -426,11 +430,11 @@ def _major_type(features: Sequence[Feature], indices: Sequence[int]) -> str:
 
 
 def _stable_group_order(key: str, seed: int) -> tuple[int, str]:
-    rng = random.Random(f"{seed}:{key}")  # noqa: S311 - deterministic sampling, no security use
+    rng = random.Random(f"{seed}:{key}")  # ruff: ignore[suspicious-non-cryptographic-random-usage] - deterministic sampling, no security use
     return (rng.randrange(1 << 30), key)
 
 
-def assign_splits(  # noqa: PLR0912 - fold policy is intentionally explicit
+def assign_splits(
     features: Sequence[Feature],
     cfg: RegionConfig,
     seed: int = 42,
@@ -466,13 +470,13 @@ def assign_splits(  # noqa: PLR0912 - fold policy is intentionally explicit
     # records plus any records within SITE_GROUP_RADIUS_M. OSM ways and NRHP
     # points describing one site are often tens of metres apart with distinct
     # site_ids; grouping by id alone would leak those across folds.
-    parent = list(range(len(features)))
+    parent: list[int] = list(range(len(features)))
 
     def find(index: int) -> int:
         while parent[index] != index:
             parent[index] = parent[parent[index]]
-            index = parent[index]
-        return index
+            index = int(parent[index])
+        return int(index)
 
     def union(left: int, right: int) -> None:
         left_root, right_root = find(left), find(right)
@@ -509,11 +513,7 @@ def assign_splits(  # noqa: PLR0912 - fold policy is intentionally explicit
         forced_folds = {
             forced
             for index in indices
-            if (
-                forced := forced_fold_for_point(
-                    cfg, points[index][1], points[index][0]
-                )
-            )
+            if (forced := forced_fold_for_point(cfg, points[index][1], points[index][0]))
             is not None
         }
         if 0 in forced_folds:
@@ -525,9 +525,7 @@ def assign_splits(  # noqa: PLR0912 - fold policy is intentionally explicit
         elif forced_folds:
             msg = f"site group {key} spans conflicting forced folds {sorted(forced_folds)}"
             raise ValueError(msg)
-        elif key in cfg.test_sites or any(
-            token and token in key.lower() for token in test_tokens
-        ):
+        elif key in cfg.test_sites or any(token and token in key.lower() for token in test_tokens):
             group_fold[key] = 0
 
     by_type: dict[str, list[str]] = {}
@@ -550,7 +548,7 @@ def assign_splits(  # noqa: PLR0912 - fold policy is intentionally explicit
 
     while not hires and fold_count(0) < MIN_TEST_FEATURES:
         candidates = sorted(
-            (key for key, value in group_fold.items() if value in (2, 3, 4)),
+            (key for key, value in group_fold.items() if value in {2, 3, 4}),
             key=lambda key: (group_size(key), key),
         )
         if not candidates:
@@ -564,14 +562,16 @@ def assign_splits(  # noqa: PLR0912 - fold policy is intentionally explicit
 
     if not hires and not any(value == 1 for value in group_fold.values()):
         candidates = sorted(
-            (key for key, value in group_fold.items() if value in (2, 3, 4)),
+            (key for key, value in group_fold.items() if value in {2, 3, 4}),
             key=lambda key: (group_size(key), key),
         )
         if candidates:
             group_fold[candidates[0]] = 1
 
-    if not hires and len(groups) >= MIN_GROUPS_FOR_VALIDATION and not any(
-        value in (2, 3, 4) for value in group_fold.values()
+    if (
+        not hires
+        and len(groups) >= MIN_GROUPS_FOR_VALIDATION
+        and not any(value in {2, 3, 4} for value in group_fold.values())
     ):
         candidates = sorted(
             (key for key, value in group_fold.items() if value == 1),
@@ -716,11 +716,9 @@ async def rasterize_labels(
     return out
 
 
-def _validate_frame(  # noqa: PLR0912 - validation is a flat list of required checks
-    frame: gpd.GeoDataFrame, cfg: RegionConfig
-) -> list[str]:
+def _validate_frame(frame: gpd.GeoDataFrame, cfg: RegionConfig) -> list[str]:
     errors: list[str] = []
-    if frame.crs is None:
+    if frame.crs is None:  # ty: ignore[redundant-condition-strict] - runtime CRS may be unset
         frame = frame.set_crs("EPSG:4326")
     frame = frame.to_crs("EPSG:4326")
 
@@ -737,8 +735,8 @@ def _validate_frame(  # noqa: PLR0912 - validation is a flat list of required ch
             f"too few features: {len(frame)} (minimum {MIN_FEATURES}; weak mode still needs labels)"
         )
 
-    ids = frame["feature_id"].astype(str)
-    duplicates = sorted(ids[ids.duplicated()].unique().tolist())
+    ids = cast("pd.Series", frame["feature_id"]).astype(str)
+    duplicates = sorted(cast("pd.Series", ids[ids.duplicated()]).unique().tolist())
     if duplicates:
         errors.append(f"duplicate feature ids: {duplicates[:5]}")
 
@@ -769,7 +767,7 @@ def _validate_frame(  # noqa: PLR0912 - validation is a flat list of required ch
 
         split = row.get("split")
         try:
-            split_int = int(split)
+            split_int = int(cast("int", split))
         except TypeError, ValueError:
             errors.append(f"{feature_id} has non-integer split {split!r}")
             continue
@@ -790,12 +788,12 @@ def _validate_frame(  # noqa: PLR0912 - validation is a flat list of required ch
         errors.append(f"fold 0 has {fold_counts.get(0, 0)} features (minimum {MIN_TEST_FEATURES})")
     if len(frame) >= MIN_FEATURES and fold_counts.get(1, 0) == 0:
         errors.append("validation fold 1 is empty")
-    if not any(fold in (2, 3, 4) for fold in fold_counts):
+    if not any(fold in {2, 3, 4} for fold in fold_counts):
         errors.append("no training fold (2-4) features")
 
     manual_count = sum(manual_types.values())
     if manual_count >= MIN_FEATURES:
-        dominant, count = max(manual_types.items(), key=lambda item: item[1])
+        dominant, count = max(manual_types.items(), key=operator.itemgetter(1))
         if count / manual_count > DOMINANT_CLASS_SHARE:
             errors.append(f"class balance: {dominant} is {count}/{manual_count} of features")
     return errors
@@ -807,7 +805,7 @@ def validate_labels(gpkg: Path, cfg: RegionConfig) -> list[str]:
         return [f"labels GeoPackage not found: {gpkg}"]
     if "features" not in _layer_names(gpkg):
         return [f"{gpkg} has no features layer"]
-    frame = gpd.read_file(gpkg, layer="features", engine="pyogrio")
+    frame = cast("gpd.GeoDataFrame", gpd.read_file(gpkg, layer="features", engine="pyogrio"))
     return _validate_frame(frame, cfg)
 
 
@@ -816,7 +814,7 @@ def read_splits(path: Path) -> dict[str, object]:
     if not path.exists():
         return {}
     parsed = json.loads(path.read_text(encoding="utf-8"))
-    return parsed if isinstance(parsed, dict) else {}
+    return {str(key): value for key, value in parsed.items()} if isinstance(parsed, dict) else {}
 
 
 # --------------------------------------------------------------------------
@@ -841,7 +839,7 @@ FREEZE_META_COLUMNS: tuple[str, ...] = (
 
 
 def _confidence(raw: str) -> Confidence:
-    return raw if raw in {"high", "medium", "low"} else "medium"
+    return cast("Confidence", raw) if raw in {"high", "medium", "low"} else "medium"
 
 
 def _features_from_frame(frame: gpd.GeoDataFrame) -> list[Feature]:
@@ -858,7 +856,7 @@ def _features_from_frame(frame: gpd.GeoDataFrame) -> list[Feature]:
                 annotator=_text(row.get("annotator")),
                 date=_text(row.get("date")),
                 notes=_text(row.get("notes")),
-                split=int(row.get("split", -1)),
+                split=int(cast("int", row.get("split", -1))),
                 sensitive=bool(row.get("sensitive", False)),
             )
         )
@@ -891,7 +889,7 @@ async def assign_gpkg_splits(gpkg: Path, cfg: RegionConfig, *, seed: int = 42) -
 
 
 def _projected_frame(frame: gpd.GeoDataFrame, cfg: RegionConfig) -> gpd.GeoDataFrame:
-    from .hires import metric_crs_for  # noqa: PLC0415 - avoids an import cycle
+    from earthmark.hires import metric_crs_for
 
     centroid = frame.geometry.union_all().centroid
     crs = metric_crs_for(cfg, float(centroid.x), float(centroid.y))
@@ -905,10 +903,14 @@ def cross_fold_isolation_errors(
     buffer_m: float = HIRES_FOLD_BUFFER_M,
 ) -> list[str]:
     """Reject features from different folds within ``buffer_m`` metres."""
-    if frame.crs is None:
+    if frame.crs is None:  # ty: ignore[redundant-condition-strict] - runtime CRS may be unset
         frame = frame.set_crs("EPSG:4326")
     frame = frame.to_crs("EPSG:4326")
-    splits = pd.to_numeric(frame["split"], errors="coerce").fillna(-1).astype(int)
+    splits = (
+        cast("pd.Series", pd.to_numeric(pd.Series(frame["split"]), errors="coerce"))
+        .fillna(-1)
+        .astype(int)
+    )
     keep = splits >= 0
     if keep.sum() < MIN_PAIRWISE_FEATURES:
         return []
@@ -943,11 +945,9 @@ def _role_errors(frame: gpd.GeoDataFrame, cfg: RegionConfig) -> list[str]:
         forced = forced_fold_for_point(cfg, float(point.y), float(point.x))
         if forced is None:
             continue
-        split = int(row.get("split", -1))
+        split = int(cast("int", row.get("split", -1)))
         if forced == -1 and split >= 0:
-            errors.append(
-                f"{row.get('feature_id')} is in an eval-only AOI but has split {split}"
-            )
+            errors.append(f"{row.get('feature_id')} is in an eval-only AOI but has split {split}")
         elif forced >= 0 and split != forced:
             errors.append(
                 f"{row.get('feature_id')} is in a role-forced AOI; "
@@ -960,7 +960,7 @@ TRAIN_TARGET_MIN = 100
 VAL_MIN = 15
 
 
-def validate_hires_labels(  # noqa: PLR0912 - flat label checklist
+def validate_hires_labels(
     gpkg: Path,
     cfg: RegionConfig,
     *,
@@ -968,11 +968,7 @@ def validate_hires_labels(  # noqa: PLR0912 - flat label checklist
     heldout_gpkg: Path | None = None,
 ) -> list[str]:
     """Strict hi-res checks: role folds, sample census, counts, 520 m isolation."""
-    from .hires import (  # noqa: PLC0415
-        HELDOUT_MIN_FEATURES,
-        HELDOUT_MIN_SITES,
-        SAMPLE_FEATURES,
-    )
+    from earthmark.hires import HELDOUT_MIN_FEATURES, HELDOUT_MIN_SITES, SAMPLE_FEATURES
 
     if not gpkg.exists():
         return [f"labels GeoPackage not found: {gpkg}"]
@@ -986,8 +982,8 @@ def validate_hires_labels(  # noqa: PLR0912 - flat label checklist
     missing = [column for column in FEATURE_COLUMNS if column not in frame.columns]
     if missing:
         return [f"features layer missing required column: {column}" for column in missing]
-    ids = frame["feature_id"].astype(str)
-    duplicates = sorted(ids[ids.duplicated()].unique().tolist())
+    ids = cast("pd.Series", frame["feature_id"]).astype(str)
+    duplicates = sorted(cast("pd.Series", ids[ids.duplicated()]).unique().tolist())
     if duplicates:
         errors.append(f"duplicate feature ids: {duplicates[:5]}")
     for _, row in frame.iterrows():
@@ -1000,14 +996,18 @@ def validate_hires_labels(  # noqa: PLR0912 - flat label checklist
             continue
         try:
             split = int(row.get("split"))
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             errors.append(f"{feature_id} has non-integer split {row.get('split')!r}")
             continue
         if split < -1 or split > MAX_FOLD:
             errors.append(f"{feature_id} has out-of-range split {split}")
     errors.extend(_role_errors(frame, cfg))
     errors.extend(cross_fold_isolation_errors(frame, cfg))
-    splits = pd.to_numeric(frame["split"], errors="coerce").fillna(-1).astype(int)
+    splits = (
+        cast("pd.Series", pd.to_numeric(pd.Series(frame["split"]), errors="coerce"))
+        .fillna(-1)
+        .astype(int)
+    )
     counts = {fold: int((splits == fold).sum()) for fold in range(FOLD_COUNT)}
     train_count = counts[2] + counts[3] + counts[4]
     sample_frame = frame[splits == 0]
@@ -1034,14 +1034,12 @@ def validate_hires_labels(  # noqa: PLR0912 - flat label checklist
             errors.append(
                 f"frozen sample has {len(sample)} features, expected {len(SAMPLE_FEATURES)}"
             )
-        if set(pd.to_numeric(sample["split"]).astype(int)) != {0}:
+        if set(cast("pd.Series", pd.to_numeric(pd.Series(sample["split"]))).astype(int)) != {0}:
             errors.append("frozen sample features are not all in fold 0")
     if heldout_gpkg is not None and heldout_gpkg.exists():
         heldout = gpd.read_file(heldout_gpkg, layer="features", engine="pyogrio")
         if len(heldout) < HELDOUT_MIN_FEATURES:
-            errors.append(
-                f"heldout has {len(heldout)} features, minimum {HELDOUT_MIN_FEATURES}"
-            )
+            errors.append(f"heldout has {len(heldout)} features, minimum {HELDOUT_MIN_FEATURES}")
         sites = heldout["site_id"].astype(str).nunique()
         if sites < HELDOUT_MIN_SITES:
             errors.append(f"heldout has {sites} sites, minimum {HELDOUT_MIN_SITES}")
@@ -1049,7 +1047,7 @@ def validate_hires_labels(  # noqa: PLR0912 - flat label checklist
 
 
 def _sha256_frame(frame: gpd.GeoDataFrame) -> str:
-    import hashlib  # noqa: PLC0415
+    import hashlib
 
     records = []
     for _, row in frame.sort_values("feature_id").iterrows():
@@ -1126,20 +1124,3 @@ def freeze_label_subset(
         **{key: value for key, value in metadata.items() if key != "sha256"},
     }
     return out_gpkg, payload
-
-
-def verify_frozen(path: Path) -> dict[str, object]:
-    """Verify a frozen label file's content hash and refuse silent edits."""
-    if not path.exists():
-        msg = f"frozen labels not found: {path}"
-        raise FileNotFoundError(msg)
-    frame = gpd.read_file(path, layer="features", engine="pyogrio")
-    if frame.crs is None:
-        frame = frame.set_crs("EPSG:4326")
-    frame = frame.to_crs("EPSG:4326")
-    digest = _sha256_frame(frame)
-    recorded = _text(frame["sha256"].iloc[0]) if "sha256" in frame.columns and len(frame) else ""
-    if recorded and recorded != digest:
-        msg = f"frozen labels were modified: {path}"
-        raise ValueError(msg)
-    return {"path": str(path), "features": len(frame), "sha256": digest}

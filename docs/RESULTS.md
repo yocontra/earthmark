@@ -167,7 +167,7 @@ The same candidates appear as the top findings. High model confidence is not evi
 - No L2/L3 verification: no analyst completed a packet, no public record was checked per candidate, and no tribal/SHPO consultation occurred.
 - No statewide candidate rate, throughput, or rank precision: statewide inference was not run.
 - No usable generalization: the general run is negative (AP 0.000, 0 TP, 5.25 FP/km²; 12.14 FP/km² on negative controls). Cross-state evaluation was not run.
-- No 0.5 m result: the path exists, the products do not.
+- No 0.5 m model result: 0.5 m terrain exists under `data_hires/lidar_hi/`, but no detector was trained or evaluated on it.
 - No calibrated probability: scores are ranking scores, not probabilities that a candidate is archaeological.
 
 ## 10. Verdict

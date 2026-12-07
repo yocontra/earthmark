@@ -95,7 +95,7 @@ That is the right default, but it is not a substitute for review. No analyst has
 
 ## 11. Scale claims are design targets, not results
 
-The code has a statewide coarse-to-fine path and region adapters for other states. The pilot trained on 47 weak labels from 4 AOIs and evaluated on 3; terrain now exists for 13 AOIs, but no statewide screen was run and no other state was screened. Statements about 50-state applicability describe the interface, not demonstrated accuracy.
+The code has a statewide coarse-to-fine path and 3DEP acquisition for other states. The pilot trained on 47 weak labels from 4 AOIs and evaluated on 3; terrain now exists for 13 AOIs, but no statewide screen was run and no other state was screened. Statements about 50-state applicability describe the interface, not demonstrated accuracy.
 
 ## 12. Generalization is negative
 

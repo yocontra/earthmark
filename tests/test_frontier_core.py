@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
 import importlib.util
+import json
 import sys
-from types import ModuleType
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pyarrow as pa
@@ -23,13 +22,18 @@ from earthmark.frontier.corpus import (
 from earthmark.frontier.localizer import build_localizer, polygons_from_mask
 from earthmark.frontier.views import derive_views
 from earthmark.frontier.world_model import world_model_smoke
+
+if TYPE_CHECKING:
+    from types import ModuleType
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_suggestions() -> ModuleType:
     path = ROOT / "scripts" / "labeling" / "suggestions.py"
     spec = importlib.util.spec_from_file_location("frontier_labeling_suggestions", path)
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
@@ -40,7 +44,7 @@ load_suggestions = _load_suggestions().load_suggestions
 
 
 def _row(index: int, *, label_path: str = "data/frontier/raw/public/mask.tif") -> dict[str, object]:
-    row: dict[str, object] = {name: "" for name in MANIFEST_COLUMNS}
+    row: dict[str, object] = dict.fromkeys(MANIFEST_COLUMNS, "")
     row.update(
         {
             "tile_id": f"tile_{index}",
@@ -68,7 +72,9 @@ def test_manifest_guard_rejects_human_paths(tmp_path: Path) -> None:
     assert report.ok
     assert report.train_rows == 1
     with pytest.raises(ValueError, match="human-derived"):
-        write_manifest([_row(2, label_path="data_hires/labels/human_labels/x.json")], tmp_path / "bad.parquet")
+        write_manifest(
+            [_row(2, label_path="data_hires/labels/human_labels/x.json")], tmp_path / "bad.parquet"
+        )
 
     table = pq.read_table(path)
     rows = table.to_pylist()
@@ -93,7 +99,8 @@ def test_derive_views_are_finite_and_metric() -> None:
     views = derive_views(dem, 0.5, fast=True)
     assert views.shape == (8, 64, 64)
     assert np.isfinite(views).all()
-    assert views.min() >= -0.001 and views.max() <= 1.001
+    assert views.min() >= -0.001
+    assert views.max() <= 1.001
 
 
 def test_world_model_fallback_residual() -> None:
@@ -122,7 +129,8 @@ def test_polygonization_metric_filter() -> None:
 
 def test_parse_json_rejects_text_and_bad_class() -> None:
     parsed = parse_json(
-        'Here: {"archaeological": true, "class": "enclosure", "confidence": 0.8, "evidence": "wall"}'
+        'Here: {"archaeological": true, "class": "enclosure", '
+        '"confidence": 0.8, "evidence": "wall"}'
     )
     assert parsed["archaeological"] is True
     assert parsed["class"] == "enclosure"

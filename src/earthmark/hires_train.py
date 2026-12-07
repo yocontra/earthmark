@@ -1,4 +1,4 @@
-# ruff: noqa: ASYNC240
+# ruff: file-ignore[blocking-path-method-in-async-function]
 """Hi-res training and threshold selection.
 
 Training is strict about folds: sample/held-out features never enter a train
@@ -14,33 +14,34 @@ import logging
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final, cast
 
 import geopandas as gpd
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 from shapely import wkt
-from shapely.geometry.base import BaseGeometry
 
-from .config import RegionConfig, TrainConfig
-from .hires import (
+from earthmark.hires import (
     Thresholds,
     aoi_area_km2,
     aoi_bbox,
     bbox_metrics,
     metric_crs_for,
-    read_thresholds,
     write_thresholds,
 )
-from .hires_eval import _checkpoints
-from .infer import predict_unet_aoi, read_stack, segment_components
-from .labels import _sha256_frame
-from .model import load_patch, load_unet, resolve_device
-from .train import train_all
+from earthmark.hires_eval import _checkpoints
+from earthmark.infer import predict_unet_aoi, read_stack, segment_components
+from earthmark.labels import _sha256_frame
+from earthmark.model import load_patch, load_unet, resolve_device
+from earthmark.train import train_all
+
+if TYPE_CHECKING:
+    from shapely.geometry.base import BaseGeometry
+
+    from earthmark.config import RegionConfig, TrainConfig
 
 LOGGER = logging.getLogger(__name__)
 
-PATCH_THRESHOLDS: Final[tuple[float, ...]] = tuple(round(0.20 + 0.05 * i, 2) for i in range(15))
 MASK_THRESHOLDS: Final[tuple[float, ...]] = tuple(round(0.20 + 0.05 * i, 2) for i in range(13))
 SCORE_THRESHOLDS: Final[tuple[float, ...]] = tuple(round(0.30 + 0.05 * i, 2) for i in range(13))
 DEFAULT_MASK: Final[float] = 0.5
@@ -55,7 +56,7 @@ class TrainGateError(RuntimeError):
 
 
 def _sha256_file(path: Path) -> str:
-    import hashlib  # noqa: PLC0415
+    import hashlib
 
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -101,7 +102,7 @@ async def train_hires(
     if report.unet_ckpt != unet_target:
         shutil.copy2(report.unet_ckpt, unet_target)
         shutil.rmtree(report.unet_ckpt.parent, ignore_errors=True)
-    thresholds = await select_thresholds(
+    thresholds = select_thresholds(
         cfg,
         run_dir,
         data_root=Path(cfg.data_root),
@@ -117,7 +118,10 @@ async def train_hires(
         if Path("configs/train_az_hires.yaml").exists()
         else "",
         "label_sha256": _sha256_frame(
-            gpd.read_file(labels_gpkg, layer="features", engine="pyogrio")
+            cast(
+                "gpd.GeoDataFrame",
+                gpd.read_file(labels_gpkg, layer="features", engine="pyogrio"),
+            )
         ),
         "seed": train_cfg.seed,
         "device": str(device or "auto"),
@@ -134,10 +138,10 @@ async def train_hires(
 
 
 def _git_sha() -> str:
-    import subprocess  # noqa: PLC0415
+    import subprocess  # ruff: ignore[suspicious-subprocess-import] -- reads the local git HEAD with a fixed argv
 
     result = subprocess.run(
-        ["git", "rev-parse", "HEAD"],  # noqa: S607
+        ["git", "rev-parse", "HEAD"],  # ruff: ignore[start-process-with-partial-path]
         capture_output=True,
         text=True,
         check=False,
@@ -179,7 +183,7 @@ def _mean_feature_iou(
     return float(np.mean([ious[row, col] for row, col in matched])), len(matched)
 
 
-async def select_thresholds(
+def select_thresholds(
     cfg: RegionConfig,
     run_dir: Path,
     *,
@@ -206,12 +210,14 @@ async def select_thresholds(
         return thresholds
     patch_ckpt, unet_ckpt = _checkpoints(run_dir)
     device_obj = resolve_device(device)
-    from .infer import _checkpoint_config  # noqa: PLC0415
+    from earthmark.infer import _checkpoint_config
 
     patch_config = _checkpoint_config(patch_ckpt).get("patch", {})
     unet_section = _checkpoint_config(unet_ckpt).get("unet", {})
-    unet_size = int(unet_section.get("size", 1024)) if isinstance(unet_section, dict) else 1024
-    from .infer import _checkpoint_channels  # noqa: PLC0415
+    unet_size = (
+        int(cast("int", unet_section.get("size", 1024))) if isinstance(unet_section, dict) else 1024
+    )
+    from earthmark.infer import _checkpoint_channels
 
     patch_encoder = (
         str(patch_config.get("encoder", "resnet18"))
@@ -313,7 +319,3 @@ async def select_thresholds(
     )
     write_thresholds(run_dir, frozen)
     return frozen
-
-
-def load_frozen_thresholds(run_dir: Path) -> Thresholds:
-    return read_thresholds(run_dir)

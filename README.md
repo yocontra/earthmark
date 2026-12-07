@@ -9,21 +9,22 @@ An experimental open LiDAR pipeline for ancestral earthworks in the US Southwest
 ## Current status
 
 There is no passing detector and no frontier release. The latest strict
-frontier evaluation is `runs/omni/v6/acceptance.json`: `passed: false`, with
-**4 of 12 gates passing**. `runs/omni/v5/acceptance.json` is also `false` at
-4/12. Thresholds are not lowered.
+frontier evaluation is `runs/omni/v21/acceptance.json`: `passed: false`, with
+**3 of 12 gates passing**. Thresholds are not lowered. The v6 result
+(`runs/omni/v6/acceptance.json`, 4/12) is historical.
 
-- **Passing gates:** Chactún AP `0.7785` / IoU `0.6164`; Micro-Jev external
-  ECE `0.0277` / Brier `0.0777`.
-- **Arizona:** 56 references `>=5 m²`, three-fold leave-crop-out recall
-  `0.0179`, precision `0.0083`, false-positive area `0.008 km²/km²`; the four
-  frozen samples are `0/4`. The Arizona v1 AI-bootstrap model is **not
-  production ready**.
-- **UK/Ireland:** unavailable in v6 and failing in v5. No suite-wide pass.
+- **Passing gates:** Arizona frozen samples `4/4` (mean box IoU `0.729`);
+  Micro-Jev external ECE `0.0277` / Brier `0.0777`.
+- **Arizona:** 54 evaluated references `>=5 m²` (of 100 total; 46 are `<5 m²`),
+  three-fold site-disjoint recall `0.0185`, precision proxy `0.0012`,
+  false-positive area `0.220 km²/km²`. The model is **not production ready**.
+- **Chactún:** AP and IoU are `null` in v21; the v6 values (`0.7785` / `0.6164`)
+  are historical.
+- **UK/Ireland:** unavailable in v21. No suite-wide pass.
 - **Blocked on labels:** only 7 crops are audit-verified for new annotation;
   29 are excluded, 15 are unverified/hold, and 9 have existing read-only
-  labels. `46/102` human polygons are `<5 m²`, so even perfect recall on every
-  `>=5 m²` reference caps recall at `0.549`, below the `0.60` gate. New
+  labels. `46/100` human polygons are `<5 m²`, so even perfect recall on every
+  `>=5 m²` reference caps recall at `0.54`, below the `0.60` gate. New
   enclosure-scale operator labels are required before any promotion.
 
 See [`docs/FRONTIER.md`](docs/FRONTIER.md) for the gate table and
@@ -36,7 +37,7 @@ status.
 A separate 0.5 m lidar structure-footprint track uses six-band terrain, filled
 manual polygons, AOI-first U-Net masks, and centre/corner/IoU/boundary gates.
 It remains experimental and does not change the status above. See
-[`docs/HIRES.md`](docs/HIRES.md) for its blockers: QL1 coverage at Cane Spring,
+[`docs/HIRES.md`](docs/HIRES.md) for its blockers: unresolved QL1 provenance at Cane Spring,
 missing manual polygons/held-out labels, and no field access.
 
 
@@ -176,17 +177,17 @@ The 16 generated packets are unverified candidates near Circlestone, not example
 
 ## Quickstart
 
-Requires Python 3.14+, [`uv`](https://docs.astral.sh/uv/), GDAL, and PDAL.
+Requires Python 3.15+, [`uv`](https://docs.astral.sh/uv/), GDAL, and PDAL.
 
 ```bash
 brew install pdal gdal
-uv sync --extra dev
+uv sync
 
 # Annotate only audit-verified crops.
 uv run python -m scripts.labeling.app --port 8765
 
 # Reproduce the current strict evaluation read-only.
-uv run earthmark frontier evaluate --run-id v6 --suites chactun,arizona,uk,ireland --strict
+uv run earthmark frontier evaluate --run-id v21 --suites chactun,arizona,uk,ireland --strict
 ```
 
 Open `http://127.0.0.1:8765/`. The labeler lists the 7 verified crops and the
@@ -198,6 +199,21 @@ busting, reset behavior, and the export warning.
 Do not bootstrap weak labels, build patches/chips, train, or infer on frozen
 sample crops as part of the current workflow. The legacy pilot commands are
 archived with the results above and do not represent the current state.
+
+## Development
+
+The toolchain targets Python 3.15: `ruff` 0.17 (all rules, preview) for lint and
+format, `ty` 1.2 with every rule at error severity, pytest/coverage, and
+pre-commit. `py.typed` is shipped, so the package is type-checkable downstream.
+
+```bash
+make lint   # ruff check
+make fmt    # ruff format
+make type   # ty check
+make check  # lint + type + format check
+make test
+uv run pre-commit install
+```
 
 ## Model and data
 

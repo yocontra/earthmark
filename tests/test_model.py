@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from typing import TYPE_CHECKING, cast, override
 
 import geopandas as gpd
 import numpy as np
@@ -27,6 +27,11 @@ from earthmark.model import (
 from earthmark.screen import ScreenError, screen_region
 from earthmark.train import TrainingDataError, train_all
 from earthmark.types import Candidate
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from numpy.typing import NDArray
 
 PATCH_EPOCHS = 1
 UNET_EPOCHS = 1
@@ -215,8 +220,11 @@ def test_extract_chip_pads_at_edges() -> None:
     stack = np.random.default_rng(4).random((3, 200, 200)).astype(np.float32)
     chip, top, left = extract_chip(stack, row=5, col=5, size=64)
     assert chip.shape == (3, 64, 64)
-    assert top == 0
-    assert left == 0
+    assert (top, left) == (-27, -27)
+    assert np.allclose(chip[:, 32, 32], stack[:, 5, 5])
+    chip, top, left = extract_chip(stack, row=195, col=195, size=64)
+    assert (top, left) == (163, 163)
+    assert np.allclose(chip[:, 32, 32], stack[:, 195, 195])
 
 
 async def test_train_all_smoke_writes_checkpoints_and_metrics(tmp_path: Path) -> None:
@@ -324,7 +332,7 @@ async def test_infer_aoi_writes_candidates_grid_and_overlay(tmp_path: Path) -> N
     assert stack_path.exists()
 
 
-async def test_candidate_round_trip(tmp_path: Path) -> None:
+def test_candidate_round_trip(tmp_path: Path) -> None:
     candidate = Candidate(
         candidate_id="roundtrip-00000",
         aoi="roundtrip",
@@ -423,8 +431,9 @@ class _TinyPatchModel(torch.nn.Module):
         super().__init__()
         self.linear = torch.nn.Linear(3 * PATCH_SIZE * PATCH_SIZE, 1)
 
+    @override
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.linear(x.flatten(1)).squeeze(1)
+        return cast("torch.Tensor", self.linear(x.flatten(1)).squeeze(1))
 
 
 class _FixedDataset(torch.utils.data.Dataset[tuple[torch.Tensor, torch.Tensor]]):
@@ -435,12 +444,13 @@ class _FixedDataset(torch.utils.data.Dataset[tuple[torch.Tensor, torch.Tensor]])
     def __len__(self) -> int:
         return SAMPLE_COUNT
 
+    @override
     def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
         return self.x[index], self.y[index]
 
 
 def test_patch_metrics_are_from_best_epoch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from earthmark import train as train_mod  # noqa: PLC0415 - monkeypatch target
+    from earthmark import train as train_mod
 
     cfg = TrainConfig(
         seed=3,
@@ -451,7 +461,9 @@ def test_patch_metrics_are_from_best_epoch(tmp_path: Path, monkeypatch: pytest.M
     eval_calls = {"count": 0}
     ap_calls = {"count": 0}
 
-    def fake_evaluate(model, loader, criterion, device):
+    def fake_evaluate(
+        model: object, loader: object, criterion: object, device: object
+    ) -> tuple[float, NDArray[np.float32], NDArray[np.float32]]:
         index = eval_calls["count"]
         eval_calls["count"] += 1
         return (
@@ -460,7 +472,7 @@ def test_patch_metrics_are_from_best_epoch(tmp_path: Path, monkeypatch: pytest.M
             np.asarray([1.0, 0.0], dtype=np.float32),
         )
 
-    def fake_average_precision(labels, probabilities):
+    def fake_average_precision(labels: object, probabilities: object) -> tuple[float, bool]:
         index = ap_calls["count"]
         ap_calls["count"] += 1
         return aps[index], True
@@ -469,7 +481,7 @@ def test_patch_metrics_are_from_best_epoch(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr(train_mod, "_evaluate_patch", fake_evaluate)
     monkeypatch.setattr(train_mod, "_average_precision", fake_average_precision)
     dataset = _FixedDataset()
-    metrics = train_mod._train_patch_model(  # noqa: SLF001
+    metrics = train_mod._train_patch_model(
         cfg,
         dataset,
         dataset,
@@ -477,7 +489,7 @@ def test_patch_metrics_are_from_best_epoch(tmp_path: Path, monkeypatch: pytest.M
         device=torch.device("cpu"),
         pretrained=False,
     )
-    assert metrics["best_epoch"] == 1.0
+    assert metrics["best_epoch"] == 1.0  # ruff: ignore[float-equality-comparison] -- exact epoch index
     assert metrics["val_ap"] == pytest.approx(0.9)
     assert metrics["val_loss"] == pytest.approx(0.2)
     stored = json.loads((tmp_path / "metrics.json").read_text(encoding="utf-8"))
@@ -486,7 +498,7 @@ def test_patch_metrics_are_from_best_epoch(tmp_path: Path, monkeypatch: pytest.M
 
 
 def test_overlay_heatmap_uses_patch_lattice_not_full_stretch() -> None:
-    from earthmark.infer import _resample_heatmap  # noqa: PLC0415 - lattice helper
+    from earthmark.infer import _resample_heatmap  # ruff: ignore[import-private-name] -- testing the private resampler
 
     extent = 300
     size = 112

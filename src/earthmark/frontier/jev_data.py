@@ -2,24 +2,18 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from .config import TYPE_NAMES
-from .corpus import read_manifest, verify_no_human
-from .micro_jev import FEATURES, STEPS, FeatureSpec
+from earthmark.frontier.config import TYPE_NAMES
+from earthmark.frontier.corpus import verify_no_human
+from earthmark.frontier.micro_jev import FEATURES, STEPS, FeatureSpec
 
-FEATURE_GROUPS: tuple[tuple[str, int], ...] = (
-    ("geometry", 16),
-    ("localizer", 16),
-    ("world_model", 16),
-    ("retrieval", 8),
-    ("teacher", 8),
-)
+if TYPE_CHECKING:
+    from pathlib import Path
+
 TYPE_INDEX = {name: index for index, name in enumerate(TYPE_NAMES)}
 
 
@@ -152,10 +146,16 @@ def synthetic_evidence(seed: int, label: int | None = None) -> dict[str, Any]:
     roll = rng.random()
     if roll < 0.70:
         category = "positive"
-        primitive = str(rng.choice(["ring", "compound", "room_block", "mound", "linear", "hydrology"]))
+        primitive = str(
+            rng.choice(["ring", "compound", "room_block", "mound", "linear", "hydrology"])
+        )
     elif roll < 0.90:
         category = "hard_negative"
-        primitive = str(rng.choice(["pad", "road", "parking", "tank", "quarry", "lava", "tree_throw", "pipeline"]))
+        primitive = str(
+            rng.choice(
+                ["pad", "road", "parking", "tank", "quarry", "lava", "tree_throw", "pipeline"]
+            )
+        )
     else:
         category = "empty"
         primitive = "none"
@@ -163,7 +163,6 @@ def synthetic_evidence(seed: int, label: int | None = None) -> dict[str, Any]:
         label = 0 if category == "empty" else 1
     positive = category == "positive"
     hard_negative = category == "hard_negative"
-    empty = category == "empty"
     if label == 1 and positive:
         arch, modern, natural = 1.0, 0.0, 0.0
         type_name = primitive if primitive in TYPE_INDEX else "enclosure"
@@ -189,7 +188,9 @@ def synthetic_evidence(seed: int, label: int | None = None) -> dict[str, Any]:
         "solidity": float(rng.uniform(0.4, 0.98)),
         "aspect": float(rng.uniform(1.0, 5.0)),
         "compactness": float(rng.uniform(0.3, 0.95)),
-        "boundary_gradient": float(rng.uniform(0.3, 0.95)) if positive else float(rng.uniform(0.0, 0.4)),
+        "boundary_gradient": float(rng.uniform(0.3, 0.95))
+        if positive
+        else float(rng.uniform(0.0, 0.4)),
         "contrast": strength + float(rng.normal(0, 0.08)),
         "scale_m": float(rng.uniform(10, 250)),
         "rank": float(rng.integers(0, 30)),
@@ -302,10 +303,10 @@ def build_jev_dataset(
             raise RuntimeError(msg)
     data = build_synthetic_jevs(count, seed=seed)
     run_dir.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(run_dir / "jev_dataset.npz", **data)
+    np.savez_compressed(run_dir / "jev_dataset.npz", **data, allow_pickle=False)
     FeatureSpec.default().save(run_dir / "jev_feature_spec.json")
     summary = {
-        "rows": int(len(data["sequence"])),
+        "rows": len(data["sequence"]),
         "shape": list(data["sequence"].shape),
         "positives": int((data["arch"] > 0.5).sum()),
         "modern": int((data["modern"] > 0.5).sum()),
@@ -326,7 +327,7 @@ def load_jev_dataset(path: Path) -> dict[str, np.ndarray]:
 
 def site_split(sites: np.ndarray, *, seed: int = 42) -> np.ndarray:
     """Return family/site-disjoint split labels train/cal/val/test."""
-    unique = sorted(set(str(site) for site in sites))
+    unique = sorted({str(site) for site in sites})
     rng = np.random.default_rng(seed)
     rng.shuffle(unique)
     mapping: dict[str, int] = {}
@@ -340,48 +341,3 @@ def site_split(sites: np.ndarray, *, seed: int = 42) -> np.ndarray:
                 0 if fraction < 0.70 else 1 if fraction < 0.82 else 2 if fraction < 0.92 else 3
             )
     return np.asarray([mapping[str(site)] for site in sites], dtype=np.int8)
-
-
-def site_hash(site: str, salt: str = "") -> str:
-    return hashlib.sha256((salt + site).encode()).hexdigest()[:16]
-
-
-def merge_jev_datasets(paths: list[Path], out: Path) -> dict[str, Any]:
-    """Merge synthetic and real-feature evidence without changing labels.
-
-    Site prefixes are made unique so a site-disjoint split remains meaningful.
-    """
-    parts = [load_jev_dataset(path) for path in paths]
-    keys = (
-        "sequence",
-        "arch",
-        "modern",
-        "natural",
-        "type",
-        "boundary",
-        "uncertainty",
-        "teacher_arch",
-        "teacher_modern",
-        "teacher_natural",
-    )
-    merged: dict[str, np.ndarray] = {}
-    for key in keys:
-        merged[key] = np.concatenate([part[key] for part in parts], axis=0)
-    merged["site"] = np.concatenate(
-        [
-            np.asarray([f"{path.stem}_{site}" for site in part["site"]])
-            for path, part in zip(paths, parts, strict=True)
-        ]
-    )
-    out.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(out, **merged)
-    summary = {
-        "rows": int(len(merged["sequence"])),
-        "positives": int((merged["arch"] > 0.5).sum()),
-        "sources": [str(path) for path in paths],
-        "path": str(out),
-    }
-    (out.with_suffix(".json")).write_text(
-        json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
-    return summary

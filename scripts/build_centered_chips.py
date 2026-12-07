@@ -12,31 +12,31 @@ import pandas as pd
 from affine import Affine
 from shapely.geometry import Point
 
-from earthmark.chips import _open_stack
+from earthmark.chips import _open_stack  # ruff: ignore[import-private-name] - internal script reusing private helper
 from earthmark.geo import bbox_around
 from earthmark.hires import AZIMUTHS
 from earthmark.hires_chips import (
     CHIP_INDEX_COLUMNS,
-    _append_chip,
-    _crop,
-    _polygon_mask,
-    _project,
-    _resize_float,
-    _resize_mask,
-    _valid_mask,
-    _window_polygon,
+    HiResLabel,
+    _append_chip,  # ruff: ignore[import-private-name] - internal script reusing private chip helpers
+    _crop,  # ruff: ignore[import-private-name] - internal script reusing private chip helpers
+    _polygon_mask,  # ruff: ignore[import-private-name] - internal script reusing private chip helpers
+    _project,  # ruff: ignore[import-private-name] - internal script reusing private chip helpers
+    _resize_float,  # ruff: ignore[import-private-name] - internal script reusing private chip helpers
+    _resize_mask,  # ruff: ignore[import-private-name] - internal script reusing private chip helpers
+    _valid_mask,  # ruff: ignore[import-private-name] - internal script reusing private chip helpers
+    _window_polygon,  # ruff: ignore[import-private-name] - internal script reusing private chip helpers
     read_polygon_labels,
 )
 
 SIZE = 512
 POSITIVES = 6
 NEGATIVES = 6
-JITTER_M = 40.0
 NEGATIVE_CLEARANCE_M = 20.0
 MAX_NODATA_FRACTION = 0.05
 
 
-def main() -> int:  # noqa: PLR0912 - flat builder
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--labels", type=Path, default=Path("data_hires/labels/codex_all.gpkg"))
     parser.add_argument("--out", type=Path, default=Path("data_hires/chips_centered"))
@@ -45,12 +45,12 @@ def main() -> int:  # noqa: PLR0912 - flat builder
     parser.add_argument("--positives", type=int, default=POSITIVES)
     parser.add_argument("--negatives", type=int, default=NEGATIVES)
     args = parser.parse_args()
-    from earthmark.config import load_region  # noqa: PLC0415
+    from earthmark.config import load_region
 
     cfg = __import__("asyncio").run(load_region(args.region))
     labels = read_polygon_labels(args.labels)
     rng = np.random.default_rng(42)
-    by_aoi: dict[str, list] = {}
+    by_aoi: dict[str, list[HiResLabel]] = {}
     for label in labels:
         if label.split < 0:
             continue

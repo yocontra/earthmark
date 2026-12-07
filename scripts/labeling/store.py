@@ -91,7 +91,6 @@ def _fsync_file(path: Path) -> None:
 
 def _atomic_json_write(path: Path, payload: Json) -> None:
     """Write JSON via a same-directory temp file, fsync, and ``Path.replace``."""
-
     path.parent.mkdir(parents=True, exist_ok=True)
     data = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
@@ -120,13 +119,32 @@ def _asset_version(path: Path | None) -> int:
     writes inside the same wall-clock second, so the browser cannot keep a
     stale satellite or lidar tile.
     """
-
     if path is None:
         return 0
     try:
         return int(path.stat().st_mtime_ns)
     except OSError:
         return 0
+
+
+def _coerce_float(value: object, *, error: str) -> float:
+    """Convert a JSON scalar to ``float`` or raise ``InvalidGeometryError``."""
+    if not isinstance(value, (int, float, str)):
+        raise InvalidGeometryError(error)
+    try:
+        return float(value)
+    except ValueError as exc:
+        raise InvalidGeometryError(error) from exc
+
+
+def _float_or_zero(value: object) -> float:
+    """Return ``value`` as a float, falling back to ``0.0`` for unusable input."""
+    if isinstance(value, (int, float, str)):
+        try:
+            return float(value)
+        except ValueError:
+            return 0.0
+    return 0.0
 
 
 def _coerce_points(raw: object, *, label: str) -> list[list[float]]:
@@ -141,12 +159,8 @@ def _coerce_points(raw: object, *, label: str) -> list[list[float]]:
         if len(point) < MIN_POINT_COMPONENTS:
             message = f"{label} point must contain x and y"
             raise InvalidGeometryError(message)
-        try:
-            x = float(point[0])
-            y = float(point[1])
-        except (TypeError, ValueError) as exc:
-            message = f"{label} coordinates must be numbers"
-            raise InvalidGeometryError(message) from exc
+        x = _coerce_float(point[0], error=f"{label} coordinates must be numbers")
+        y = _coerce_float(point[1], error=f"{label} coordinates must be numbers")
         if not (math.isfinite(x) and math.isfinite(y)):
             message = f"{label} coordinates must be finite"
             raise InvalidGeometryError(message)
@@ -166,7 +180,9 @@ def _coerce_points(raw: object, *, label: str) -> list[list[float]]:
 def _polygon(points: Sequence[Sequence[float]]) -> Polygon:
     shape = Polygon(points)
     if not shape.is_valid:
-        shape = shape.buffer(0)
+        repaired = shape.buffer(0)
+        if isinstance(repaired, Polygon):
+            shape = repaired
     return shape
 
 
@@ -178,7 +194,6 @@ def dedupe_polygons(polygons: list[list[list[float]]]) -> list[list[list[float]]
     ``DEDUPE_CONTAIN_AREA_RATIO``; near-identical centroids and strongly
     overlapping shapes are treated as the same feature.
     """
-
     kept: list[list[list[float]]] = []
     seen: list[Polygon] = []
     for pixels in polygons:
@@ -278,16 +293,8 @@ def _clean_suggestions(raw: object, *, crop: str) -> list[Json]:
         minimum = MIN_LINE_POINTS if kind == "line" else MIN_POLYGON_POINTS
         if len(points) < minimum:
             continue
-        score = item.get("score", 0.0)
-        area = item.get("area_px", 0.0)
-        try:
-            score_value = float(score) if score is not None else 0.0
-        except TypeError, ValueError:
-            score_value = 0.0
-        try:
-            area_value = float(area) if area is not None else 0.0
-        except TypeError, ValueError:
-            area_value = 0.0
+        score_value = _float_or_zero(item.get("score", 0.0))
+        area_value = _float_or_zero(item.get("area_px", 0.0))
         cleaned.append(
             {
                 "id": item.get("id", index),
@@ -304,9 +311,8 @@ def _clean_suggestions(raw: object, *, crop: str) -> list[Json]:
 
 def _load_suggestions(crop: str, meta: dict[str, Any], root: Path) -> list[dict[str, Any]]:
     """Load proposals from the sibling suggestions module when it exists."""
-
     try:
-        from .suggestions import load_suggestions  # noqa: PLC0415
+        from .suggestions import load_suggestions
     except ImportError:
         return []
     return load_suggestions(crop, meta, root)
@@ -415,7 +421,8 @@ class LabelStore:
         # annotation extent and labels would visibly shift between views.
         return None
 
-    def _lidar_label(self, crop: str, lidar_path: Path | None) -> str:
+    @staticmethod
+    def _lidar_label(crop: str, lidar_path: Path | None) -> str:
         if lidar_path is None:
             return ""
         if lidar_path.parent.name == crop:
@@ -538,14 +545,8 @@ class LabelStore:
         suppressed_ai = _suppressed(body.get("suppressed_ai"))
         path = self._human_path(crop)
         with self._lock(crop):
-            if (
-                not polygons
-                and not lines
-                and not reviewed
-                and not suppress_ai
-                and not suppressed_ai
-                and not notes_text
-            ):
+            has_content = any((polygons, lines, reviewed, suppress_ai, suppressed_ai, notes_text))
+            if not has_content:
                 _atomic_unlink(path)
                 return {"saved": 0, "lines": 0, "reviewed": False}
             payload: Json = {
@@ -677,7 +678,7 @@ class LabelStore:
 
     @staticmethod
     def _split_for(role: str) -> int:
-        if role in {"sample", "train"}:
+        if role == "train":
             return 2
         if role == "validation":
             return 1
@@ -819,7 +820,6 @@ class LabelStore:
         The labeler must never write ``human.geojson`` (frozen evaluation
         reference data); this payload is streamed to the browser instead.
         """
-
         features: list[Json] = []
         for row in self._export_rows():
             properties = {key: value for key, value in row.items() if key != "geometry"}
@@ -833,8 +833,8 @@ class LabelStore:
         return {"type": "FeatureCollection", "features": features}
 
     def export(self) -> Json:
-        import geopandas as gpd  # noqa: PLC0415
-        from scripts.freeze_reference_data import assert_safe_export  # noqa: PLC0415
+        import geopandas as gpd
+        from scripts.freeze_reference_data import assert_safe_export
 
         with self._export_lock:
             target = assert_safe_export(self.gpkg_path, root=self.root)

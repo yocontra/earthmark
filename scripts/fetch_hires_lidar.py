@@ -1,5 +1,5 @@
-# ruff: noqa: ARG001, C420, E501, EM101, EM102, F401, F841, FBT001, PERF401, PLC0415, PLR0912, PLR0917, PLR2004, RUF046, RUF059, S310, S603, S607, TRY301
 #!/usr/bin/env python3
+# ruff: file-ignore[unused-function-argument, unnecessary-dict-comprehension-for-iterable, line-too-long, raw-string-in-exception, f-string-in-exception, unused-import, unused-variable, boolean-type-hint-positional-argument, manual-list-comprehension, unnecessary-cast-to-int, unused-unpacked-variable, suspicious-url-open-usage, subprocess-without-shell-equals-true, start-process-with-partial-path, raise-within-try]
 """Acquire USGS 3DEP lidar point clouds and build native-resolution terrain.
 
 Unlike ``make_lidar_crops.py`` (which renders a resampled 1 m 3DEP DEM through
@@ -41,7 +41,7 @@ import json
 import math
 import os
 import shutil
-import subprocess
+import subprocess  # ruff: ignore[suspicious-subprocess-import] -- PDAL is invoked as an external CLI
 import sys
 import tempfile
 import time
@@ -52,6 +52,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 import rasterio
@@ -59,6 +60,8 @@ from affine import Affine
 from PIL import Image
 from pyproj import Transformer
 from scipy import ndimage
+
+type JsonDict = dict[str, Any]
 
 ROOT = Path(__file__).resolve().parents[1]
 CROPS_DIR = ROOT / "data_hires" / "annotation_crops"
@@ -77,7 +80,6 @@ PRIORITY_CROPS = (
 )
 
 METRIC_CRS = "EPSG:26912"  # matches data_hires/derived and the existing lidar crops
-UTM_ZONE = 12
 BUFFER_M = 100.0
 MEASUREMENT_RES_M = 0.5
 PREVIEW_RES_M = 0.25
@@ -114,9 +116,9 @@ def now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def read_json(path: Path, default: object = None) -> object:
+def read_json(path: Path, default: JsonDict | None = None) -> JsonDict:
     if not path.exists():
-        return default
+        return default or {}
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -127,7 +129,7 @@ def write_json(path: Path, obj: object) -> None:
     tmp.replace(path)
 
 
-def http_json(url: str, retries: int = 4, timeout: int = 90) -> dict:
+def http_json(url: str, retries: int = 4, timeout: int = 90) -> JsonDict:
     last: Exception | None = None
     for attempt in range(retries):
         try:
@@ -154,7 +156,7 @@ def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
 @dataclass
 class Crop:
     name: str
-    meta: dict
+    meta: JsonDict
     west: float
     south: float
     east: float
@@ -204,7 +206,9 @@ def utm_transformer() -> Transformer:
     return Transformer.from_crs("EPSG:4326", METRIC_CRS, always_xy=True)
 
 
-def project_extent(bounds_deg: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+def project_extent(
+    bounds_deg: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
     tr = utm_transformer()
     west, south, east, north = bounds_deg
     xs, ys = [], []
@@ -215,7 +219,9 @@ def project_extent(bounds_deg: tuple[float, float, float, float]) -> tuple[float
     return (min(xs), min(ys), max(xs), max(ys))
 
 
-def snap_bounds(bounds: tuple[float, float, float, float], res: float) -> tuple[float, float, int, int]:
+def snap_bounds(
+    bounds: tuple[float, float, float, float], res: float
+) -> tuple[float, float, int, int]:
     xmin, ymin, xmax, ymax = bounds
     sx = math.floor(xmin / res) * res
     sy = math.floor(ymin / res) * res
@@ -227,7 +233,7 @@ def snap_bounds(bounds: tuple[float, float, float, float], res: float) -> tuple[
 # -------------------------------------------------------------------- inventory
 
 
-def layer8_projects(bounds_deg: tuple[float, float, float, float]) -> tuple[list[dict], str]:
+def layer8_projects(bounds_deg: tuple[float, float, float, float]) -> tuple[list[JsonDict], str]:
     west, south, east, north = bounds_deg
     query = urllib.parse.urlencode(
         {
@@ -256,7 +262,7 @@ def layer8_projects(bounds_deg: tuple[float, float, float, float]) -> tuple[list
     return projects, url
 
 
-def tnm_tiles(bounds_deg: tuple[float, float, float, float]) -> tuple[list[dict], str]:
+def tnm_tiles(bounds_deg: tuple[float, float, float, float]) -> tuple[list[JsonDict], str]:
     bbox = ",".join(f"{value:.7f}" for value in bounds_deg)
     query = urllib.parse.urlencode(
         {
@@ -272,15 +278,15 @@ def tnm_tiles(bounds_deg: tuple[float, float, float, float]) -> tuple[list[dict]
     return payload.get("items", []), url
 
 
-def item_project(item: dict) -> str:
-    url = item.get("downloadURL") or ""
+def item_project(item: JsonDict) -> str:
+    url = str(item.get("downloadURL") or "")
     parts = url.split("/Projects/")
     if len(parts) == 2:
         return parts[1].split("/")[0]
     return ""
 
 
-def selected_project(projects: list[dict], tiles: list[dict]) -> dict | None:
+def selected_project(projects: list[JsonDict], tiles: list[JsonDict]) -> JsonDict | None:
     available = {item_project(item) for item in tiles}
     ranked = sorted(
         (p for p in projects if p.get("project") in available),
@@ -293,7 +299,7 @@ def selected_project(projects: list[dict], tiles: list[dict]) -> dict | None:
 
 
 def tile_union_covers(
-    tiles: list[dict], bounds_deg: tuple[float, float, float, float], samples: int = 15
+    tiles: list[JsonDict], bounds_deg: tuple[float, float, float, float], samples: int = 15
 ) -> tuple[float, list[list[float]]]:
     """Fraction of a grid of points inside at least one tile bbox."""
     west, south, east, north = bounds_deg
@@ -320,7 +326,7 @@ def tile_union_covers(
     return (hits / total if total else 0.0), missing
 
 
-def probe_ept(project: dict) -> dict | None:
+def probe_ept(project: JsonDict) -> JsonDict | None:
     """Look for the project in the USGS 3DEP AWS Open Data EPT mirror.
 
     ``rockyweb`` rate-limits bulk tile downloads (HTTP 429); the EPT mirror
@@ -348,14 +354,14 @@ def probe_ept(project: dict) -> dict | None:
                 "span": payload.get("span"),
                 "bounds": payload.get("bounds"),
             }
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+        except urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError:
             continue
     return None
 
 
-def cmd_inventory(crops: list[Crop], force: bool) -> dict:
+def cmd_inventory(crops: list[Crop], force: bool) -> JsonDict:
     path = AUDIT_DIR / "inventory.json"
-    inventory: dict = read_json(path, {}) or {}
+    inventory: JsonDict = read_json(path, {}) or {}
     for crop in crops:
         if crop.name in inventory and not force:
             print(f"inventory: {crop.name} cached")
@@ -366,19 +372,23 @@ def cmd_inventory(crops: list[Crop], force: bool) -> dict:
         for item in tiles:
             item["project"] = item_project(item)
         chosen = selected_project(projects, tiles)
-        selected_tiles = [item for item in tiles if item.get("project") == chosen["project"]] if chosen else []
+        selected_tiles = (
+            [item for item in tiles if item.get("project") == chosen["project"]]
+            if chosen is not None
+            else []
+        )
         coverage, missing = tile_union_covers(selected_tiles, buffered)
         bytes_total = sum(int(item.get("sizeInBytes") or 0) for item in selected_tiles)
-        ept = probe_ept(chosen) if chosen else None
+        ept = probe_ept(chosen) if chosen is not None else None
         if not projects and not tiles:
             status = "no_lpc_coverage"
-        elif not chosen:
+        elif chosen is None:
             status = "projects_without_laz_tiles"
         elif "1" not in str(chosen.get("ql", "")) and "2" in str(chosen.get("ql", "")):
             status = "ql2_only"
         else:
             status = "ql1"
-        if chosen and coverage < 0.999:
+        if chosen is not None and coverage < 0.999:
             status += "_partial_tile_coverage"
         inventory[crop.name] = {
             "aoi": crop.name,
@@ -422,7 +432,7 @@ def cmd_inventory(crops: list[Crop], force: bool) -> dict:
             "selected_bytes": bytes_total,
             "workunit": (chosen or {}).get("workunit"),
             "ept": ept,
-            "access": "ept" if ept else ("laz_tiles" if selected_tiles else "none"),
+            "access": "ept" if ept is not None else ("laz_tiles" if selected_tiles else "none"),
             "queries": {"quality_level_index": ql_url, "tnm_products": tnm_url},
             "queried_at": now(),
         }
@@ -440,12 +450,12 @@ def _epoch_ms(value: object) -> str:
     if not value:
         return ""
     try:
-        return datetime.fromtimestamp(int(value) / 1000.0, tz=UTC).strftime("%Y-%m-%d")
-    except (TypeError, ValueError, OSError):
+        return datetime.fromtimestamp(int(value) / 1000.0, tz=UTC).strftime("%Y-%m-%d")  # ty: ignore[invalid-argument-type] -- JSON epoch may be int or numeric string
+    except TypeError, ValueError, OSError:
         return ""
 
 
-def _write_inventory_csv(inventory: dict) -> None:
+def _write_inventory_csv(inventory: JsonDict) -> None:
     path = AUDIT_DIR / "inventory.csv"
     path.parent.mkdir(parents=True, exist_ok=True)
     fields = [
@@ -507,7 +517,7 @@ def _dir_bytes(path: Path) -> int:
     return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
 
 
-def _download(url: str, dest: Path, expected: int | None, retries: int = 6) -> dict:
+def _download(url: str, dest: Path, expected: int | None, retries: int = 6) -> JsonDict:
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")
     if dest.exists() and (expected is None or dest.stat().st_size == expected):
@@ -555,7 +565,7 @@ def transform_extent(
     return (min(xs), min(ys), max(xs), max(ys))
 
 
-def _fetch_ept_subset(crop: Crop, entry: dict, dest: Path) -> dict:
+def _fetch_ept_subset(crop: Crop, entry: JsonDict, dest: Path) -> JsonDict:
     """Materialise the AOI+100 m point subset from the 3DEP EPT mirror."""
     ept = entry["ept"]
     x0, y0, x1, y1 = transform_extent(crop.buffered_deg, "EPSG:3857")
@@ -599,15 +609,17 @@ def _fetch_ept_subset(crop: Crop, entry: dict, dest: Path) -> dict:
     }
 
 
-def cmd_fetch(crops: list[Crop], force: bool, keep_raw: bool, workers: int = 1) -> dict:
-    inventory: dict = read_json(AUDIT_DIR / "inventory.json", {}) or {}
+def cmd_fetch(crops: list[Crop], force: bool, keep_raw: bool, workers: int = 1) -> JsonDict:
+    inventory: JsonDict = read_json(AUDIT_DIR / "inventory.json", {}) or {}
     manifest_path = AUDIT_DIR / "manifest.json"
-    manifest: dict = read_json(manifest_path, {"tiles": {}, "resources": {}, "updated_at": None}) or {}
+    manifest: JsonDict = (
+        read_json(manifest_path, {"tiles": {}, "resources": {}, "updated_at": None}) or {}
+    )
     manifest.setdefault("tiles", {})
     manifest.setdefault("resources", {})
     manifest.setdefault("updated_at", None)
     raw_index_path = AUDIT_DIR / "raw_index.json"
-    raw_index: dict = read_json(raw_index_path, {}) or {}
+    raw_index: JsonDict = read_json(raw_index_path, {}) or {}
 
     planned = 0
     for crop in crops:
@@ -684,8 +696,8 @@ def cmd_fetch(crops: list[Crop], force: bool, keep_raw: bool, workers: int = 1) 
         )
 
     # Gather LAZ tile work across all requested crops, then download concurrently.
-    tile_specs: dict[str, list[dict]] = {}
-    tasks: list[dict] = []
+    tile_specs: dict[str, list[JsonDict]] = {}
+    tasks: list[JsonDict] = []
     for crop in crops:
         entry = inventory[crop.name]
         if entry.get("ept"):
@@ -698,7 +710,7 @@ def cmd_fetch(crops: list[Crop], force: bool, keep_raw: bool, workers: int = 1) 
         for tile in entry.get("tiles", []):
             key = tile["filename"]
             expected = int(tile.get("size_bytes") or 0) or None
-            if expected and expected > MAX_TILE_BYTES:
+            if expected is not None and expected > MAX_TILE_BYTES:
                 raise SystemExit(f"refusing oversized tile {key}: {expected} bytes")
             dest = RAW_DIR / project / key
             spec = {
@@ -732,7 +744,8 @@ def cmd_fetch(crops: list[Crop], force: bool, keep_raw: bool, workers: int = 1) 
 
     if tasks:
         print(f"fetch: downloading {len(tasks)} tiles, {workers} connection(s)")
-        def _download_spec(spec: dict) -> tuple[dict, dict]:
+
+        def _download_spec(spec: JsonDict) -> tuple[JsonDict, JsonDict]:
             return spec, _download(spec["tile"]["url"], spec["dest"], spec["expected"])
 
         failures: list[str] = []
@@ -741,7 +754,7 @@ def cmd_fetch(crops: list[Crop], force: bool, keep_raw: bool, workers: int = 1) 
             for future in as_completed(futures):
                 try:
                     spec, result = future.result()
-                except Exception as exc:  # noqa: BLE001 - one tile must not kill the run
+                except Exception as exc:  # ruff: ignore[blind-except] - one tile must not kill the run
                     failures.append(str(exc))
                     print(f"fetch: tile failed: {exc}")
                     continue
@@ -770,6 +783,7 @@ def cmd_fetch(crops: list[Crop], force: bool, keep_raw: bool, workers: int = 1) 
             print(f"fetch: {crop_name} incomplete; re-run fetch to finish")
             continue
         files = []
+        spec: JsonDict = {}
         for spec in specs:
             key = spec["tile"]["filename"]
             record = manifest["tiles"].get(key, {})
@@ -832,12 +846,12 @@ def cmd_fetch(crops: list[Crop], force: bool, keep_raw: bool, workers: int = 1) 
 # ---------------------------------------------------------------------- terrain
 
 
-def _pdal_json(pipeline: list[dict]) -> str:
+def _pdal_json(pipeline: list[JsonDict]) -> str:
     return json.dumps({"pipeline": pipeline}, indent=1)
 
 
-def _run_pdal(pipeline: list[dict], metadata_out: Path) -> dict:
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
+def _run_pdal(pipeline: list[JsonDict], metadata_out: Path) -> JsonDict:
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".json", delete=False) as handle:
         handle.write(_pdal_json(pipeline))
         pipeline_path = Path(handle.name)
     try:
@@ -862,9 +876,7 @@ def _count_pass(path: Path, bounds: str | None, klass: int | None) -> int:
             {"type": "filters.crop", "bounds": bounds},
         ]
     if klass is not None:
-        pipeline.append(
-            {"type": "filters.range", "limits": f"Classification[{klass}:{klass}]"}
-        )
+        pipeline.append({"type": "filters.range", "limits": f"Classification[{klass}:{klass}]"})
     pipeline += [
         {"type": "filters.stats", "dimensions": "Classification"},
         {"type": "writers.null"},
@@ -882,9 +894,7 @@ def _count_pass(path: Path, bounds: str | None, klass: int | None) -> int:
     return 0
 
 
-def point_class_counts(
-    paths: list[Path], bounds: str | None = None
-) -> tuple[dict[str, int], int]:
+def point_class_counts(paths: list[Path], bounds: str | None = None) -> tuple[dict[str, int], int]:
     """Ground class counts for the AOI (crop bounds), plus aggregated remainder."""
     per_class = {klass: 0 for klass in (2, 8, 20)}
     total = 0
@@ -899,25 +909,21 @@ def point_class_counts(
     return counts, total
 
 
-def _fnone(value: object) -> float | None:
-    try:
-        out = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
-    return out if math.isfinite(out) else None
-
-
-def cmd_terrain(crops: list[Crop], force: bool, ground_classes: str) -> dict:
-    inventory: dict = read_json(AUDIT_DIR / "inventory.json", {}) or {}
+def cmd_terrain(crops: list[Crop], force: bool, ground_classes: str) -> JsonDict:
+    inventory: JsonDict = read_json(AUDIT_DIR / "inventory.json", {}) or {}
     qa_path = AUDIT_DIR / "terrain.json"
-    qa_all: dict = read_json(qa_path, {}) or {}
-    raw_index: dict = read_json(AUDIT_DIR / "raw_index.json", {}) or {}
+    qa_all: JsonDict = read_json(qa_path, {}) or {}
+    raw_index: JsonDict = read_json(AUDIT_DIR / "raw_index.json", {}) or {}
     for crop in crops:
         entry = inventory.get(crop.name) or {}
         status = entry.get("status", "")
         raw = raw_index.get(crop.name) or {}
         if not raw.get("files"):
-            reason = f"no lidar source available ({status})" if not entry.get("tiles") and not entry.get("ept") else "raw point cloud not fetched"
+            reason = (
+                f"no lidar source available ({status})"
+                if not entry.get("tiles") and not entry.get("ept")
+                else "raw point cloud not fetched"
+            )
             qa_all[crop.name] = {
                 "aoi": crop.name,
                 "status": "skipped_no_source" if "no lidar" in reason else "skipped_not_fetched",
@@ -950,8 +956,7 @@ def cmd_terrain(crops: list[Crop], force: bool, ground_classes: str) -> dict:
         display_utm = project_extent(crop.extent_deg)
         dx, dy, dw, dh = snap_bounds(display_utm, MEASUREMENT_RES_M)
         crop_bounds_str = (
-            f"([{bx}, {bx + bw * MEASUREMENT_RES_M}], "
-            f"[{by}, {by + bh * MEASUREMENT_RES_M}])"
+            f"([{bx}, {bx + bw * MEASUREMENT_RES_M}], [{by}, {by + bh * MEASUREMENT_RES_M}])"
         )
 
         ql = entry.get("ql", "")
@@ -962,9 +967,7 @@ def cmd_terrain(crops: list[Crop], force: bool, ground_classes: str) -> dict:
         stats_meta = work / "pdal_metadata.json"
 
         classes = [int(c) for c in ground_classes.split("+") if c.strip()]
-        las_readers = [
-            {"type": "readers.las", "filename": str(path)} for path in tile_files
-        ]
+        las_readers = [{"type": "readers.las", "filename": str(path)} for path in tile_files]
         # 0.5 m DFM from the ground-classified returns.
         passes = [
             *las_readers,
@@ -1010,7 +1013,9 @@ def cmd_terrain(crops: list[Crop], force: bool, ground_classes: str) -> dict:
             crs = str(ds.crs)
         dem[dem <= -9000] = np.nan
         valid_fraction = float(np.isfinite(dem).mean())
-        row_off = int(round((by + bh * MEASUREMENT_RES_M - (dy + dh * MEASUREMENT_RES_M)) / MEASUREMENT_RES_M))
+        row_off = int(
+            round((by + bh * MEASUREMENT_RES_M - (dy + dh * MEASUREMENT_RES_M)) / MEASUREMENT_RES_M)
+        )
         col_off = int(round((dx - bx) / MEASUREMENT_RES_M))
         core = dem[row_off : row_off + dh, col_off : col_off + dw]
         if core.shape != (dh, dw):
@@ -1089,15 +1094,27 @@ def cmd_terrain(crops: list[Crop], force: bool, ground_classes: str) -> dict:
             "preview_resolution_m": PREVIEW_RES_M if preview_enabled else None,
             "preview_enabled": preview_enabled,
             "preview_reason": preview_reason,
-            "detail": "native" if (entry.get("dem_gsd_m") or 99) <= 0.5 + 1e-6 else "interpolated_from_coarser",
+            "detail": "native"
+            if (entry.get("dem_gsd_m") or 99) <= 0.5 + 1e-6
+            else "interpolated_from_coarser",
             "valid_fraction_buffered": round(valid_fraction, 4),
             "valid_fraction_aoi": round(core_valid, 4),
             "nodata_pixels_aoi_plus_10m": aoi_padded_nodata,
             "dem_min_m": float(np.nanmin(dem)),
             "dem_max_m": float(np.nanmax(dem)),
             "crs": crs,
-            "buffered_bounds_projected": [bx, by, bx + bw * MEASUREMENT_RES_M, by + bh * MEASUREMENT_RES_M],
-            "display_bounds_projected": [dx, dy, dx + dw * MEASUREMENT_RES_M, dy + dh * MEASUREMENT_RES_M],
+            "buffered_bounds_projected": [
+                bx,
+                by,
+                bx + bw * MEASUREMENT_RES_M,
+                by + bh * MEASUREMENT_RES_M,
+            ],
+            "display_bounds_projected": [
+                dx,
+                dy,
+                dx + dw * MEASUREMENT_RES_M,
+                dy + dh * MEASUREMENT_RES_M,
+            ],
             "display_shape": [dh, dw],
             "grid_snap_max_m": MEASUREMENT_RES_M / 2,
             "idw_radius_m": 1.5,
@@ -1131,10 +1148,13 @@ def _fill_nan(array: np.ndarray) -> np.ndarray:
         return array
     mask = ~np.isfinite(array)
     indices = ndimage.distance_transform_edt(mask, return_distances=False, return_indices=True)
-    return array[tuple(indices)]
+    # With return_distances=False and return_indices=True scipy always returns index arrays.
+    return array[tuple(cast("tuple[np.ndarray, ...]", indices))]
 
 
-def hillshade(dem: np.ndarray, res: float, azimuth: float, altitude: float, vert_exag: float) -> np.ndarray:
+def hillshade(
+    dem: np.ndarray, res: float, azimuth: float, altitude: float, vert_exag: float
+) -> np.ndarray:
     filled = _fill_nan(dem)
     gy, gx = np.gradient(filled * vert_exag, res)
     slope = np.arctan(np.hypot(gx, gy))
@@ -1208,9 +1228,9 @@ def _write_raster(
         ds.write(array.astype(dtype), 1)
 
 
-def cmd_render(crops: list[Crop], force: bool) -> dict:
-    qa_all: dict = read_json(AUDIT_DIR / "terrain.json", {}) or {}
-    rendered: dict = {}
+def cmd_render(crops: list[Crop], force: bool) -> JsonDict:
+    qa_all: JsonDict = read_json(AUDIT_DIR / "terrain.json", {}) or {}
+    rendered: JsonDict = {}
     for crop in crops:
         qa = qa_all.get(crop.name, {})
         if qa.get("status") != "ok":
@@ -1259,7 +1279,9 @@ def cmd_render(crops: list[Crop], force: bool) -> dict:
             (
                 hillshade(full_dem, res, 315, HILLSHADE_ALTITUDE_DEG, HILLSHADE_VERT_EXAG)[window]
                 * 255.0
-            ).round().astype(np.uint8),
+            )
+            .round()
+            .astype(np.uint8),
             transform,
             METRIC_CRS,
             "uint8",
@@ -1283,7 +1305,7 @@ def cmd_render(crops: list[Crop], force: bool) -> dict:
             "dem_0p5m.png": out_dir / "dem_0p5m.png",
         }
 
-        preview_meta: dict = {"enabled": False, "reason": qa.get("preview_reason", "")}
+        preview_meta: JsonDict = {"enabled": False, "reason": qa.get("preview_reason", "")}
         if qa.get("preview_enabled") and preview_tif.exists():
             pres = PREVIEW_RES_M
             px, py, px2, py2 = qa["buffered_bounds_projected"]
@@ -1306,7 +1328,9 @@ def cmd_render(crops: list[Crop], force: bool) -> dict:
             pshade = p_full_shade[pwindow]
             plrm = np.where(np.isfinite(pdem), p_full_lrm[pwindow], np.nan)
             plrm_limit = _lrm_display_limit(plrm)
-            _write_raster(out_dir / "dem_0p25m_preview.tif", pdem, ptransform, METRIC_CRS, "float32", -9999.0)
+            _write_raster(
+                out_dir / "dem_0p25m_preview.tif", pdem, ptransform, METRIC_CRS, "float32", -9999.0
+            )
             _write_raster(
                 out_dir / "hillshade_multi_0p25m_preview.tif",
                 (pshade * 255.0).round().astype(np.uint8),
@@ -1315,7 +1339,9 @@ def cmd_render(crops: list[Crop], force: bool) -> dict:
                 "uint8",
                 None,
             )
-            _write_raster(out_dir / "lrm_0p25m_preview.tif", plrm, ptransform, METRIC_CRS, "float32", np.nan)
+            _write_raster(
+                out_dir / "lrm_0p25m_preview.tif", plrm, ptransform, METRIC_CRS, "float32", np.nan
+            )
             _stretch_png(pdem, out_dir / "dem_0p25m_preview.png")
             _stretch_png(pshade, out_dir / "hillshade_multi_0p25m_preview.png", low=1.0, high=99.0)
             _stretch_png(
@@ -1332,7 +1358,8 @@ def cmd_render(crops: list[Crop], force: bool) -> dict:
             files.update(
                 {
                     "dem_0p25m_preview.tif": out_dir / "dem_0p25m_preview.tif",
-                    "hillshade_multi_0p25m_preview.png": out_dir / "hillshade_multi_0p25m_preview.png",
+                    "hillshade_multi_0p25m_preview.png": out_dir
+                    / "hillshade_multi_0p25m_preview.png",
                     "lrm_0p25m_preview.tif": out_dir / "lrm_0p25m_preview.tif",
                     "lrm_0p25m_preview.png": out_dir / "lrm_0p25m_preview.png",
                 }
@@ -1341,7 +1368,13 @@ def cmd_render(crops: list[Crop], force: bool) -> dict:
         inventory = read_json(AUDIT_DIR / "inventory.json", {}) or {}
         entry = inventory.get(crop.name, {})
         project = qa.get("project")
-        meta = {
+        file_meta: dict[str, dict[str, int | str]] = {
+            name: {"bytes": path.stat().st_size} for name, path in files.items() if path.exists()
+        }
+        for name, path in files.items():
+            if path.exists():
+                file_meta[name]["sha256"] = sha256_file(path)
+        meta: JsonDict = {
             "crop": crop.name,
             "generated_at": now(),
             "source": {
@@ -1359,7 +1392,9 @@ def cmd_render(crops: list[Crop], force: bool) -> dict:
                 "license": LICENSE,
                 "license_url": LICENSE_URL,
                 "license_note": "USGS 3DEP data are U.S. Government works, public domain.",
-                "access_channel": (read_json(AUDIT_DIR / "raw_index.json", {}) or {}).get(crop.name, {}).get("access"),
+                "access_channel": (read_json(AUDIT_DIR / "raw_index.json", {}) or {})
+                .get(crop.name, {})
+                .get("access"),
                 "ept_url": (entry.get("ept") or {}).get("ept_url"),
                 "source_horizontal_crs": (
                     "EPSG:3857 (EPT native) reprojected to EPSG:26912"
@@ -1377,8 +1412,10 @@ def cmd_render(crops: list[Crop], force: bool) -> dict:
             "buffered_bounds_projected": qa.get("buffered_bounds_projected"),
             "extent_shift_from_annotation_m": round(
                 math.hypot(
-                    (dx + dx2) / 2 - (project_extent(crop.extent_deg)[0] + project_extent(crop.extent_deg)[2]) / 2,
-                    (dy + dy2) / 2 - (project_extent(crop.extent_deg)[1] + project_extent(crop.extent_deg)[3]) / 2,
+                    (dx + dx2) / 2
+                    - (project_extent(crop.extent_deg)[0] + project_extent(crop.extent_deg)[2]) / 2,
+                    (dy + dy2) / 2
+                    - (project_extent(crop.extent_deg)[1] + project_extent(crop.extent_deg)[3]) / 2,
                 ),
                 3,
             ),
@@ -1420,11 +1457,8 @@ def cmd_render(crops: list[Crop], force: bool) -> dict:
                 "lrm_png_limit_rule": "symmetric p95(|lrm|) clamped to [0.4, 1.5] m (display only)",
             },
             "preview": preview_meta,
-            "files": {name: {"bytes": path.stat().st_size} for name, path in files.items() if path.exists()},
+            "files": file_meta,
         }
-        for name, path in files.items():
-            if path.exists():
-                meta["files"][name]["sha256"] = sha256_file(path)
         write_json(meta_path, meta)
         rendered[crop.name] = meta
         print(f"render: {crop.name} ok {dw}x{dh} native px, {len(files)} files")
@@ -1496,24 +1530,28 @@ def _write_ab_panel(crop: str, panels: list[tuple[str, Path]], out: Path, tile: 
     canvas.save(out)
 
 
-def cmd_compare(crops: list[Crop]) -> dict:
-    qa_all: dict = read_json(AUDIT_DIR / "terrain.json", {}) or {}
-    results: dict = {}
+def cmd_compare(crops: list[Crop]) -> JsonDict:
+    qa_all: JsonDict = read_json(AUDIT_DIR / "terrain.json", {}) or {}
+    results: JsonDict = {}
     for crop in crops:
         qa = qa_all.get(crop.name, {})
         if qa.get("status") != "ok":
-            results[crop.name] = {"status": qa.get("status", "no terrain"), "reason": qa.get("reason")}
+            results[crop.name] = {
+                "status": qa.get("status", "no terrain"),
+                "reason": qa.get("reason"),
+            }
             continue
         new_dir = LIDAR_DIR / crop.name
         existing_png = EXISTING_CROPS / f"{crop.name}.png"
-        entry: dict = {"status": "ok"}
+        entry: JsonDict = {"status": "ok"}
         entry["resolution"] = {
             "existing_source_dem_m": 1.0,
             "existing_png_effective_m_per_px": round(2 * crop.half_m / 1024.0, 4),
             "existing_native_samples_across": round(2 * crop.half_m / 1.0),
             "new_measurement_m": MEASUREMENT_RES_M,
             "new_preview_m": PREVIEW_RES_M if qa.get("preview_enabled") else None,
-            "new_native_pixels": qa.get("display_shape", [0, 0])[0] * qa.get("display_shape", [0, 0])[1],
+            "new_native_pixels": qa.get("display_shape", [0, 0])[0]
+            * qa.get("display_shape", [0, 0])[1],
             "new_native_samples_across": qa.get("display_shape", [0, 0])[1],
             "nominal_point_spacing_m": qa.get("nominal_point_spacing_m"),
             "detail": qa.get("detail"),
@@ -1547,12 +1585,15 @@ def cmd_compare(crops: list[Crop]) -> dict:
             entry["sharpness"] = {"status": "existing crop missing"}
         # physical roughness: std of residual after 3 m high-pass on the new 0.5 m DEM
         dem_path = new_dir / "dem_0p5m.tif"
+        dem: np.ndarray | None = None
         if dem_path.exists():
             with rasterio.open(dem_path) as ds:
                 dem = ds.read(1).astype(np.float32)
                 dem[dem <= -9000] = np.nan
             filled = _fill_nan(dem)
-            residual = filled - ndimage.gaussian_filter(filled, ROUGHNESS_SIGMA_M / MEASUREMENT_RES_M)
+            residual = filled - ndimage.gaussian_filter(
+                filled, ROUGHNESS_SIGMA_M / MEASUREMENT_RES_M
+            )
             entry["physical"] = {
                 "dem_valid_fraction": round(float(np.isfinite(dem).mean()), 4),
                 "highpass_5m_std_m": round(float(np.nanstd(residual)), 4),
@@ -1569,7 +1610,9 @@ def cmd_compare(crops: list[Crop]) -> dict:
             entry["one_m_reference"] = {"status": "fetch_failed", "error": str(exc)[:200]}
         else:
             ref_filled = _fill_nan(ref)
-            ref_lrm = np.where(np.isfinite(ref), ref - ndimage.gaussian_filter(ref_filled, 3.0), np.nan)
+            ref_lrm = np.where(
+                np.isfinite(ref), ref - ndimage.gaussian_filter(ref_filled, 3.0), np.nan
+            )
             ref_limit = _lrm_display_limit(ref_lrm)
             ref_png = AUDIT_DIR / f"compare_1m_{crop.name}.png"
             _stretch_png(ref_lrm, ref_png, limits=(-ref_limit, ref_limit))
@@ -1583,10 +1626,12 @@ def cmd_compare(crops: list[Crop]) -> dict:
                 "laplacian_full_png": _laplacian_var(ref_gray),
                 "laplacian_center512": _laplacian_var(ref_gray[256:768, 256:768]),
                 "highpass_5m_std_m": round(_roughness_band(ref, 5.0), 4),
-                "hi_freq_0p5_to_1m_std_m": 0.0,
+                "hi_freq_0p5_to_1m_std_m": None,
             }
-            if dem_path.exists():
-                ours_1m = ndimage.zoom(_fill_nan(dem), size_1m / dem.shape[0], order=1)
+            if dem is not None:
+                ours_1m: np.ndarray = np.asarray(
+                    ndimage.zoom(_fill_nan(dem), size_1m / dem.shape[0], order=1)
+                )
                 ours_1m = ours_1m[:size_1m, :size_1m]
                 ref_c = ref_filled[: ours_1m.shape[0], : ours_1m.shape[1]]
                 valid = np.isfinite(ref_c)
@@ -1594,9 +1639,7 @@ def cmd_compare(crops: list[Crop]) -> dict:
                 if diff.size:
                     keep = np.abs(diff) <= 5.0
                     robust = diff[keep]
-                    corr = float(
-                        np.corrcoef(ours_1m[valid][keep], ref_c[valid][keep])[0, 1]
-                    )
+                    corr = float(np.corrcoef(ours_1m[valid][keep], ref_c[valid][keep])[0, 1])
                     entry["one_m_reference"].update(
                         {
                             "elevation_bias_m": round(float(robust.mean()), 4),
@@ -1634,11 +1677,15 @@ def parse_crops(value: str | None) -> list[str] | None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument(
         "stage", choices=["inventory", "fetch", "terrain", "render", "compare", "all"]
     )
-    parser.add_argument("--crops", default=None, help="comma list or 'all' (default: six priority crops)")
+    parser.add_argument(
+        "--crops", default=None, help="comma list or 'all' (default: six priority crops)"
+    )
     parser.add_argument("--force", action="store_true", help="redo work that already exists")
     parser.add_argument("--keep-raw", action="store_true", help="keep raw LAZ tiles after QA")
     parser.add_argument(

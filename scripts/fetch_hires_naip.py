@@ -45,12 +45,10 @@ USER_AGENT = "earthmark/0.1 (+https://github.com/yocontra/earthmark)"
 
 SERVICES = {
     "USGSNAIPImagery": (
-        "https://imagery.nationalmap.gov/arcgis/rest/services/"
-        "USGSNAIPImagery/ImageServer"
+        "https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPImagery/ImageServer"
     ),
     "USGSNAIPPlus": (
-        "https://imagery.nationalmap.gov/arcgis/rest/services/"
-        "USGSNAIPPlus/ImageServer"
+        "https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPPlus/ImageServer"
     ),
 }
 
@@ -100,9 +98,7 @@ class Crop:
 
     @property
     def width_m(self) -> float:
-        return (self.east - self.west) * M_PER_DEG_LAT * math.cos(
-            math.radians(self.center_lat)
-        )
+        return (self.east - self.west) * M_PER_DEG_LAT * math.cos(math.radians(self.center_lat))
 
     @property
     def height_m(self) -> float:
@@ -114,12 +110,12 @@ def _log(msg: str) -> None:
 
 
 def _http(url: str, timeout: int = 240) -> tuple[int, bytes]:
-    request = urllib.request.Request(  # noqa: S310 - fixed https host
+    request = urllib.request.Request(  # ruff: ignore[suspicious-url-open-usage] - fixed https host
         url, headers={"User-Agent": USER_AGENT}
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as resp:  # noqa: S310
-            return resp.status, resp.read()
+        with urllib.request.urlopen(request, timeout=timeout) as resp:  # ruff: ignore[suspicious-url-open-usage]
+            return int(resp.status), bytes(resp.read())
     except urllib.error.HTTPError as exc:  # pragma: no cover - network path
         return exc.code, exc.read()
     except Exception as exc:  # connection reset etc.
@@ -165,9 +161,7 @@ def catalog_item(service: str, crop: Crop) -> tuple[int, dict[str, Any]]:
         "returnGeometry": "false",
         "f": "json",
     }
-    status, data = _get_json(
-        f"{SERVICES[service]}/query?" + urllib.parse.urlencode(params)
-    )
+    status, data = _get_json(f"{SERVICES[service]}/query?" + urllib.parse.urlencode(params))
     features = data.get("features", [])
     if not features:
         return status, {}
@@ -214,22 +208,20 @@ def export_image(
         if backoff:
             time.sleep(backoff)
         last_status, body = _http(url)
-        if last_status == HTTP_OK and body[:1] not in (b"<", b"{"):
+        if last_status == HTTP_OK and body[:1] not in {b"<", b"{"}:
             break
         _log(f"  export retry {attempt} for {crop.name}: HTTP {last_status}")
     status = last_status
     if status != HTTP_OK:
         msg = f"exportImage HTTP {status} for {crop.name} after retries"
         raise RuntimeError(msg)
-    if body[:5] in (b"<html", b"<?xml") or body[:1] == b"{":
+    if body[:5] in {b"<html", b"<?xml"} or body[:1] == b"{":
         msg = f"exportImage returned non-image body for {crop.name}"
         raise RuntimeError(msg)
     return status, body
 
 
-def legacy_extent(
-    service: str, crop: Crop, size: tuple[int, int]
-) -> tuple[int, dict[str, Any]]:
+def legacy_extent(service: str, crop: Crop, size: tuple[int, int]) -> tuple[int, dict[str, Any]]:
     """Extent the server used for make_crops-style requests (aspect adjusted)."""
     params = {
         "bbox": f"{crop.west},{crop.south},{crop.east},{crop.north}",
@@ -239,14 +231,10 @@ def legacy_extent(
         "format": "png32",
         "f": "json",
     }
-    return _get_json(
-        f"{SERVICES[service]}/exportImage?" + urllib.parse.urlencode(params)
-    )
+    return _get_json(f"{SERVICES[service]}/exportImage?" + urllib.parse.urlencode(params))
 
 
-def exact_extent(
-    service: str, crop: Crop, size: tuple[int, int]
-) -> tuple[int, dict[str, Any]]:
+def exact_extent(service: str, crop: Crop, size: tuple[int, int]) -> tuple[int, dict[str, Any]]:
     """Extent the server reports for the exact-extent request shape (no image)."""
     params = {
         "bbox": f"{crop.west},{crop.south},{crop.east},{crop.north}",
@@ -259,9 +247,7 @@ def exact_extent(
         "adjustAspectRatio": "false",
         "f": "json",
     }
-    return _get_json(
-        f"{SERVICES[service]}/exportImage?" + urllib.parse.urlencode(params)
-    )
+    return _get_json(f"{SERVICES[service]}/exportImage?" + urllib.parse.urlencode(params))
 
 
 def write_geotiff(
@@ -316,13 +302,7 @@ def write_displays(rgb: np.ndarray, out_dir: Path, size: int) -> dict[str, Any]:
 def laplacian_variance(gray: np.ndarray) -> float:
     g = gray.astype(np.float64)
     lap = np.zeros_like(g)
-    lap[1:-1, 1:-1] = (
-        -4.0 * g[1:-1, 1:-1]
-        + g[:-2, 1:-1]
-        + g[2:, 1:-1]
-        + g[1:-1, :-2]
-        + g[1:-1, 2:]
-    )
+    lap[1:-1, 1:-1] = -4.0 * g[1:-1, 1:-1] + g[:-2, 1:-1] + g[2:, 1:-1] + g[1:-1, :-2] + g[1:-1, 2:]
     return float(lap[1:-1, 1:-1].var())
 
 
@@ -357,7 +337,7 @@ def spectral_cutoff(rgb: np.ndarray, px_m: float) -> dict[str, Any]:
     bins = np.linspace(0, radius.max(), 65)
     idx = np.digitize(radius.ravel(), bins) - 1
     power = np.bincount(idx, weights=spectrum.ravel(), minlength=len(bins))
-    power = power / np.maximum(np.bincount(idx, minlength=len(bins)), 1)
+    power /= np.maximum(np.bincount(idx, minlength=len(bins)), 1)
     centers = 0.5 * (bins[:-1] + bins[1:])
     peak = power[1:].max()
     above = np.where(power[1:] >= 0.01 * peak)[0]
@@ -406,8 +386,8 @@ def ab_against_current(
     status, meta_req = legacy_extent(service, crop, (cw, ch))
     if status == HTTP_OK and "extent" in meta_req:
         ext = meta_req["extent"]
-        span_x_m = (ext["xmax"] - ext["xmin"]) * M_PER_DEG_LAT * math.cos(
-            math.radians(crop.center_lat)
+        span_x_m = (
+            (ext["xmax"] - ext["xmin"]) * M_PER_DEG_LAT * math.cos(math.radians(crop.center_lat))
         )
         span_y_m = (ext["ymax"] - ext["ymin"]) * M_PER_DEG_LAT
         out["current_actual_extent_m"] = [round(span_x_m, 2), round(span_y_m, 2)]
@@ -425,18 +405,12 @@ def ab_against_current(
     resized = np.asarray(
         Image.fromarray(win_current).resize((side, side), Image.Resampling.LANCZOS)
     )
-    out["lap_var_current_per_pixel"] = round(
-        laplacian_variance(_gray(win_current)), 2
-    )
-    out["lap_var_current_at_native_grid"] = round(
-        laplacian_variance(_gray(resized)), 2
-    )
+    out["lap_var_current_per_pixel"] = round(laplacian_variance(_gray(win_current)), 2)
+    out["lap_var_current_at_native_grid"] = round(laplacian_variance(_gray(resized)), 2)
     out["spectrum_current_at_native_grid"] = spectral_cutoff(resized, native_px_m)
     current_lap = out["lap_var_current_at_native_grid"]
     if current_lap:
-        out["sharpness_ratio_native_over_current"] = round(
-            out["lap_var_native"] / current_lap, 3
-        )
+        out["sharpness_ratio_native_over_current"] = round(out["lap_var_native"] / current_lap, 3)
     diff = resized.astype(np.float64) - win_native.astype(np.float64)
     mse = float(np.mean(diff**2))
     out["psnr_current_vs_native_db"] = (
@@ -445,9 +419,7 @@ def ab_against_current(
     return out
 
 
-def probe_scales(
-    service: str, crop: Crop, native_rgb: np.ndarray
-) -> dict[str, Any]:
+def probe_scales(service: str, crop: Crop, native_rgb: np.ndarray) -> dict[str, Any]:
     """Export at 0.6 m and 0.15 m over the exact extent to test native detail."""
     out: dict[str, Any] = {}
     native_size = (native_rgb.shape[1], native_rgb.shape[0])
@@ -459,26 +431,20 @@ def probe_scales(
                 arr = src.read()
             rgb = np.moveaxis(arr[:3], 0, -1)
             # Compare the entire AOI on the native pixel grid.
-            resized = np.asarray(
-                Image.fromarray(rgb).resize(native_size, Image.Resampling.LANCZOS)
-            )
+            resized = np.asarray(Image.fromarray(rgb).resize(native_size, Image.Resampling.LANCZOS))
             diff = resized.astype(np.float64) - native_rgb.astype(np.float64)
             mse = float(np.mean(diff**2))
             out[label] = {
                 "requested_gsd_m": probe_gsd,
                 "returned_size": [rgb.shape[1], rgb.shape[0]],
                 "http_status": status,
-                "lap_var_at_native_grid": round(
-                    laplacian_variance(_gray(resized)), 2
-                ),
+                "lap_var_at_native_grid": round(laplacian_variance(_gray(resized)), 2),
                 "psnr_vs_native_db": (
                     round(10.0 * math.log10(255.0**2 / mse), 2) if mse > 0 else None
                 ),
-                "spectrum": spectral_cutoff(
-                    central_window(rgb, probe_gsd, AB_WINDOW_M), probe_gsd
-                ),
+                "spectrum": spectral_cutoff(central_window(rgb, probe_gsd, AB_WINDOW_M), probe_gsd),
             }
-        except Exception as exc:  # noqa: BLE001 - network path, reported
+        except Exception as exc:  # ruff: ignore[blind-except] - network path, reported
             out[label] = {"error": str(exc)}
     return out
 
@@ -508,9 +474,7 @@ def process(name: str, service: str, *, probes: bool, force: bool) -> dict[str, 
                 f"{name}: service returned {src.width}x{src.height}, "
                 f"requested {size}; refusing to call clamped pixels native"
             )
-            raise RuntimeError(
-                msg
-            )
+            raise RuntimeError(msg)
     # Independently confirm the server honoured the requested extent for the
     # same request shape (the image body itself carries no georeferencing).
     ext_status, ext_meta = exact_extent(service, crop, size)
@@ -526,18 +490,11 @@ def process(name: str, service: str, *, probes: bool, force: bool) -> dict[str, 
     ):
         if abs(ext[key] - want) > EXTENT_TOL_DEG:
             msg = f"{name}: extent shifted on {key}: {ext[key]} != {want}"
-            raise RuntimeError(
-                msg
-            )
+            raise RuntimeError(msg)
     gsd_x, gsd_y = crop.width_m / size[0], crop.height_m / size[1]
     if max(gsd_x, gsd_y) > source_gsd * 1.02:
-        msg = (
-            f"{name}: effective GSD {gsd_x:.3f},{gsd_y:.3f} coarser than source "
-            f"{source_gsd}"
-        )
-        raise RuntimeError(
-            msg
-        )
+        msg = f"{name}: effective GSD {gsd_x:.3f},{gsd_y:.3f} coarser than source {source_gsd}"
+        raise RuntimeError(msg)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     native_path = out_dir / "native.tif"
@@ -573,16 +530,12 @@ def process(name: str, service: str, *, probes: bool, force: bool) -> dict[str, 
 
     acquired = item.get("acquisition_date")
     date = (
-        datetime.fromtimestamp(float(acquired) / 1000.0, tz=UTC)
-        .date()
-        .isoformat()
+        datetime.fromtimestamp(float(acquired) / 1000.0, tz=UTC).date().isoformat()
         if acquired
         else ""
     )
     ab = ab_against_current(service, crop, rgb, gsd_x)
-    utm_spectrum = spectral_cutoff(
-        central_window(utm_rgb, utm_gsd[0], AB_WINDOW_M), utm_gsd[0]
-    )
+    utm_spectrum = spectral_cutoff(central_window(utm_rgb, utm_gsd[0], AB_WINDOW_M), utm_gsd[0])
     probes_out = probe_scales(service, crop, rgb) if probes else {}
     known_gsd = float(item.get("resolution_value") or 0.0)
     measured_gsd = None
@@ -641,11 +594,10 @@ def process(name: str, service: str, *, probes: bool, force: bool) -> dict[str, 
             "2x-oversample probe (0.15 m request) reproduces native pixels with "
             "PSNR >= 35 dB and no new spectral support -> source-limited at "
             f"{known_gsd} m"
-            if measured_gsd
+            if measured_gsd is not None and measured_gsd > 0.0
             else "not verified: oversample probe absent or gained detail"
         ),
         "spectral_cutoff_cpm": (ab.get("spectrum_native") or {}).get("cutoff_cpm"),
-
         "native_size": list(size),
         "native_pixels": int(size[0] * size[1]),
         "crs": "EPSG:4326",
@@ -697,9 +649,7 @@ def process(name: str, service: str, *, probes: bool, force: bool) -> dict[str, 
         "license": LICENSE,
         "date": date,
     }
-    (out_dir / "crop.json").write_text(
-        json.dumps(crop_meta, indent=2) + "\n", encoding="utf-8"
-    )
+    (out_dir / "crop.json").write_text(json.dumps(crop_meta, indent=2) + "\n", encoding="utf-8")
     _log(
         f"{name}: {size[0]}x{size[1]} native @ {gsd_x:.3f} m "
         f"(measured effective {measured_gsd} m), acq {date}"
@@ -710,9 +660,7 @@ def process(name: str, service: str, *, probes: bool, force: bool) -> dict[str, 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aoi", action="append", dest="aois", default=None)
-    parser.add_argument(
-        "--service", default="USGSNAIPImagery", choices=sorted(SERVICES)
-    )
+    parser.add_argument("--service", default="USGSNAIPImagery", choices=sorted(SERVICES))
     parser.add_argument("--no-probes", action="store_true")
     parser.add_argument("--force", action="store_true")
     parser.add_argument(
@@ -730,10 +678,8 @@ def main() -> int:
         if args.only_missing and (OUT_ROOT / name / "meta.json").exists():
             continue
         try:
-            results[name] = process(
-                name, args.service, probes=not args.no_probes, force=args.force
-            )
-        except Exception as exc:  # noqa: BLE001 - report and continue
+            results[name] = process(name, args.service, probes=not args.no_probes, force=args.force)
+        except Exception as exc:  # ruff: ignore[blind-except] - report and continue
             failures[name] = str(exc)
             _log(f"{name}: FAILED {exc}")
         time.sleep(0.5)

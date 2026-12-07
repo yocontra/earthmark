@@ -40,10 +40,10 @@ def crop(
             "f": "image",
         }
     )
-    request = urllib.request.Request(  # noqa: S310 - fixed https host
+    request = urllib.request.Request(  # ruff: ignore[suspicious-url-open-usage] - fixed https host
         f"{SERVICE}?{query}", headers={"User-Agent": USER_AGENT}
     )
-    data = urllib.request.urlopen(request, timeout=180).read()  # noqa: S310
+    data = urllib.request.urlopen(request, timeout=180).read()  # ruff: ignore[suspicious-url-open-usage]
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(data)
     with Image.open(out) as image:

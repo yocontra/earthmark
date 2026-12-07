@@ -4,6 +4,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import geopandas as gpd
 import numpy as np
@@ -93,9 +94,7 @@ def test_filter_audited_crops_rejects_unverified_excluded_and_missing() -> None:
         "maybe": STATUS_UNVERIFIED,
         "no": STATUS_EXCLUDED,
     }
-    eligible, rejected = filter_audited_crops(
-        ["ok", "human", "maybe", "no", "absent"], statuses
-    )
+    eligible, rejected = filter_audited_crops(["ok", "human", "maybe", "no", "absent"], statuses)
     assert eligible == ["human", "ok"]
     assert rejected == {"maybe": STATUS_UNVERIFIED, "no": STATUS_EXCLUDED, "absent": "missing"}
 
@@ -151,13 +150,11 @@ def test_training_tiles_allowlist_admits_unverified_but_never_samples(tmp_path: 
     assert [path.stem for path in kept] == ["maybe", "no"]
 
 
-def _load_bootstrap_module() -> object:
+def _load_bootstrap_module() -> Any:
     name = "bootstrap_ai_labels_under_test"
     if name in sys.modules:
         return sys.modules[name]
-    spec = importlib.util.spec_from_file_location(
-        name, ROOT / "scripts" / "bootstrap_ai_labels.py"
-    )
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / "bootstrap_ai_labels.py")
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -241,9 +238,7 @@ def test_bootstrap_builder_rejects_unverified_positive(tmp_path: Path) -> None:
         [box(-110.0, 35.0, -109.999, 35.001)],
     )
     with pytest.raises(CropAuditError, match="alpha=unverified"):
-        build_bootstrap_instance_tiles(
-            root=tmp_path, out_dir=tmp_path / "tiles", min_area_m2=5.0
-        )
+        build_bootstrap_instance_tiles(root=tmp_path, out_dir=tmp_path / "tiles", min_area_m2=5.0)
 
 
 def test_bootstrap_builder_never_emits_empty_positive_tile(tmp_path: Path) -> None:

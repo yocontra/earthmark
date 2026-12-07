@@ -20,29 +20,20 @@ import json
 import logging
 from dataclasses import dataclass
 from itertools import count
-from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final, cast
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
 from affine import Affine
-from numpy.typing import NDArray
 from pyproj import Transformer
 from rasterio.features import rasterize
 from shapely import transform as shapely_transform_coords
 from shapely.geometry import Point, box
-from shapely.geometry.base import BaseGeometry
 
-from .chips import (
-    _crop,
-    _open_stack,
-    _Stack,
-    _valid_mask,
-)
-from .config import RegionConfig
-from .geo import bbox_around
-from .hires import (
+from earthmark.chips import _crop, _open_stack, _Stack, _valid_mask
+from earthmark.geo import bbox_around
+from earthmark.hires import (
     AZIMUTHS,
     CHIP_FOLD_BUFFER_M,
     PATCH_FOV_M,
@@ -50,6 +41,14 @@ from .hires import (
     UNET_FOV_M,
     UNET_INPUT_PX,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from numpy.typing import NDArray
+    from shapely.geometry.base import BaseGeometry
+
+    from earthmark.config import RegionConfig
 
 LOGGER = logging.getLogger(__name__)
 
@@ -80,25 +79,12 @@ CHIP_INDEX_COLUMNS: Final[tuple[str, ...]] = (
     "transform",
     "shard",
 )
-HARD_NEGATIVE_COLUMNS: Final[tuple[str, ...]] = (
-    "lon",
-    "lat",
-    "size_px",
-    "source_aoi",
-    "split",
-    "kind",
-    "azimuth",
-)
 NEGATIVE_FEATURE_BUFFER_M: Final[float] = 20.0
 MAX_NODATA_FRACTION: Final[float] = 0.05
-POSITIVE_JITTER_M: Final[float] = 2.0
-SHARD_SIZE: Final[int] = 256
-MIN_PATCHES_PER_FEATURE: Final[int] = 4
 MASK_DIMS: Final[int] = 2
 MIN_CROP_PIXELS: Final[int] = 2
 NEGATIVE_SAMPLE_ATTEMPTS: Final[int] = 40
 NEGATIVE_DENSITY: Final[float] = 0.25
-HARD_NEGATIVE_LOG_EVERY: Final[int] = 100
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,7 +154,7 @@ def _project(geometry: BaseGeometry, crs: str) -> BaseGeometry:
         xs, ys = transformer.transform(coords[:, 0], coords[:, 1])
         return np.column_stack([xs, ys])
 
-    return shapely_transform_coords(geometry, _fn)
+    return cast("BaseGeometry", shapely_transform_coords(geometry, _fn))
 
 
 def _contains(geometry: BaseGeometry, lon: float, lat: float) -> bool:
@@ -256,7 +242,7 @@ def _crop_resized(
 
 
 def _resize_float(array: NDArray[np.float16], size: int) -> NDArray[np.float16]:
-    from PIL import Image  # noqa: PLC0415 - only used for the 1 m branch
+    from PIL import Image
 
     if array.ndim == MASK_DIMS:
         image = Image.fromarray(array.astype(np.float32), mode="F")
@@ -274,20 +260,11 @@ def _resize_float(array: NDArray[np.float16], size: int) -> NDArray[np.float16]:
     return np.stack(channels, axis=0)
 
 
-def _shard_writer(out_dir: Path) -> tuple[Path, Path]:
-    for sub in ("train", "val", "test"):
-        target = out_dir / sub
-        target.mkdir(parents=True, exist_ok=True)
-    return out_dir, out_dir / "index.parquet"
-
-
 def _write_shard(path: Path, payload: dict[str, NDArray[np.generic]]) -> None:
     np.savez_compressed(path, allow_pickle=True, **payload)
 
 
-def _index_rows(
-    rows: list[dict[str, object]], out_dir: Path, columns: tuple[str, ...]
-) -> Path:
+def _index_rows(rows: list[dict[str, object]], out_dir: Path, columns: tuple[str, ...]) -> Path:
     frame = pd.DataFrame(rows, columns=list(columns))
     path = out_dir / "index.parquet"
     frame.to_parquet(path, index=False)
@@ -333,7 +310,7 @@ def _near_eval_fold(
     buffer_m: float = CHIP_FOLD_BUFFER_M,
 ) -> bool:
     for label in labels:
-        if label.split not in (0, 1):
+        if label.split not in {0, 1}:
             continue
         projected = _project(label.geometry, stack.crs)
         if window.distance(projected) < buffer_m:
@@ -341,7 +318,7 @@ def _near_eval_fold(
     return False
 
 
-def _build_patches_sync(  # noqa: PLR0912 - flat builder checklist
+def _build_patches_sync(
     cfg: RegionConfig,
     labels_path: Path,
     *,
@@ -390,9 +367,7 @@ def _build_patches_sync(  # noqa: PLR0912 - flat builder checklist
             continue
         stack = _open_stack(aoi_name, stack_file)
         projected_labels = [(_project(label.geometry, stack.crs), label.split) for label in labels]
-        eval_geometries = [
-            geometry for geometry, split in projected_labels if split in (0, 1)
-        ]
+        eval_geometries = [geometry for geometry, split in projected_labels if split in {0, 1}]
         fov = min(PATCH_FOV_M, PATCH_INPUT_PX * abs(stack.transform.a))
         for label in aoi_labels:
             points = _sample_points_in_polygon(
@@ -510,9 +485,7 @@ def _build_patches_sync(  # noqa: PLR0912 - flat builder checklist
                 )
                 negative_count += 1
     if hard_negatives is not None and hard_negatives.exists():
-        added = _append_hard_negatives(
-            hard_negatives, cfg, derived_dir, out_dir, size=size
-        )
+        added = _append_hard_negatives(hard_negatives, cfg, derived_dir, out_dir, size=size)
         rows.extend(added)
         negative_count += len(added)
     _index_rows(rows, out_dir, PATCH_INDEX_COLUMNS)
@@ -527,7 +500,7 @@ def _build_patches_sync(  # noqa: PLR0912 - flat builder checklist
     )
 
 
-def _append_shard(  # noqa: PLR0917 - shard payload is a flat array of columns
+def _append_shard(
     path: Path,
     crop: NDArray[np.float16],
     target: int,
@@ -573,7 +546,7 @@ def _negative_crop(
         (_project(label.geometry, stack.crs), label.split) for label in labels
     ]
     eval_geometries = eval_geometries or [
-        geometry for geometry, split in projected if split in (0, 1)
+        geometry for geometry, split in projected if split in {0, 1}
     ]
     for _ in range(NEGATIVE_SAMPLE_ATTEMPTS):
         col = int(rng.integers(0, stack.width - pixels))
@@ -612,19 +585,18 @@ def _append_hard_negatives(
         aoi = str(row.get("source_aoi", ""))
         if aoi not in cfg.aois:
             continue
-        azimuth = int(row.get("azimuth", AZIMUTHS[-1]))
+        azimuth = int(cast("int", row.get("azimuth", AZIMUTHS[-1])))
         stack_path = _stack_path(derived_dir, aoi, azimuth)
         if not stack_path.exists():
             continue
         stack = _open_stack(aoi, stack_path)
-        lon, lat = float(row["lon"]), float(row["lat"])
-        fov = float(row.get("fov_m", PATCH_FOV_M))
+        lon, lat = float(cast("float", row["lon"])), float(cast("float", row["lat"]))
+        fov = float(cast("float", row.get("fov_m", PATCH_FOV_M)))
         result = _crop_resized(stack, lon, lat, fov_m=fov, size=size)
         if result is None:
             continue
         crop, valid, transform = result
-        shard_index = len(rows) // SHARD_SIZE
-        shard = f"shard_{shard_index:05d}.npz"
+        shard = f"shard_hn_{len(rows):05d}.npz"
         target_path = out_dir / "train" / shard
         _append_shard(
             target_path,
@@ -660,7 +632,7 @@ def _append_hard_negatives(
     return rows
 
 
-def _build_chips_sync(  # noqa: PLR0912 - flat window loop
+def _build_chips_sync(
     cfg: RegionConfig,
     labels_path: Path,
     *,
@@ -756,9 +728,7 @@ def _build_chips_sync(  # noqa: PLR0912 - flat window loop
                         "col": col,
                         "split": split,
                         "positive": positive,
-                        "transform": tuple(
-                            (stack.transform @ Affine.translation(col, row))[:6]
-                        ),
+                        "transform": tuple((stack.transform @ Affine.translation(col, row))[:6]),
                         "crs": stack.crs,
                         "size": size,
                         "azimuth": AZIMUTHS[-1],
@@ -794,7 +764,7 @@ def _build_chips_sync(  # noqa: PLR0912 - flat window loop
 
 
 def _resize_mask(mask: NDArray[np.float32], size: int) -> NDArray[np.float32]:
-    from PIL import Image  # noqa: PLC0415
+    from PIL import Image
 
     image = Image.fromarray(mask.astype(np.float32), mode="F")
     resized = image.resize((size, size), resample=Image.Resampling.NEAREST)
@@ -868,10 +838,3 @@ async def build_hires_chips(
         seed=seed,
         allowed_roles=set(roles) if roles else None,
     )
-
-
-def write_hard_negatives(path: Path, rows: list[dict[str, object]]) -> Path:
-    """Write the hard-negative Parquet with the canonical schema."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(rows, columns=list(HARD_NEGATIVE_COLUMNS)).to_parquet(path, index=False)
-    return path

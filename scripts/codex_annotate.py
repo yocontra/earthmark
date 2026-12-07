@@ -1,4 +1,3 @@
-# ruff: noqa: E501
 #!/usr/bin/env python3
 """Two-pass generic archaeology annotation with Codex.
 
@@ -13,13 +12,15 @@ import argparse
 import concurrent.futures
 import json
 import re
-import subprocess
+import subprocess  # ruff: ignore[suspicious-subprocess-import] - invokes the local codex CLI by design
 from pathlib import Path
 from typing import Any
 
 PROPOSAL_PROMPT = """You are an archaeologist annotating an aerial image.
 Identify every archaeological feature visible in the image. Exclude natural
-geology, vegetation, Avoid labelling modern buildings, roads, parking lots, fences, vehicles, wooden timber piles, lumber stacks, woodpiles, and other modern infrastructure; we are looking for ancient structures. shadows, modern roads, fences, and buildings. Do not assume
+geology, vegetation, shadows, modern roads, fences, buildings, vehicles, parking
+lots, wooden timber piles, lumber stacks, woodpiles, and other modern
+infrastructure; we are looking for ancient structures. Do not assume
 how many features exist or what type they are. Return one JSON object only, with
 pixel coordinates (origin top left):
 {{"features":[{{"id":"A","name":"short name","reason":"visible evidence",
@@ -67,7 +68,7 @@ def _codex(prompt: str, image: Path) -> str:
         "-i",
         str(image),
     ]
-    result = subprocess.run(  # noqa: S603 - fixed codex CLI
+    result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] - fixed codex CLI
         command, capture_output=True, text=True, check=False, timeout=900
     )
     if result.returncode != 0:
@@ -98,6 +99,7 @@ def annotate(image: Path, out_root: Path) -> tuple[str, bool, str]:
     compact = [
         {"id": feature.get("id", str(index)), "name": feature.get("name", "")}
         for index, feature in enumerate(features)
+        if isinstance(feature, dict)
     ]
     prompt = REVIEW_PROMPT.format(candidates=json.dumps(compact))
     try:

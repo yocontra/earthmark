@@ -13,11 +13,9 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final, cast
 
 import numpy as np
 from pyproj import Transformer
@@ -25,11 +23,17 @@ from scipy.optimize import linear_sum_assignment
 from shapely import transform as shapely_transform_coords
 from shapely import wkt
 from shapely.geometry import MultiPolygon, Polygon, box
-from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
-from .config import GateConfig, RegionConfig
-from .geo import bbox_around
+from earthmark.geo import bbox_around
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+    from pathlib import Path
+
+    from shapely.geometry.base import BaseGeometry
+
+    from earthmark.config import GateConfig, RegionConfig
 
 SAMPLE_FEATURES: Final[tuple[str, ...]] = (
     "circlestone",
@@ -55,23 +59,16 @@ HELDOUT_MAX_FP_PER_KM2: Final[float] = 0.5
 HELDOUT_BBOX_PASS_FRACTION: Final[float] = 0.90
 HELDOUT_BBOX_CENTER_MAX_M: Final[float] = 10.0
 HELDOUT_BBOX_CORNER_MAX_M: Final[float] = 10.0
-GLOBAL_REGIONS: Final[tuple[str, ...]] = ("mx_maya", "us_co", "us_ak")
-GLOBAL_FEATURES_PER_REGION: Final[int] = 20
-GLOBAL_MIN_SITES_PER_REGION: Final[int] = 5
 GLOBAL_ZERO_SHOT_MIN_RECALL: Final[float] = 0.30
 GLOBAL_FEW_SHOT_MIN_RECALL: Final[float] = 0.70
 GLOBAL_BBOX_PASS_FRACTION: Final[float] = 0.80
 GLOBAL_MAX_FP_PER_KM2: Final[float] = 0.5
-FIELD_MIN_CANDIDATES: Final[int] = 50
 FIELD_MIN_CONFIRMED: Final[int] = 10
-FIELD_BBOX_CENTER_MAX_M: Final[float] = 10.0
 PATCH_FOV_M: Final[float] = 112.0
 UNET_FOV_M: Final[float] = 512.0
 PATCH_INPUT_PX: Final[int] = 224
 UNET_INPUT_PX: Final[int] = 1024
 HIRES_RESOLUTION_M: Final[float] = 0.5
-CITY_RESOLUTION_M: Final[float] = 1.0
-STATEWIDE_RESOLUTION_M: Final[float] = 1.0
 STACK_BANDS: Final[tuple[str, ...]] = (
     "dem",
     "slrm_5m",
@@ -81,7 +78,6 @@ STACK_BANDS: Final[tuple[str, ...]] = (
     "hillshade_315",
 )
 AZIMUTHS: Final[tuple[int, ...]] = (45, 135, 225, 315)
-CHIP_STRIDE_PX: Final[int] = 256
 CHIP_FOLD_BUFFER_M: Final[float] = 520.0
 COMPONENT_MIN_AREA_M2: Final[float] = 5.0
 COMPONENT_MERGE_M: Final[float] = 5.0
@@ -89,22 +85,15 @@ COMPONENT_MAX_AREA_M2: Final[float] = 5000.0
 PATCH_WEIGHT: Final[float] = 0.6
 UNET_WEIGHT: Final[float] = 0.4
 BOUNDARY_DENSIFY_M: Final[float] = 0.5
-COORDINATE_PAIR_LEN: Final[int] = 2
 UTM_MIN_ZONE: Final[int] = 1
 UTM_MAX_ZONE: Final[int] = 60
-OCCLUSION_ND_M: Final[float] = 10.0
-HIRES_DATA_DIRNAME: Final[str] = "data_hires"
-HIRES_RUNS_DIRNAME: Final[str] = "runs/hires"
-
 EVAL_ROLES: Final[frozenset[str]] = frozenset({"sample", "heldout"})
-TRAIN_ROLES: Final[frozenset[str]] = frozenset({"train", "train_negative", "city_negative"})
 NO_TRAIN_ROLES: Final[frozenset[str]] = frozenset({"city_test", "negative_control"})
 LEGACY_ROLE_MAP: Final[dict[str, str]] = {
     "test": "sample",
     "test_extra": "sample",
     "negative": "negative_control",
 }
-LEGACY_AOI_ROLES: Final[frozenset[str]] = frozenset(LEGACY_ROLE_MAP)
 FOLD_COUNT: Final[int] = 5
 FOLD_ROLES: Final[dict[int, str]] = {
     0: "sample",
@@ -179,37 +168,6 @@ def role_fold(role: str) -> int:
     raise HiresError(msg)
 
 
-def aoi_kind(aoi_role: str) -> str:
-    """Normalise a role to one of sample/heldout/validation/train/negative/eval."""
-    canonical = normalize_role(aoi_role)
-    if canonical in EVAL_ROLES or canonical == "validation":
-        return canonical
-    if canonical in TRAIN_ROLES:
-        return "train"
-    if canonical in NO_TRAIN_ROLES:
-        return "eval"
-    return canonical
-
-
-def load_private_seed_coordinates(path: Path) -> dict[str, tuple[float, float]]:
-    """Read restricted seed coordinates from a gitignored local JSON file."""
-    if not path.exists():
-        return {}
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        msg = f"private seed coordinates must be a mapping: {path}"
-        raise HiresError(msg)
-    result: dict[str, tuple[float, float]] = {}
-    for name, value in raw.items():
-        if (
-            isinstance(value, (list, tuple))
-            and len(value) == COORDINATE_PAIR_LEN
-            and all(isinstance(item, (int, float)) for item in value)
-        ):
-            result[str(name)] = (float(value[0]), float(value[1]))
-    return result
-
-
 # --------------------------------------------------------------------------
 # Metric CRS and geometry
 # --------------------------------------------------------------------------
@@ -223,7 +181,7 @@ def utm_epsg(lon: float, lat: float) -> str:
 
 def metric_crs_for(cfg: RegionConfig, lon: float, lat: float) -> str:
     """Resolve the metric CRS: explicit region value, else local UTM."""
-    if cfg.metric_crs:
+    if cfg.metric_crs not in {None, ""}:
         return cfg.metric_crs
     return utm_epsg(lon, lat)
 
@@ -249,22 +207,13 @@ def project_geometry(
         xs, ys = transformer.transform(coords[:, 0], coords[:, 1])
         return np.column_stack([xs, ys])
 
-    return shapely_transform_coords(geometry, _fn)
-
-
-def load_geometry(value: str | BaseGeometry) -> BaseGeometry:
-    """Load WKT or pass a shapely geometry through, rejecting empty results."""
-    geometry = wkt.loads(value) if isinstance(value, str) else value
-    if geometry.is_empty:
-        msg = "empty reference geometry"
-        raise HiresError(msg)
-    return geometry
+    return cast("BaseGeometry", shapely_transform_coords(geometry, _fn))
 
 
 def filled_outer_footprint(geometry: BaseGeometry) -> BaseGeometry:
     """Return the filled outer footprint of a polygon or polygon collection."""
     if isinstance(geometry, Polygon):
-        return geometry if geometry.is_valid else geometry.buffer(0)
+        return geometry if geometry.is_valid else cast("BaseGeometry", geometry.buffer(0))
     if isinstance(geometry, MultiPolygon):
         merged = unary_union(list(geometry.geoms))
         return filled_outer_footprint(merged)
@@ -362,7 +311,7 @@ def _distances_to(points: np.ndarray, polygon: BaseGeometry) -> np.ndarray:
 
 
 def _point(x: float, y: float) -> BaseGeometry:
-    from shapely.geometry import Point  # noqa: PLC0415 - cheap, keeps import list short
+    from shapely.geometry import Point
 
     return Point(x, y)
 
@@ -397,9 +346,7 @@ def bbox_metrics(
     center_error = math.hypot(pred_center[0] - ref_center[0], pred_center[1] - ref_center[1])
     corner_error = max(
         math.hypot(left[0] - right[0], left[1] - right[1])
-        for left, right in zip(
-            bbox_corners(pred_box), bbox_corners(ref_box), strict=True
-        )
+        for left, right in zip(bbox_corners(pred_box), bbox_corners(ref_box), strict=True)
     )
     return BBoxMetrics(
         center_error_m=center_error,
@@ -416,7 +363,7 @@ def bbox_metrics(
 def fill_polygon(geometry: BaseGeometry) -> BaseGeometry:
     """Return a valid polygonal version of a geometry."""
     if not geometry.is_valid:
-        repaired = geometry.buffer(0)
+        repaired = cast("BaseGeometry", geometry.buffer(0))
         if repaired.is_empty:
             msg = "cannot repair invalid reference polygon"
             raise HiresError(msg)
@@ -569,7 +516,10 @@ def score_sample(
         for col, predicted in enumerate(candidate_metric):
             iou[row, col] = _polygon_iou(predicted, ref_metric[name])
     rows, cols = linear_sum_assignment(-iou)
-    matches: dict[str, SampleMatch | None] = dict.fromkeys(names)
+    # dict.fromkeys would erase the None value type to Any.
+    matches: dict[str, SampleMatch | None] = {  # ruff: ignore[unnecessary-dict-comprehension-for-iterable] -- keeps the None type
+        name: None for name in names
+    }
     for row, col in zip(rows, cols, strict=True):
         if iou[row, col] <= 0.0:
             continue
@@ -589,9 +539,7 @@ def score_sample(
     density = 0.0 if aoi_area_km2 <= 0.0 else len(candidates) / aoi_area_km2
     failures: list[str] = []
     if density > SAMPLE_MAX_DENSITY_PER_KM2:
-        failures.append(
-            f"density {density:.3f}/km2 exceeds {SAMPLE_MAX_DENSITY_PER_KM2:.3f}/km2"
-        )
+        failures.append(f"density {density:.3f}/km2 exceeds {SAMPLE_MAX_DENSITY_PER_KM2:.3f}/km2")
     for name, match in matches.items():
         if match is None:
             failures.append(f"{name}: no candidate")
@@ -636,7 +584,7 @@ class Thresholds:
 
     @property
     def sha256(self) -> str:
-        import hashlib  # noqa: PLC0415 - only used when freezing
+        import hashlib
 
         payload = {key: value for key, value in self.to_dict().items() if key != "created_at"}
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
@@ -679,7 +627,7 @@ def read_thresholds(run_dir: Path, *, expected_sha: str | None = None) -> Thresh
     if recorded and recorded != thresholds.sha256:
         msg = f"thresholds were modified after freezing: {path}"
         raise ThresholdError(msg)
-    if expected_sha and expected_sha != thresholds.sha256:
+    if expected_sha not in {None, ""} and expected_sha != thresholds.sha256:
         msg = f"thresholds sha256 mismatch for {path}"
         raise ThresholdError(msg)
     return thresholds
@@ -712,13 +660,6 @@ def aoi_area_km2(cfg: RegionConfig, aoi: str, metric_crs: str | None = None) -> 
     crs = metric_crs or metric_crs_for(cfg, lon, lat)
     projected = project_geometry(aoi_polygon_4326(cfg, aoi), crs)
     return float(projected.area / 1_000_000.0)
-
-
-def tokens_for_role(cfg: RegionConfig, role: str) -> tuple[str, ...]:
-    canonical = normalize_role(role)
-    return tuple(
-        name for name, aoi in cfg.aois.items() if normalize_role(aoi.role) == canonical
-    )
 
 
 # --------------------------------------------------------------------------
@@ -789,19 +730,3 @@ def gate_rows(gate: GateConfig) -> dict[str, float | int]:
         msg = "gate config diverges from canonical constants: " + "; ".join(mismatched)
         raise HiresError(msg)
     return dict(GATE_CONSTANTS)
-
-
-def feature_site(name: str) -> str:
-    """Deterministic site group for a sample feature name."""
-    if name.startswith("cane_spring"):
-        return "cane_spring"
-    return name
-
-
-def merge_estimates(estimates: Iterable[tuple[float, int]]) -> tuple[float, int]:
-    """Combine per-AOI candidate counts into a density and total area."""
-    total_candidates = sum(count for _, count in estimates)
-    total_area = sum(area for area, _ in estimates)
-    if total_area <= 0.0:
-        return 0.0, 0
-    return total_candidates / total_area, total_candidates

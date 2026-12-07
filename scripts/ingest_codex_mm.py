@@ -134,8 +134,7 @@ def ingest(
                     "annotator": "chatgpt-codex-multimodal",
                     "date": "2026-11-24",
                     "notes": (
-                        f"{feature.get('name', '')}: {feature.get('reason', '')} "
-                        f"| review={verdict}"
+                        f"{feature.get('name', '')}: {feature.get('reason', '')} | review={verdict}"
                     ),
                     "split": split,
                     "sensitive": False,

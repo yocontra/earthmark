@@ -5,16 +5,13 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
-from torch import nn
 
-from .config import TYPE_NAMES
-from .jev_data import build_synthetic_jevs, load_jev_dataset, site_split
-from .micro_jev import (
+from earthmark.frontier.jev_data import build_synthetic_jevs, load_jev_dataset, site_split
+from earthmark.frontier.micro_jev import (
     FEATURES,
     STEPS,
     FeatureSpec,
@@ -23,6 +20,9 @@ from .micro_jev import (
     brier,
     expected_calibration_error,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 SPLIT_NAMES = ("train", "cal", "val", "test")
 
@@ -72,13 +72,6 @@ def _batch_dict(batch: JevBatch) -> dict[str, torch.Tensor]:
     }
 
 
-def _subset(batch: JevBatch, indices: np.ndarray) -> JevBatch:
-    def take(tensor: torch.Tensor) -> torch.Tensor:
-        return tensor[torch.from_numpy(indices)]
-
-    return JevBatch(**{field: take(getattr(batch, field)) for field in batch.__dataclass_fields__})
-
-
 def train_micro_jev(
     *,
     run_dir: Path,
@@ -92,13 +85,17 @@ def train_micro_jev(
 ) -> dict[str, Any]:
     """Train float first, then quantize activations/weights with STE."""
     torch.manual_seed(seed)
-    np.random.seed(seed)
+    np.random.seed(seed)  # ruff: ignore[numpy-legacy-random] - global reproducibility for torch/np
     run_dir.mkdir(parents=True, exist_ok=True)
-    data = load_jev_dataset(data_path) if data_path and data_path.is_file() else build_synthetic_jevs(
-        2048 if smoke else 8192, seed=seed
+    data = (
+        load_jev_dataset(data_path)
+        if data_path and data_path.is_file()
+        else build_synthetic_jevs(2048 if smoke else 8192, seed=seed)
     )
     if "site" not in data:
-        data["site"] = np.asarray([f"site_{index // 500}" for index in range(len(data["sequence"]))])
+        data["site"] = np.asarray(
+            [f"site_{index // 500}" for index in range(len(data["sequence"]))]
+        )
     splits = site_split(data["site"], seed=seed)
     indices = {name: np.where(splits == index)[0] for index, name in enumerate(SPLIT_NAMES)}
     if len(indices["train"]) == 0 or len(indices["val"]) == 0:
@@ -136,10 +133,6 @@ def train_micro_jev(
             val_brier = brier(val_arch, data["arch"][indices["val"]])
         row = {"epoch": float(epoch + 1), "loss": float(np.mean(losses)), "val_brier": val_brier}
         history.append(row)
-        print(
-            f"epoch={epoch + 1} loss={row['loss']:.4f} val_brier={val_brier:.4f}",
-            flush=True,
-        )
         if val_brier < best_brier:
             best_brier = val_brier
             best_state = {key: value.detach().clone() for key, value in model.state_dict().items()}
@@ -164,8 +157,8 @@ def train_micro_jev(
     )
     FeatureSpec.default().save(run_dir / "jev_feature_spec.json")
     metrics = {
-        "rows": int(len(data["sequence"])),
-        "splits": {name: int(len(value)) for name, value in indices.items()},
+        "rows": len(data["sequence"]),
+        "splits": {name: len(value) for name, value in indices.items()},
         "epochs": epochs,
         "qat_from_epoch": qat_from_epoch,
         "first_loss": history[0]["loss"] if history else float("nan"),
@@ -188,13 +181,6 @@ def load_micro_jev(path: Path) -> MicroJev:
     model.load_state_dict(checkpoint["model"])
     model.eval()
     return model
-
-
-def load_training_data(path: Path) -> dict[str, np.ndarray]:
-    data = load_jev_dataset(path)
-    if "site" not in data:
-        data["site"] = np.asarray([f"site_{index // 500}" for index in range(len(data["sequence"]))])
-    return data
 
 
 def split_indices(sites: np.ndarray, *, seed: int = 42) -> dict[str, np.ndarray]:

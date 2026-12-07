@@ -8,7 +8,7 @@ reported score was computed against.
 
 `scripts/freeze_reference_data.py` writes
 `data_hires/audit/reference_manifest.json`, outside the frozen files themselves.
-The manifest currently pins 67 files (619,640,059 bytes):
+The manifest currently pins 74 files (846,176,335 bytes):
 
 | Group | Files |
 |---|---|
@@ -41,7 +41,7 @@ make reference-verify
 Expected output when the tree is unchanged:
 
 ```text
-OK: 67 reference files match the manifest.
+OK: 74 reference files match the manifest.
 ```
 
 A failed check reports each issue as `[missing]`, `[size_changed]`, or

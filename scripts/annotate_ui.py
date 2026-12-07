@@ -1,5 +1,5 @@
-# ruff: noqa: E501
 #!/usr/bin/env python3
+# ruff: file-ignore[line-too-long]
 """Local browser harness for human polygon labels over NAIP + lidar.
 
 Run: `uv run python scripts/annotate_ui.py --port 8765`
@@ -41,7 +41,6 @@ MIN_AI_AREA_M2 = 5.0
 MAX_AI_ASPECT = 6.0
 L_SHAPED_ASPECT = 3.5
 L_SHAPED_MIN_FILL = 0.45
-DEDUPE_DISTANCE_PX = 8.0
 DEDUPE_IOU = 0.45
 MAX_AI = 250
 DEDUPE_SAVE_DISTANCE = 8.0
@@ -86,7 +85,7 @@ def _meta(crop: str) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _ai_polygons(crop: str) -> list[dict[str, Any]]:  # noqa: PLR0912 - parser
+def _ai_polygons(crop: str) -> list[dict[str, Any]]:
     recentered = AI_RECENTERED / f"{crop}.json"
     raw: list[dict[str, Any]] = []
     fill = AI_DIRS[0] / crop / "structures.geojson"
@@ -110,34 +109,34 @@ def _ai_polygons(crop: str) -> list[dict[str, Any]]:  # noqa: PLR0912 - parser
     else:
         directories = list(AI_DIRS[1:])
     for directory in directories:
-            base = directory / crop
-            candidates = [base / "structures.geojson", base / "proposal.json"]
-            for path in candidates:
-                if not path.exists():
+        base = directory / crop
+        candidates = [base / "structures.geojson", base / "proposal.json"]
+        for path in candidates:
+            if not path.exists():
+                continue
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                continue
+            for feature in payload.get("features", []):
+                geometry = feature.get("geometry")
+                if not isinstance(geometry, dict):
                     continue
-                try:
-                    payload = json.loads(path.read_text(encoding="utf-8"))
-                except json.JSONDecodeError:
-                    continue
-                for feature in payload.get("features", []):
-                    geometry = feature.get("geometry")
-                    if not isinstance(geometry, dict):
-                        continue
-                    coords = geometry.get("coordinates")
-                    polygons = []
-                    if geometry.get("type") == "Polygon" and isinstance(coords, list):
-                        polygons = [coords[0]] if coords else []
-                    elif geometry.get("type") == "MultiPolygon" and isinstance(coords, list):
-                        polygons = [poly[0] for poly in coords if poly]
-                    raw.extend(
-                        {
-                            "source": str(directory.name),
-                            "name": str(feature.get("properties", {}).get("name", "")),
-                            "points": [[float(x), float(y)] for x, y in points],
-                        }
-                        for points in polygons
-                        if len(points) >= MIN_POLYGON_POINTS
-                    )    # Prefer filled masks; then dedupe by centroid distance / IoU.
+                coords = geometry.get("coordinates")
+                polygons = []
+                if geometry.get("type") == "Polygon" and isinstance(coords, list):
+                    polygons = [coords[0]] if coords else []
+                elif geometry.get("type") == "MultiPolygon" and isinstance(coords, list):
+                    polygons = [poly[0] for poly in coords if poly]
+                raw.extend(
+                    {
+                        "source": str(directory.name),
+                        "name": str(feature.get("properties", {}).get("name", "")),
+                        "points": [[float(x), float(y)] for x, y in points],
+                    }
+                    for points in polygons
+                    if len(points) >= MIN_POLYGON_POINTS
+                )  # Prefer filled masks; then dedupe by centroid distance / IoU.
     meta = _meta(crop)
     px_per_m = 1024.0 / (2.0 * float(meta["half_m"]))
     min_area_px = MIN_AI_AREA_M2 * px_per_m * px_per_m
@@ -147,7 +146,7 @@ def _ai_polygons(crop: str) -> list[dict[str, Any]]:  # noqa: PLR0912 - parser
         for item in raw:
             try:
                 poly = Polygon(item["points"])
-            except (ValueError, TypeError):
+            except ValueError, TypeError:
                 continue
             if poly.is_empty or poly.area <= 0:
                 continue
@@ -162,13 +161,20 @@ def _ai_polygons(crop: str) -> list[dict[str, Any]]:  # noqa: PLR0912 - parser
                 rect = part.minimum_rotated_rectangle
                 corners = list(rect.exterior.coords)[:4]
                 sides = [
-                    ((corners[(i + 1) % 4][0] - corners[i][0]) ** 2 + (corners[(i + 1) % 4][1] - corners[i][1]) ** 2) ** 0.5
+                    (
+                        (corners[(i + 1) % 4][0] - corners[i][0]) ** 2
+                        + (corners[(i + 1) % 4][1] - corners[i][1]) ** 2
+                    )
+                    ** 0.5
                     for i in range(4)
                 ]
                 aspect = max(sides) / max(min(sides), 1e-9)
                 if aspect > MAX_AI_ASPECT:
                     continue
-                if aspect > L_SHAPED_ASPECT and part.area / max(rect.area, 1e-9) < L_SHAPED_MIN_FILL:
+                if (
+                    aspect > L_SHAPED_ASPECT
+                    and part.area / max(rect.area, 1e-9) < L_SHAPED_MIN_FILL
+                ):
                     continue
                 points = [
                     [float(x), float(y)]
@@ -185,7 +191,7 @@ def _ai_polygons(crop: str) -> list[dict[str, Any]]:  # noqa: PLR0912 - parser
     for item in raw:
         try:
             poly = Polygon(item["points"])
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             continue
         if not poly.is_valid:
             poly = poly.buffer(0)
@@ -199,7 +205,7 @@ def _ai_polygons(crop: str) -> list[dict[str, Any]]:  # noqa: PLR0912 - parser
             if poly.covers(existing) and poly.area > existing.area * 1.05:
                 idx = unique_polys.index(existing)
                 unique.pop(idx)
-                unique_polys.pop(idx)
+                unique_polys.pop(idx)  # ruff: ignore[loop-iterator-mutation] - legacy dedupe removes the absorbed polygon mid-scan
                 continue
             if poly.centroid.distance(existing.centroid) < AI_DEDUPE_DISTANCE:
                 duplicate = True
@@ -216,6 +222,7 @@ def _ai_polygons(crop: str) -> list[dict[str, Any]]:  # noqa: PLR0912 - parser
     for index, item in enumerate(unique[:MAX_AI]):
         item["idx"] = index
     return unique[:MAX_AI]
+
 
 def _dedupe_pixels(polygons: list[list[list[float]]]) -> list[list[list[float]]]:
     unique: list[list[list[float]]] = []
@@ -235,7 +242,7 @@ def _dedupe_pixels(polygons: list[list[list[float]]]) -> list[list[list[float]]]
                 break
             if candidate.covers(existing) and candidate.area > existing.area * 1.05:
                 idx = seen.index(existing)
-                seen.pop(idx)
+                seen.pop(idx)  # ruff: ignore[loop-iterator-mutation] - legacy dedupe removes the absorbed polygon mid-scan
                 unique.pop(idx)
                 continue
             if candidate.centroid.distance(existing.centroid) < DEDUPE_SAVE_DISTANCE:
@@ -281,11 +288,7 @@ def _tasks() -> list[dict[str, Any]]:
         ai_items = (
             []
             if human.get("suppress_ai")
-            else [
-                item
-                for index, item in enumerate(_ai_polygons(crop))
-                if index not in suppressed
-            ]
+            else [item for index, item in enumerate(_ai_polygons(crop)) if index not in suppressed]
         )
         tasks.append(
             {
@@ -315,7 +318,7 @@ def labels(crop: str) -> dict[str, Any]:
 
 
 @app.post("/api/labels/{crop}")
-def save(crop: str, body: SaveBody) -> dict[str, Any]:  # noqa: PLR0912
+def save(crop: str, body: SaveBody) -> dict[str, Any]:
     meta = _meta(crop)
     if not body.polygons and not body.lines and not body.reviewed:
         HUMAN.mkdir(parents=True, exist_ok=True)
@@ -344,7 +347,7 @@ def save(crop: str, body: SaveBody) -> dict[str, Any]:  # noqa: PLR0912
                 break
             if candidate.covers(existing) and candidate.area > existing.area * 1.05:
                 idx = seen.index(existing)
-                seen.pop(idx)
+                seen.pop(idx)  # ruff: ignore[loop-iterator-mutation] - legacy dedupe removes the absorbed polygon mid-scan
                 human_pixels.pop(idx)
                 if len(lonlat) > idx:
                     lonlat.pop(idx)
@@ -452,7 +455,11 @@ def export() -> dict[str, Any]:
                     "sensitive": False,
                     "crop": crop,
                     "geometry_type": "Polygon",
-                    "geometry": Polygon(_pixels_to_lonlat(pixels, size=size, west=west, south=south, east=east, north=north)),
+                    "geometry": Polygon(
+                        _pixels_to_lonlat(
+                            pixels, size=size, west=west, south=south, east=east, north=north
+                        )
+                    ),
                 }
             )
         for index, pixels in enumerate(payload.get("lines", [])):
@@ -471,13 +478,17 @@ def export() -> dict[str, Any]:
                     "sensitive": False,
                     "crop": crop,
                     "geometry_type": "LineString",
-                    "geometry": LineString(_pixels_to_lonlat(pixels, size=size, west=west, south=south, east=east, north=north)),
+                    "geometry": LineString(
+                        _pixels_to_lonlat(
+                            pixels, size=size, west=west, south=south, east=east, north=north
+                        )
+                    ),
                 }
             )
     if not rows:
         return {"exported": 0}
     frame = gpd.GeoDataFrame(rows, geometry="geometry", crs="EPSG:4326")
-    output = ROOT / "data_hires" / "labels" / "human.gpkg"
+    output = ROOT / "data_hires" / "labels" / "reviewed_labels.gpkg"
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists():
         output.unlink()

@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
 
-from .jev_data import load_jev_dataset
-from .jev_train import load_micro_jev, split_indices
-from .micro_jev import FeatureSpec, QuantizedMicroJev
+from earthmark.frontier.jev_data import load_jev_dataset
+from earthmark.frontier.jev_train import load_micro_jev, split_indices
+from earthmark.frontier.micro_jev import FeatureSpec, QuantizedMicroJev
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def quantize_micro_jev(
@@ -24,7 +26,9 @@ def quantize_micro_jev(
     data_path = data_path or run_dir / "jev_dataset.npz"
     data = load_jev_dataset(data_path)
     if "site" not in data:
-        data["site"] = np.asarray([f"site_{index // 500}" for index in range(len(data["sequence"]))])
+        data["site"] = np.asarray(
+            [f"site_{index // 500}" for index in range(len(data["sequence"]))]
+        )
     splits = split_indices(data["site"], seed=seed)
     calibration = splits["cal"] if len(splits["cal"]) else splits["val"]
     spec = FeatureSpec.load(run_dir / "jev_feature_spec.json")
@@ -41,8 +45,7 @@ def quantize_micro_jev(
         raw_lut = calibration_payload.get("calibration_lut", {})
         if isinstance(raw_lut, dict) and raw_lut:
             probability_lut = {
-                str(name): np.asarray(values, dtype=np.uint8)
-                for name, values in raw_lut.items()
+                str(name): np.asarray(values, dtype=np.uint8) for name, values in raw_lut.items()
             }
     packet = QuantizedMicroJev.from_model(
         model,
@@ -98,7 +101,7 @@ def parity_micro_jev(
     indices = rng.integers(0, len(data["sequence"]), size=vectors)
     x = packet.spec.quantize(data["sequence"][indices])
     torch_logits = packet.fixed_logits_torch(torch.from_numpy(x))
-    np_logits = packet._fixed_logits_np(x)
+    np_logits = packet.fixed_logits_np(x)
     mismatches: dict[str, int] = {}
     for name in np_logits:
         torch_values = torch_logits[name].cpu().numpy()

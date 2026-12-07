@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import anyio
 import httpx
@@ -12,7 +10,7 @@ import pytest
 
 from earthmark.config import AoiConfig, RegionConfig
 from earthmark.geo import bbox_around
-from earthmark.regions import get_source, us_3dep
+from earthmark.regions import us_3dep
 from earthmark.regions.us_3dep import (
     DEM_DATASET,
     LIDAR_DATASET,
@@ -23,6 +21,10 @@ from earthmark.regions.us_3dep import (
     QueryError,
     UnknownAoiError,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Callable
+    from pathlib import Path
 
 CIRCLE_BBOX = (-111.2, 33.4, -111.0, 33.6)
 
@@ -71,12 +73,6 @@ def make_region() -> RegionConfig:
     )
 
 
-def test_get_source_selects_us_adapter() -> None:
-    assert isinstance(get_source("AZ"), US3DEP)
-    with pytest.raises(ValueError, match="unsupported region source"):
-        get_source("zz")
-
-
 # --------------------------------------------------------------------- TNM queries
 
 
@@ -112,7 +108,7 @@ async def test_query_dem_paginates_parses_and_dedupes() -> None:
     assert tiles[0].bbox == CIRCLE_BBOX
     assert tiles[0].size_bytes == 111
     assert tiles[0].publication_date == "2023-04-01"
-    assert tiles[0].resolution_m == 1.0
+    assert tiles[0].resolution_m == 1.0  # ruff: ignore[float-equality-comparison] -- exact tile resolution
     assert len(calls) == 2
     assert calls[0]["datasets"] == DEM_DATASET
     assert calls[0]["bbox"] == ",".join(f"{coord:.6f}" for coord in CIRCLE_BBOX)
@@ -151,7 +147,7 @@ async def test_query_lidar_parses_formats_and_project() -> None:
 async def test_query_retries_transient_statuses(monkeypatch: pytest.MonkeyPatch) -> None:
     sleeps: list[float] = []
 
-    async def fake_sleep(seconds: float) -> None:
+    async def fake_sleep(seconds: float) -> None:  # ruff: ignore[unused-async] -- replaces an awaited coroutine
         sleeps.append(seconds)
 
     monkeypatch.setattr(us_3dep, "_sleep", fake_sleep)
@@ -186,7 +182,7 @@ async def test_query_empty_payload_raises_coverage_error() -> None:
 
 
 async def test_query_gives_up_after_retries(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def fake_sleep(seconds: float) -> None:
+    async def fake_sleep(seconds: float) -> None:  # ruff: ignore[unused-async] -- replaces an awaited coroutine
         return None
 
     monkeypatch.setattr(us_3dep, "_sleep", fake_sleep)
@@ -201,7 +197,7 @@ async def test_query_gives_up_after_retries(monkeypatch: pytest.MonkeyPatch) -> 
             await US3DEP(client=client).query_dem(CIRCLE_BBOX)
 
     assert info.value.status == 500
-    expected_attempts = len(us_3dep._RETRY_DELAYS) + 1  # noqa: SLF001 - policy assertion
+    expected_attempts = len(us_3dep._RETRY_DELAYS) + 1
     assert len(calls) == expected_attempts
 
 
@@ -395,7 +391,7 @@ async def test_download_retries_then_succeeds(
 ) -> None:
     sleeps: list[float] = []
 
-    async def fake_sleep(seconds: float) -> None:
+    async def fake_sleep(seconds: float) -> None:  # ruff: ignore[unused-async] -- replaces an awaited coroutine
         sleeps.append(seconds)
 
     monkeypatch.setattr(us_3dep, "_sleep", fake_sleep)
@@ -440,7 +436,7 @@ async def test_download_404_is_not_retried(tmp_path: Path) -> None:
 async def test_download_checks_disk_before_request(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def tiny_disk(path: Path) -> int:
+    async def tiny_disk(path: Path) -> int:  # ruff: ignore[unused-async] -- replaces an awaited coroutine
         return 1024
 
     monkeypatch.setattr(us_3dep, "_free_disk_bytes", tiny_disk)
@@ -458,7 +454,7 @@ async def test_download_checks_disk_before_request(
                 expected_size=3,
             )
 
-    assert info.value.required_bytes == us_3dep._MIN_FREE_BYTES  # noqa: SLF001 - policy assertion
+    assert info.value.required_bytes == us_3dep._MIN_FREE_BYTES
     assert requested == []
 
 

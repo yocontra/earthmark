@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
 
-from .jev_data import load_jev_dataset
-from .jev_train import load_micro_jev, split_indices
-from .micro_jev import (
-    LOGIT_SCALE,
+from earthmark.frontier.jev_data import load_jev_dataset
+from earthmark.frontier.jev_train import load_micro_jev, split_indices
+from earthmark.frontier.micro_jev import (
     FeatureSpec,
     JevOutput,
     MicroJev,
@@ -20,6 +18,9 @@ from .micro_jev import (
     brier,
     expected_calibration_error,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _sigmoid(values: np.ndarray) -> np.ndarray:
@@ -63,7 +64,9 @@ def _isotonic_fit(scores: np.ndarray, labels: np.ndarray) -> tuple[np.ndarray, n
             right_weight = block_weights.pop()
             block_starts.pop()
             merged_weight = left_weight + right_weight
-            block_values.append((left_value * left_weight + right_value * right_weight) / merged_weight)
+            block_values.append(
+                (left_value * left_weight + right_value * right_weight) / merged_weight
+            )
             block_weights.append(merged_weight)
     fitted = np.empty_like(y)
     cursor = 0
@@ -129,7 +132,7 @@ class FloatMicroJev:
 
     def _calibrate(self, raw: float, name: str) -> float:
         base = float(np.interp(raw, *self.knots[name]))
-        if self.temperature == 1.0:
+        if self.temperature == 1.0:  # ruff: ignore[float-equality-comparison] - 1.0 is the identity sentinel
             return base
         return float(_sigmoid(np.asarray([_logit(np.asarray([base]))[0] / self.temperature]))[0])
 
@@ -143,95 +146,6 @@ class FloatMicroJev:
             boundary_probs=raw.boundary_probs,
             uncertainty=raw.uncertainty,
         )
-
-
-def calibrate_float_micro_jev(
-    *,
-    run_dir: Path,
-    data_path: Path,
-    seed: int = 42,
-    scope: str = "external_public",
-) -> dict[str, Any]:
-    """Fit float isotonic Noul calibration on train+cal and hold out val."""
-    data = load_jev_dataset(data_path)
-    if "site" not in data:
-        data["site"] = np.asarray(
-            [f"site_{index // 500}" for index in range(len(data["sequence"]))]
-        )
-    splits = split_indices(data["site"], seed=seed)
-    fit_indices = (
-        np.concatenate([splits["train"], splits["cal"]])
-        if len(splits["cal"])
-        else splits["train"]
-    )
-    holdout = splits["val"] if len(splits["val"]) else splits["test"]
-    model = load_micro_jev(run_dir / "micro_jev.pt")
-    raw = model.predict_batch(data["sequence"]) if hasattr(model, "predict_batch") else None
-    if raw is None:
-        with torch.no_grad():
-            output = model(torch.from_numpy(data["sequence"].astype(np.float32)))
-            probabilities = {
-                "arch": output["archaeological"].cpu().numpy(),
-                "modern": output["modern"].cpu().numpy(),
-                "natural": output["natural"].cpu().numpy(),
-            }
-    else:
-        probabilities = raw
-    temperature = 0.8
-    knots: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    calibrated: dict[str, np.ndarray] = {}
-    for name in ("arch", "modern", "natural"):
-        fit_x, fit_y = _isotonic_fit(probabilities[name][fit_indices], data[name][fit_indices])
-        knots[name] = (fit_x, fit_y)
-        base = _isotonic_predict(probabilities[name], fit_x, fit_y)
-        calibrated[name] = _sigmoid(_logit(np.clip(base, 1e-6, 1.0 - 1e-6)) / temperature)
-    holdout_ece = expected_calibration_error(calibrated["arch"][holdout], data["arch"][holdout])
-    holdout_brier = brier(calibrated["arch"][holdout], data["arch"][holdout])
-    payload = {
-        "runtime": "float_isotonic",
-        "fit_rows": int(len(fit_indices)),
-        "holdout_rows": int(len(holdout)),
-        "holdout_ece": float(holdout_ece),
-        "holdout_brier": float(holdout_brier),
-        "calibration_scope": scope,
-        "float_temperature": temperature,
-        "float_calibration": {
-            name: {"x": fit_x.astype(float).tolist(), "y": fit_y.astype(float).tolist()}
-            for name, (fit_x, fit_y) in knots.items()
-        },
-    }
-    (run_dir / "float_calibration.json").write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
-    report_path = run_dir / "calibration.json"
-    if report_path.is_file():
-        report = json.loads(report_path.read_text(encoding="utf-8"))
-    else:
-        report = {}
-    report.update(
-        {
-            "runtime": "float_isotonic",
-            "holdout_ece": float(holdout_ece),
-            "holdout_brier": float(holdout_brier),
-            "calibration_scope": scope,
-            "float_temperature": temperature,
-            "float_calibration": payload["float_calibration"],
-        }
-    )
-    report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return payload
-
-
-def _lut_from_fit(
-    *,
-    out_scale: float,
-    temperature: float,
-    fit_x: np.ndarray,
-    fit_y: np.ndarray,
-) -> np.ndarray:
-    grid = (np.arange(256, dtype=np.float32) - 128.0) * max(float(out_scale), 1e-8)
-    probability = _isotonic_predict(grid / max(temperature, 1e-3), fit_x, fit_y)
-    return np.rint(np.clip(probability, 0.0, 1.0) * 255.0).astype(np.uint8)
 
 
 def calibrate_micro_jev(
@@ -321,14 +235,12 @@ def calibrate_micro_jev(
         data["sequence"][lut_indices],
     )
     quantized_calibration = spec.quantize(data["sequence"][lut_indices])
-    integer_logits = base_packet._fixed_logits_np(quantized_calibration)
+    integer_logits = base_packet.fixed_logits_np(quantized_calibration)
     lut_grid = np.arange(256, dtype=np.float64)
     probability_lut: dict[str, np.ndarray] = {}
     for name in ("arch", "modern", "natural"):
         quantized_index = (
-            np.rint(integer_logits[name][:, 0] / base_packet.out_scale[name])
-            .astype(np.int64)
-            + 128
+            np.rint(integer_logits[name][:, 0] / base_packet.out_scale[name]).astype(np.int64) + 128
         ).clip(0, 255)
         fit_x, fit_y = _isotonic_fit(quantized_index.astype(np.float64), lut_labels[name])
         probability = np.interp(
@@ -338,9 +250,7 @@ def calibrate_micro_jev(
             left=float(fit_y[0]) if len(fit_y) else 0.0,
             right=float(fit_y[-1]) if len(fit_y) else 0.0,
         )
-        probability_lut[name] = np.rint(np.clip(probability, 0.0, 1.0) * 255.0).astype(
-            np.uint8
-        )
+        probability_lut[name] = np.rint(np.clip(probability, 0.0, 1.0) * 255.0).astype(np.uint8)
 
     # Quantized holdout is the gate evidence; fall back to float calibrated
     # probabilities if quantization is not yet available.
@@ -354,15 +264,12 @@ def calibrate_micro_jev(
             probability_lut=probability_lut,
         )
         quantized_holdout["arch"] = np.asarray(
-            [
-                packet.predict_np(vector).archaeological
-                for vector in data["sequence"][holdout]
-            ],
+            [packet.predict_np(vector).archaeological for vector in data["sequence"][holdout]],
             dtype=np.float32,
         )
         holdout_ece = expected_calibration_error(quantized_holdout["arch"], holdout_labels["arch"])
         holdout_brier = brier(quantized_holdout["arch"], holdout_labels["arch"])
-    except (FileNotFoundError, ValueError, KeyError):
+    except FileNotFoundError, ValueError, KeyError:
         quantized_holdout = {}
 
     thresholds = {
@@ -374,8 +281,8 @@ def calibrate_micro_jev(
         "temperature": temperatures,
     }
     payload = {
-        "rows": int(len(calibration)),
-        "holdout_rows": int(len(holdout)),
+        "rows": len(calibration),
+        "holdout_rows": len(holdout),
         "before": before,
         "after": after,
         "holdout_ece": float(holdout_ece),
@@ -396,17 +303,4 @@ def calibrate_micro_jev(
     (run_dir / "calibration.json").write_text(
         json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
-    return payload
-
-
-def calibration_smoke(*, run_dir: Path) -> dict[str, Any]:
-    """Read a calibration report and assert the required fields exist."""
-    path = run_dir / "calibration.json"
-    if not path.is_file():
-        msg = f"calibration report missing: {path}"
-        raise FileNotFoundError(msg)
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    for key in ("before", "after", "temperatures", "holdout_ece", "holdout_brier"):
-        if key not in payload:
-            raise ValueError(f"calibration report missing {key}")
     return payload

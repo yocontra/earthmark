@@ -1,4 +1,3 @@
-# ruff: noqa: E501
 #!/usr/bin/env python3
 """Two-pass multimodal archaeology annotation: NAIP + 1 m lidar relief.
 
@@ -12,7 +11,7 @@ import argparse
 import concurrent.futures
 import json
 import re
-import subprocess
+import subprocess  # ruff: ignore[suspicious-subprocess-import] - invokes the local codex CLI by design
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +20,9 @@ the first is an aerial photograph, the second is a 1 m lidar local-relief image.
 Identify every archaeological feature visible in either image. Treat each room,
 wall segment, enclosure, and platform as a separate feature; a room block may
 contain many individually labeled rooms. Exclude natural geology, vegetation,
-Avoid labelling modern buildings, roads, parking lots, fences, vehicles, wooden timber piles, lumber stacks, woodpiles, and other modern infrastructure; we are looking for ancient structures. shadows, modern roads, fences, and buildings. Do not assume how many features
+shadows, modern roads, fences, buildings, vehicles, parking lots, wooden timber
+piles, lumber stacks, woodpiles, and other modern infrastructure; we are looking
+for ancient structures. Do not assume how many features
 exist or what type they are. Return one JSON object only, with
 pixel coordinates in the aerial image (origin top left):
 {{"features":[{{"id":"A","name":"short name","reason":"visible evidence in either image",
@@ -61,7 +62,7 @@ def _codex(prompt: str, images: list[Path]) -> str:
     command = ["codex", "exec", "--skip-git-repo-check", "-s", "read-only", prompt]
     for image in images:
         command.extend(["-i", str(image)])
-    result = subprocess.run(  # noqa: S603 - fixed codex CLI
+    result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] - fixed codex CLI
         command, capture_output=True, text=True, check=False, timeout=900
     )
     if result.returncode != 0:
@@ -96,6 +97,7 @@ def annotate(stem: str, sat_root: Path, lidar_root: Path, out_root: Path) -> tup
     compact = [
         {"id": feature.get("id", str(index)), "name": feature.get("name", "")}
         for index, feature in enumerate(features)
+        if isinstance(feature, dict)
     ]
     try:
         review = _json(_codex(REVIEW.format(candidates=json.dumps(compact)), [satellite, lidar]))

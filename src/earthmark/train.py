@@ -18,23 +18,19 @@ import asyncio
 import json
 import logging
 import math
-from collections.abc import Callable, Mapping, Sized
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Final, cast
+from typing import TYPE_CHECKING, Final, cast, override
 
 import albumentations
 import numpy as np
 import segmentation_models_pytorch as smp
 import torch
 import yaml
-from numpy.lib.npyio import NpzFile
 from sklearn.metrics import average_precision_score
 from torch import nn
 from torch.utils.data import DataLoader, Dataset, Subset
 
-from .config import TrainConfig
-from .model import (
+from earthmark.model import (
     UNET_SIZE_MULTIPLE,
     ContextUNet,
     PatchClassifier,
@@ -44,7 +40,21 @@ from .model import (
     resolve_device,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping, Sized
+    from pathlib import Path
+
+    from numpy.lib.npyio import NpzFile
+
+    from earthmark.config import TrainConfig
+
 LOGGER = logging.getLogger(__name__)
+
+
+def _guarded_mean(total: float, count: int) -> float:
+    """Divide by the sample count, treating an empty loader as one sample."""
+    return total / count if count > 0 else total
+
 
 TRAIN_FOLDS: Final = frozenset({2, 3, 4})
 VAL_FOLDS: Final = frozenset({1})
@@ -155,7 +165,7 @@ def _item_split(item: object, default: int) -> int:
         return int(item)
     if isinstance(item, str):
         nested = _split_from_json(item, 1, default)
-        return nested[0] if nested else default
+        return nested[0] if nested is not None and len(nested) > 0 else default
     return default
 
 
@@ -172,7 +182,7 @@ def _split_from_json(raw: object, count: int, default: int) -> list[int] | None:
             return _split_from_json(items, count, default)
         return None
     if isinstance(value, (list, tuple)):
-        items = cast("list[object]", list(value))
+        items = list(value)
         values = [_item_split(item, default) for item in items]
         return values or None
     return None
@@ -320,6 +330,7 @@ class TerrainDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
             raise TrainingDataError(msg)
         return image
 
+    @override
     def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
         ref = self._refs[index]
         image = self._load_sample(ref)
@@ -388,8 +399,7 @@ def _datasets(
         return train_ds, val_ds
     if strict_folds:
         msg = (
-            f"strict fold policy requires fold 2-4 train and fold 1 validation "
-            f"shards under {root}"
+            f"strict fold policy requires fold 2-4 train and fold 1 validation shards under {root}"
         )
         raise TrainingDataError(msg)
 
@@ -480,7 +490,8 @@ def _write_config(path: Path, cfg: TrainConfig) -> None:
         "gates": cfg.gates.model_dump(),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    # cast: safe_dump returns str when no stream is supplied.
+    path.write_text(cast("str", yaml.safe_dump(payload, sort_keys=False)), encoding="utf-8")
 
 
 def _clone_state(model: nn.Module) -> dict[str, torch.Tensor]:
@@ -508,7 +519,7 @@ def _evaluate_patch(
             total_samples += features.shape[0]
             probabilities.append(torch.sigmoid(logits).detach().cpu().numpy().reshape(-1))
             labels.append(labels_tensor.detach().cpu().numpy().reshape(-1))
-    mean_loss = total_loss / max(total_samples, 1)
+    mean_loss = _guarded_mean(total_loss, total_samples)
     return mean_loss, np.concatenate(probabilities), np.concatenate(labels)
 
 
@@ -540,7 +551,10 @@ def _train_patch_model(
         encoder=cfg.patch.encoder,
         in_channels=cfg.patch.in_channels,
     ).to(device)
-    if init_patch is not None and init_patch.exists():
+    if init_patch is not None:
+        if not init_patch.exists():
+            msg = f"init_patch checkpoint not found: {init_patch}"
+            raise FileNotFoundError(msg)
         model.load_state_dict(_load_state(init_patch))
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=cfg.patch.lr, weight_decay=PATCH_WEIGHT_DECAY
@@ -574,7 +588,7 @@ def _train_patch_model(
             optimizer.step()
             running += float(loss.detach()) * features.shape[0]
             seen += features.shape[0]
-        train_loss = running / max(seen, 1)
+        train_loss = _guarded_mean(running, seen)
         last_val_loss, probabilities, labels = _evaluate_patch(model, val_loader, criterion, device)
         last_ap, ap_defined = _average_precision(labels, probabilities)
         predictions = (probabilities >= AP_THRESHOLD).astype(np.float32)
@@ -628,7 +642,7 @@ def _train_patch_model(
         metrics=metrics,
         epoch=best_epoch,
     )
-    _write_json(out_dir / "metrics.json", cast("dict[str, object]", metrics))
+    _write_json(out_dir / "metrics.json", metrics)
     return metrics
 
 
@@ -649,14 +663,14 @@ def _unet_criterion(
         focal = smp.losses.FocalLoss(mode="binary", gamma=2.0, alpha=0.75)
 
         def focal_criterion(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-            return focal(logits, targets)
+            return cast("torch.Tensor", focal(logits, targets))
 
         return focal_criterion
 
     if cfg.unet.loss == "dice":
 
         def dice_criterion(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-            return dice_loss(logits, targets)
+            return cast("torch.Tensor", dice_loss(logits, targets))
 
         return dice_criterion
 
@@ -664,16 +678,20 @@ def _unet_criterion(
         lovasz = smp.losses.LovaszLoss(mode="binary", from_logits=True)
 
         def criterion(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-            return (
+            return cast(
+                "torch.Tensor",
                 LOVASZ_BCE_WEIGHT * bce(logits, targets)
                 + LOVASZ_DICE_WEIGHT * dice_loss(logits, targets)
-                + LOVASZ_LOSS_WEIGHT * lovasz(logits, targets)
+                + LOVASZ_LOSS_WEIGHT * lovasz(logits, targets),
             )
 
         return criterion
 
     def criterion(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        return LOSS_WEIGHT * bce(logits, targets) + LOSS_WEIGHT * dice_loss(logits, targets)
+        return cast(
+            "torch.Tensor",
+            LOSS_WEIGHT * bce(logits, targets) + LOSS_WEIGHT * dice_loss(logits, targets),
+        )
 
     return criterion
 
@@ -712,9 +730,9 @@ def _evaluate_unet(
                     feature_iou_total += 1.0
             probabilities.append(probs[:, 0, ::AP_PIXEL_STRIDE, ::AP_PIXEL_STRIDE].reshape(-1))
             targets.append(truth[:, 0, ::AP_PIXEL_STRIDE, ::AP_PIXEL_STRIDE].reshape(-1))
-    mean_loss = total_loss / max(total_samples, 1)
-    mean_dice = dice_total / max(total_samples, 1)
-    feature_iou = feature_iou_total / max(total_samples, 1)
+    mean_loss = _guarded_mean(total_loss, total_samples)
+    mean_dice = _guarded_mean(dice_total, total_samples)
+    feature_iou = _guarded_mean(feature_iou_total, total_samples)
     return (
         mean_loss,
         np.concatenate(probabilities),
@@ -755,7 +773,10 @@ def _train_unet_model(
         encoder=cfg.unet.encoder,
         in_channels=cfg.unet.in_channels,
     ).to(device)
-    if init_unet is not None and init_unet.exists():
+    if init_unet is not None:
+        if not init_unet.exists():
+            msg = f"init_unet checkpoint not found: {init_unet}"
+            raise FileNotFoundError(msg)
         model.load_state_dict(_load_state(init_unet))
     pos_weight = torch.tensor([cfg.unet.pos_weight], dtype=torch.float32, device=device)
     bce = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
@@ -797,7 +818,7 @@ def _train_unet_model(
             optimizer.step()
             running += float(loss.detach()) * features.shape[0]
             seen += features.shape[0]
-        train_loss = running / max(seen, 1)
+        train_loss = _guarded_mean(running, seen)
         scheduler.step()
         last_val_loss, probabilities, targets, last_dice, last_feature_iou = _evaluate_unet(
             model, val_loader, criterion, device
@@ -862,12 +883,12 @@ def _train_unet_model(
         metrics=metrics,
         epoch=best_epoch,
     )
-    _write_json(out_dir / "metrics.json", cast("dict[str, object]", metrics))
+    _write_json(out_dir / "metrics.json", metrics)
     return metrics
 
 
 def _seed_all(seed: int) -> None:
-    np.random.seed(seed)
+    np.random.seed(seed)  # ruff: ignore[numpy-legacy-random] - shared global RNG with albumentations
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
@@ -935,7 +956,7 @@ def _train_all_sync(
     metrics: dict[str, float] = {f"patch_{key}": value for key, value in patch_metrics.items()}
     metrics.update({f"unet_{key}": value for key, value in unet_metrics.items()})
     metrics["seed"] = float(cfg.seed)
-    _write_json(out_dir / "metrics.json", cast("dict[str, object]", metrics))
+    _write_json(out_dir / "metrics.json", metrics)
     return TrainReport(
         patch_ckpt=patch_run / "best.pt",
         unet_ckpt=unet_run / "best.pt",

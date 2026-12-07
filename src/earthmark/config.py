@@ -9,7 +9,7 @@ import anyio
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .types import BBox, LatLon, Sensitivity
+from earthmark.types import BBox, LatLon, Sensitivity
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_DIR = ROOT / "configs"
@@ -132,7 +132,14 @@ class GateConfig(FrozenModel):
 
 class TrainConfig(FrozenModel):
     seed: int = 42
-    stack_bands: tuple[str, ...] = ("lrm_10m", "hillshade_315", "slope")
+    stack_bands: tuple[str, ...] = (
+        "dem",
+        "slrm_5m",
+        "svf_5m",
+        "positive_openness_5m",
+        "slope",
+        "hillshade_315",
+    )
     patch: PatchConfig = PatchConfig()
     unet: UnetConfig = UnetConfig()
     ssl: SslConfig = SslConfig()
@@ -190,6 +197,13 @@ async def load_eval(path: str = "eval") -> EvalConfig:
 
 async def load_web(path: str = "web") -> WebConfig:
     return WebConfig.model_validate(await read_yaml(_resolve(path)))
+
+
+async def load_web_config() -> WebConfig:
+    path = CONFIG_DIR / "web.yaml"
+    if path.is_file():
+        return await load_web(str(path))
+    return WebConfig()
 
 
 def project_path(*parts: str) -> Path:

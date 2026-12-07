@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import httpx
 
-from .base import SourceTile
+from earthmark.frontier.sources.base import SourceTile
 
-FEATURESERVER: Final[str] = "https://services-eu1.arcgis.com/HyjXgkV6KGMSF3jt/arcgis/rest/services/SMROpenData/FeatureServer/0/query"
+if TYPE_CHECKING:
+    from pathlib import Path
+
+FEATURESERVER: Final[str] = (
+    "https://services-eu1.arcgis.com/HyjXgkV6KGMSF3jt/arcgis/rest/services/SMROpenData/FeatureServer/0/query"
+)
 LICENSE: Final[str] = "CC BY 4.0"
 PAGE: Final[int] = 2000
 

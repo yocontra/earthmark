@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import numpy as np
@@ -16,10 +15,17 @@ from pyproj import Transformer
 from rasterio.transform import from_origin
 
 from earthmark.config import WebConfig
-from earthmark.findings import _fetch_satellite, verify_finding, verify_findings
+from earthmark.findings import (
+    _fetch_satellite,  # ruff: ignore[import-private-name] -- monkeypatching the private fetcher
+    verify_finding,
+    verify_findings,
+)
 from earthmark.release import release_check
 from earthmark.types import Candidate
 from earthmark.web import build_site
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 UTM = "EPSG:32612"
 SENSITIVE_LAT = 33.3065353
@@ -352,7 +358,7 @@ async def test_fetch_satellite_success_and_failure(
 async def test_verify_findings_writes_registry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def _no_satellite(*args: object, **kwargs: object) -> bool:
+    async def _no_satellite(*args: object, **kwargs: object) -> bool:  # ruff: ignore[unused-async] -- replaces an awaited coroutine
         return False
 
     monkeypatch.setattr("earthmark.findings._fetch_satellite", _no_satellite)

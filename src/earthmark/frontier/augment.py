@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import cv2
 import numpy as np
 
 
@@ -18,7 +17,9 @@ def augment(
     Gamma/contrast/noise are applied only to the image; masks stay binary.
     """
     if image.ndim != 3 or mask.ndim != 3 or image.shape[1:] != mask.shape[1:]:
-        msg = f"expected image/mask (C,H,W) with equal spatial shape, got {image.shape}/{mask.shape}"
+        msg = (
+            f"expected image/mask (C,H,W) with equal spatial shape, got {image.shape}/{mask.shape}"
+        )
         raise ValueError(msg)
     rng = np.random.default_rng(int(seed))
     out_image = np.asarray(image, dtype=np.float32).copy()
@@ -41,26 +42,3 @@ def augment(
         out_image = np.clip(out_image + noise, 0.0, 1.0)
     out_mask = (out_mask > 0.5).astype(np.float32)
     return out_image.astype(np.float32), out_mask
-
-
-def resize_pair(
-    image: np.ndarray,
-    mask: np.ndarray,
-    *,
-    size: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Resize a square tile pair with area/nearest interpolation."""
-    if image.shape[1:] == (size, size):
-        return image, mask
-    image_out = np.stack(
-        [
-            cv2.resize(band, (size, size), interpolation=cv2.INTER_AREA)
-            for band in np.asarray(image, dtype=np.float32)
-        ]
-    )
-    mask_out = cv2.resize(
-        np.asarray(mask, dtype=np.float32)[0],
-        (size, size),
-        interpolation=cv2.INTER_NEAREST,
-    )[None]
-    return image_out, mask_out

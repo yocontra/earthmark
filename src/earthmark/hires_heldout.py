@@ -1,4 +1,4 @@
-# ruff: noqa: ASYNC240
+# ruff: file-ignore[blocking-path-method-in-async-function]
 """Deterministic held-out AOI selection from the public NRHP point layer.
 
 The NRHP service provides points, not structure footprints. This module chooses
@@ -11,17 +11,20 @@ from __future__ import annotations
 import csv
 import json
 import math
-from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final, cast
 
 import anyio
 import httpx
 
-from .config import RegionConfig
-from .geo import haversine_m
-from .hires import aoi_bbox
+from earthmark.geo import haversine_m
+from earthmark.hires import aoi_bbox
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from pathlib import Path
+
+    from earthmark.config import RegionConfig
 
 NRHP_LAYER_URL: Final = (
     "https://mapservices.nps.gov/arcgis/rest/services/"
@@ -34,7 +37,6 @@ CLUSTER_RADIUS_M: Final = 10_000.0
 AOI_HALF_M: Final = 1000.0
 EXCLUSION_RADIUS_M: Final = 5_000.0
 TARGET_CLUSTERS: Final = 25
-FEATURES_PER_CLUSTER: Final = 2
 USER_AGENT: Final = "earthmark/0.1 (research)"
 RETRY_DELAYS: Final[tuple[float, ...]] = (1.0, 2.0, 4.0, 8.0, 16.0)
 
@@ -74,13 +76,13 @@ def _site_from_feature(feature: dict[str, object]) -> NrhpSite | None:
         return None
     try:
         return NrhpSite(
-            object_id=int(object_id),
+            object_id=int(cast("int", object_id)),
             name=str(attrs.get("RESNAME") or attrs.get("Resource_Name") or attrs.get("Name") or ""),
-            lat=float(lat),
-            lon=float(lon),
+            lat=float(cast("float", lat)),
+            lon=float(cast("float", lon)),
             county=str(attrs.get("County") or ""),
         )
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
 
 
@@ -113,7 +115,7 @@ async def fetch_nrhp_sites(
                     response.raise_for_status()
                     payload = response.json()
                     break
-                except (httpx.HTTPError, ValueError):
+                except httpx.HTTPError, ValueError:
                     if attempt == len(RETRY_DELAYS):
                         raise
                     await anyio.sleep(delay)
@@ -212,11 +214,11 @@ async def write_selection(
         near_sample = _near_any_aoi(site, cfg, sample_names)
         near_train = _near_any_aoi(site, cfg, training_names)
         reason = ""
-        if in_sample:
+        if in_sample is not None:
             reason = f"inside sample AOI {in_sample}"
-        elif near_sample:
+        elif near_sample is not None:
             reason = f"within {EXCLUSION_RADIUS_M:.0f} m of sample AOI {near_sample}"
-        elif near_train:
+        elif near_train is not None:
             reason = f"within {EXCLUSION_RADIUS_M:.0f} m of training AOI {near_train}"
         if reason:
             excluded.append(
@@ -348,7 +350,7 @@ async def write_selection(
 
 def merge_region_config(base: Path, heldout: Path, out: Path) -> Path:
     """Append heldout AOIs to a region YAML without rewriting the base."""
-    import yaml  # noqa: PLC0415
+    import yaml
 
     base_payload = yaml.safe_load(base.read_text(encoding="utf-8"))
     held_payload = yaml.safe_load(heldout.read_text(encoding="utf-8"))
@@ -364,5 +366,5 @@ def merge_region_config(base: Path, heldout: Path, out: Path) -> Path:
     base_payload["test_sites"] = list(
         dict.fromkeys([*base_payload.get("test_sites", []), *held_payload.get("test_sites", [])])
     )
-    out.write_text(yaml.safe_dump(base_payload, sort_keys=False), encoding="utf-8")
+    out.write_text(cast("str", yaml.safe_dump(base_payload, sort_keys=False)), encoding="utf-8")
     return out

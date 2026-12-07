@@ -5,9 +5,9 @@ sky-view factor (SVF) at 5 m, positive openness at 5 m, slope, and hillshade.
 Four azimuth stacks are written (45/135/225/315); ``stack.tif`` aliases the
 315 degree stack for legacy consumers.
 
-All blocking raster work runs in worker threads so callers stay async. A DEM
-whose projected product memory would exceed 8 GB is processed in 1 km blocks
-with a 100 m halo and mosaicked on disk.
+All raster work runs in worker threads so callers stay async. A DEM whose
+projected product memory would exceed 8 GB is rejected with ``TerrainError``;
+the caller must clip the AOI to smaller blocks first.
 """
 
 from __future__ import annotations
@@ -17,13 +17,12 @@ import json
 import logging
 import math
 import shutil
-import subprocess
+import subprocess  # ruff: ignore[suspicious-subprocess-import] - fixed argv, no shell
 import tempfile
-from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol, cast
 
 import anyio
 import numpy as np
@@ -35,6 +34,9 @@ from rasterio.transform import Affine, array_bounds
 from rasterio.warp import transform_bounds
 from rasterio.windows import from_bounds
 from scipy import ndimage
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +61,6 @@ STACK_BANDS: Final[tuple[str, ...]] = (
 )
 STACK_BAND_COUNT: Final[int] = len(STACK_BANDS)
 STACK_NDIM: Final[int] = 3
-AZIMUTH_BAND_VARYING: Final[str] = "hillshade_315"
 MIN_VALID_FRACTION: Final[float] = 0.95
 PREVIEW_MAX_PX: Final[int] = 1600
 PREVIEW_RESOLUTION_M: Final[float] = 0.25
@@ -69,8 +70,6 @@ PDAL_TIMEOUT_S: Final[int] = 3600
 LRM_MEAN_TOLERANCE: Final[float] = 0.05
 NORMALIZED_SLACK: Final[float] = 1e-6
 MAX_PRODUCT_MEMORY_GB: Final[float] = 8.0
-BLOCK_M: Final[float] = 1000.0
-BLOCK_HALO_M: Final[float] = 100.0
 OCCLUSION_BUFFER_M: Final[float] = 10.0
 GROUND_CLASSES: Final[tuple[int, ...]] = (2, 8, 20)
 
@@ -117,7 +116,6 @@ class TerrainResult:
     azimuths: tuple[int, ...] = HILLSHADE_AZIMUTHS
     stacks: tuple[Path, ...] = ()
     qa: Path | None = None
-    blocked: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,8 +156,10 @@ def _fill_nodata(dem: np.ndarray, valid: np.ndarray) -> np.ndarray:
     filled = fillnodata(dem.astype(np.float64), mask=mask, max_search_distance=1000.0)
     holes = ~np.isfinite(filled) | (filled <= SRC_NODATA_FLOOR)
     if holes.any():
-        indices = ndimage.distance_transform_edt(
-            ~valid, return_distances=False, return_indices=True
+        # cast: the return type widens to ``None`` only for return_distances.
+        indices = cast(
+            "np.ndarray",
+            ndimage.distance_transform_edt(~valid, return_distances=False, return_indices=True),
         )
         filled = np.where(holes, dem[tuple(indices)], filled)
     return filled.astype(np.float32)
@@ -191,8 +191,8 @@ def _hillshade(
 ) -> np.ndarray:
     """Horn hillshade (0-255) with edges computed by edge padding."""
     dzdx, dzdy = _horn_gradients(dem, xres, yres)
-    dzdx = dzdx * z_factor
-    dzdy = dzdy * z_factor
+    dzdx *= z_factor
+    dzdy *= z_factor
     normal = np.stack([-dzdx, -dzdy, np.ones_like(dzdx)], axis=-1)
     normal /= np.linalg.norm(normal, axis=-1, keepdims=True)
     azimuth = math.radians(azimuth_deg)
@@ -275,9 +275,7 @@ def sky_view_factor(
                 continue
             row_start = radius_px + row_offset
             col_start = radius_px + col_offset
-            neighbour = padded[
-                row_start : row_start + rows, col_start : col_start + cols
-            ]
+            neighbour = padded[row_start : row_start + rows, col_start : col_start + cols]
             rise = (neighbour - dem) / (step * resolution_m)
             direction = np.maximum(direction, rise)
         angle_grid = np.arctan(direction)
@@ -314,9 +312,7 @@ def _stack_for_products(
 ) -> np.ndarray:
     """Assemble one six-band stack from the shared products and an azimuth."""
     hillshade = products.hillshades[azimuth]
-    dem_norm = _percentile_normalize(
-        np.where(valid, products.dem, 0.0), valid
-    )
+    dem_norm = _percentile_normalize(np.where(valid, products.dem, 0.0), valid)
     slrm_values = np.where(np.isfinite(products.slrm), products.slrm, 0.0)
     slrm_norm = _percentile_normalize(slrm_values, valid)
     slope_norm = _percentile_normalize(products.slope, valid)
@@ -359,10 +355,7 @@ def _derive_products(raster: _DemRaster) -> _Products:
         stacks={},
         preview=_preview_rgb(hillshades[HILLSHADE_AZIMUTHS[-1]], slrm, valid),
     )
-    stacks = {
-        azimuth: _stack_for_products(base, azimuth, valid)
-        for azimuth in HILLSHADE_AZIMUTHS
-    }
+    stacks = {azimuth: _stack_for_products(base, azimuth, valid) for azimuth in HILLSHADE_AZIMUTHS}
     return _Products(
         dem=base.dem,
         slrm=base.slrm,
@@ -480,9 +473,7 @@ def _write_preview(path: Path, image: Image.Image) -> None:
 def _write_native_preview(out_dir: Path, products: _Products) -> Path:
     """Write a 2x nearest-neighbour QA preview at 0.25 m (not a measurement)."""
     image = products.preview
-    upsampled = image.resize(
-        (image.width * 2, image.height * 2), resample=Image.Resampling.NEAREST
-    )
+    upsampled = image.resize((image.width * 2, image.height * 2), resample=Image.Resampling.NEAREST)
     path = out_dir / "preview_0.25m.png"
     upsampled.save(path, optimize=True)
     return path
@@ -644,7 +635,6 @@ async def build_terrain(
         "height": raster.height,
         "valid_fraction": valid_fraction,
         "memory_estimate_gb": estimate,
-        "blocked": False,
         "ground": ground_report.to_dict() if ground_report is not None else {},
         "sample_polygon": sample_polygon_wgs84 or "",
         "nodata_in_sample_buffer": _nodata_in_buffer(
@@ -693,9 +683,7 @@ async def build_terrain(
             "svf_5m": "svf_5m.tif",
             "positive_openness_5m": "positive_openness_5m.tif",
             "slope": "slope.tif",
-            "stacks": {
-                str(azimuth): f"stack_az{azimuth}.tif" for azimuth in HILLSHADE_AZIMUTHS
-            },
+            "stacks": {str(azimuth): f"stack_az{azimuth}.tif" for azimuth in HILLSHADE_AZIMUTHS},
             "stack": "stack.tif",
             "preview": "preview.png",
             "preview_meta": "preview.json",
@@ -728,7 +716,6 @@ async def build_terrain(
         azimuths=HILLSHADE_AZIMUTHS,
         stacks=stacks,
         qa=out_dir / "terrain_qa.json",
-        blocked=False,
     )
 
 
@@ -743,10 +730,10 @@ def _nodata_in_buffer(
         nodata = ds.nodata if ds.nodata is not None else NODATA
         transform = ds.transform
         valid = np.isfinite(band) & (band != nodata) & (band > SRC_NODATA_FLOOR)
-    if sample_polygon_wgs84:
-        from shapely import wkt  # noqa: PLC0415 - optional path
+    if sample_polygon_wgs84 is not None and bool(sample_polygon_wgs84):
+        from shapely import wkt
 
-        from .hires import project_geometry  # noqa: PLC0415
+        from earthmark.hires import project_geometry
 
         geometry = wkt.loads(sample_polygon_wgs84)
         metric = project_geometry(geometry, raster.crs.to_string())
@@ -835,7 +822,7 @@ async def validate_terrain(out_dir: Path) -> list[str]:
     return await asyncio.to_thread(_validate_terrain_sync, Path(out_dir))
 
 
-def _validate_terrain_sync(out_dir: Path) -> list[str]:  # noqa: PLR0912 - flat checks
+def _validate_terrain_sync(out_dir: Path) -> list[str]:
     errors: list[str] = list(synthetic_ramp_errors())
     required = [
         "stack.tif",
@@ -921,17 +908,19 @@ def _classification_stats(paths: Sequence[Path]) -> dict[str, int]:
     if executable is None:
         return {}
     pipeline = [{"type": "readers.las", "filename": str(path)} for path in paths]
-    pipeline.append(
-        {
-            "type": "filters.stats",
-            "dimensions": "Classification",
-            "enumerate": "Classification",
-        }
+    pipeline.extend(
+        (
+            {
+                "type": "filters.stats",
+                "dimensions": "Classification",
+                "enumerate": "Classification",
+            },
+            {"type": "writers.null"},
+        )
     )
-    pipeline.append({"type": "writers.null"})
     with tempfile.TemporaryDirectory(prefix="earthmark-class-stats-") as tmp:
         metadata = Path(tmp) / "class_stats.json"
-        result = subprocess.run(  # noqa: S603 - executable resolved above
+        result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] - executable resolved above
             [executable, "pipeline", "--stdin", "--metadata", str(metadata)],
             input=json.dumps(pipeline),
             text=True,
@@ -943,14 +932,14 @@ def _classification_stats(paths: Sequence[Path]) -> dict[str, int]:
             return {}
         try:
             payload = json.loads(metadata.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except OSError, json.JSONDecodeError:
             return {}
     counts: dict[str, int] = {}
     try:
         stats = payload["stages"]["filters.stats"]["statistic"][0]
         for entry in stats.get("counts", []):
             counts[str(entry["value"])] = int(entry["count"])
-    except (KeyError, IndexError, TypeError, ValueError):
+    except KeyError, IndexError, TypeError, ValueError:
         return {}
     return counts
 
@@ -969,8 +958,8 @@ def _pdal_pipeline(
     if use_smrf:
         stages.append({"type": "filters.smrf"})
     limits = ",".join(f"Classification[{value}:{value}]" for value in classes)
-    stages.append({"type": "filters.range", "limits": limits})
-    stages.append(
+    tail: list[dict[str, object]] = [
+        {"type": "filters.range", "limits": limits},
         {
             "type": "writers.gdal",
             "filename": str(dest),
@@ -980,8 +969,9 @@ def _pdal_pipeline(
             "window_size": 3,
             "nodata": NODATA,
             "data_type": "float32",
-        }
-    )
+        },
+    ]
+    stages.extend(tail)
     return stages
 
 
@@ -991,7 +981,7 @@ def _run_pdal(pipeline: Sequence[dict[str, object]]) -> None:
         msg = "pdal executable not found on PATH"
         raise TerrainError(msg)
     payload = json.dumps(list(pipeline))
-    result = subprocess.run(  # noqa: S603 - executable resolved above
+    result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] - executable resolved above
         [executable, "pipeline", "--stdin"],
         input=payload,
         text=True,

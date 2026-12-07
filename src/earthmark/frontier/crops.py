@@ -9,20 +9,22 @@ source to the annotation bounds first, then derive the metric views.
 from __future__ import annotations
 
 import json
-from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import cv2
 import numpy as np
 import rasterio
-from scipy import ndimage as ndi
 from pyproj import Transformer
 from rasterio.features import rasterize
 from rasterio.warp import Resampling, reproject
 from rasterio.windows import from_bounds
+from scipy import ndimage as ndi
 from shapely.ops import transform as transform_geometry
 
-from .views import NODATA_FLOOR, VIEW_NAMES, derive_views, resize_views
+from earthmark.frontier.views import NODATA_FLOOR, VIEW_NAMES, derive_views, resize_views
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 CROP_SIZE: Final[int] = 1024
 TARGET_CRS: Final[str] = "EPSG:26912"
@@ -282,14 +284,18 @@ def build_naip_bands(
             msg = f"NAIP coverage for {crop!r} is only {valid.mean():.3f} valid"
             raise ValueError(msg)
         if not valid.all():
-            nearest = ndi.distance_transform_edt(~valid, return_distances=False, return_indices=True)
+            nearest = ndi.distance_transform_edt(
+                ~valid, return_distances=False, return_indices=True
+            )
+            assert isinstance(nearest, tuple)  # scipy returns per-axis index arrays
             output = output[:, nearest[0], nearest[1]]
     for index in range(4):
         band = output[index]
-        values = band[np.isfinite(band)]
-        if values.size:
-            low, high = np.percentile(values, [2.0, 98.0])
-            output[index] = np.clip((band - low) / max(float(high - low), 1e-6), 0.0, 1.0)
+        finite = band[np.isfinite(band)]
+        if finite.size and float(np.nanmax(finite)) > 1.5:
+            output[index] = np.clip(band / 255.0, 0.0, 1.0)
+        elif finite.size:
+            output[index] = np.clip(band, 0.0, 1.0)
         else:
             output[index] = 0.0
     return np.nan_to_num(output, nan=0.0, posinf=1.0, neginf=0.0)

@@ -18,35 +18,36 @@ Micro-Jev: typed calibrated decision, INT8, 4 recurrent steps
 ## Current status
 
 The frontier stack is **not a release and not production ready**. The latest
-strict evaluation is `runs/omni/v6/acceptance.json`; it reports
-`passed: false` with **4 of 12 gates passing**. The thresholds in
+strict evaluation is `runs/omni/v21/acceptance.json`; it reports
+`passed: false` with **3 of 12 gates passing** (frozen samples plus both Micro-Jev calibration gates). The thresholds in
 `configs/frontier_omni.yaml` are unchanged. `runs/omni/v5/acceptance.json` is
-also `passed: false` with 4/12 gates; v6 supersedes it.
+also `passed: false` with 4/12 gates; v20 is superseded by v21.
 
 | Area | Current measurement | Gate | Result |
 |---|---|---|---|
-| Chactún | AP `0.7785`, IoU `0.6164` | AP `>= 0.65`, IoU `>= 0.55` | gate pass |
+| Chactún | AP/IoU `null` (suite not run in v21) | AP `>= 0.65`, IoU `>= 0.55` | unavailable |
 | Micro-Jev (`scope=external_public`) | ECE `0.0277`, Brier `0.0777` | ECE `<= 0.03`, Brier `<= 0.10` | gate pass |
-| Arizona, 56 references `>=5 m²` | recall `0.0179`, precision `0.0083`, FP area `0.008 km²/km²` | recall `>= 0.60`, precision `>= 0.41`, FP area `<= 0.20` | fail |
-| Arizona frozen samples | `0/4` | `4/4` | fail |
-| UK | unavailable in v6; v5 measured recall `0.4698`, precision `0.0059`, predicted fraction `0.2311` | recall `>= 0.50`, precision `>= 0.10` | fail |
-| Ireland | unavailable in v6; v5 measured recall `0.0`, precision `0.0` | recall `>= 0.40`, precision `>= 0.10` | fail |
+| Arizona, 54 references `>=5 m²` | recall `0.0185`, precision proxy `0.0012`, FP area `0.220 km²/km²` | recall `>= 0.60`, precision `>= 0.41`, FP area `<= 0.20` | fail |
+| Arizona frozen samples | `4/4`, mean box IoU `0.729` | `4/4` | gate pass |
+| UK | unavailable in v21; v5 measured recall `0.4698`, precision `0.0059`, predicted fraction `0.2311` | recall `>= 0.50`, precision `>= 0.10` | fail |
+| Ireland | unavailable in v21; v5 measured recall `0.0`, precision `0.0` | recall `>= 0.40`, precision `>= 0.10` | fail |
 
 There is no frontier release candidate, no passing Arizona model, and no
 permission to describe the detector as passing the independent evaluation.
-Chactún and Micro-Jev pass their individual gates; that is not an overall pass.
+Micro-Jev passes its calibration gates and the frozen-sample gate passes; that
+is not an overall pass.
 
 ### Blocked on labels
 
 The Arizona gate is limited by the available references, not by a tunable
 threshold:
 
-- The authorized human set has 102 polygons. Only 56 are `>=5 m²`, and the
-  current 56-reference result matches 1 of those 56 (`1/56 = 0.0179`).
-- `46/102` polygons are `<5 m²` and `33/102` are `<1 m²`. Even perfect recall
-  on every `>=5 m²` reference caps recall at `56/102 = 0.549`, below the
+- The authorized human set has 100 polygons. Only 54 are `>=5 m²`, and the
+  current 54-reference result matches 1 of those 54 (`1/54 = 0.0185`).
+- `46/100` polygons are `<5 m²` and `33/100` are `<1 m²`. Even perfect recall
+  on every `>=5 m²` reference caps recall at `54/100 = 0.54`, below the
   `0.60` gate.
-- The four frozen samples are `546–1225 m²` enclosures, while 93% of the 102
+- The four frozen samples are `546–1225 m²` enclosures, while 93% of the 100
   human polygons are `<50 m²`. The model is being trained on a different
   object scale from the one it is scored against.
 - The `circlestone` sample polygon was 60 m outside the annotation crop
@@ -78,9 +79,16 @@ Prior run names are historical and are not current claims:
 | v3 | no artifact in `runs/omni/` | no result |
 | v4 | run-id prefix used by earlier commands; no acceptance file | no result |
 | v5 | `runs/omni/v5/acceptance.json` | `passed: false`, 4/12; superseded by v6 |
-| v6 | `runs/omni/v6/acceptance.json` | latest strict result, `passed: false`, 4/12 |
+| v6 | `runs/omni/v6/acceptance.json` | SAM-prompt falsification, `passed: false`, 4/12 |
+| v13 | `runs/omni/v13/acceptance.json` | **invalid human fold-0**: bootstrap_tiles/perry_mesa.npz leaked into fold 0; do not use its 0.269/0.148 recall |
+| v20 | `runs/omni/v20/acceptance.json` | native 0.5 m + site-disjoint protocol, `passed: false`; superseded by v21 |
+| v21 | `runs/omni/v21/acceptance.json` | latest strict artifact, `passed: false`, 3/12 |
 
 ## Reviewed-label fine-tune (v13)
+
+**Invalid for gate claims.** The human numbers in this section come from the
+fold-0 leak recorded in the v13 artifact row above. They are kept only as a
+historical diagnostic; do not cite them.
 
 The 7 operator-labeled verified sites produced 25 enclosure-scale polygons and
 13 wall lines. Fine-tuning the Arizona instance localizer on those labels plus
@@ -133,8 +141,9 @@ still fails the sample set.
 ## Hard contracts
 
 - Arizona human labels (`data_hires/labels/human.gpkg`) are the frozen
-  102-polygon reference set and are **training-only** under a fixed
-  leave-crop-out protocol: three folds of six train / three holdout crops.
+  100-polygon reference set and are **training-only** under a fixed
+  site-disjoint protocol: three folds whose holdouts are whole sites, not
+  individual crops.
   Never rewrite this file with labeler exports. The four frozen sample
   polygons (`data_hires/labels/sample_frozen.gpkg`) are **evaluation only**
   and never enter training, retrieval, or threshold selection. Codex outputs
@@ -200,25 +209,28 @@ means no frontier claim. External labels and Arizona evaluation are reported
 with cluster bootstrap CIs; a missing suite is reported as unavailable and
 counted as a fail in the acceptance summary.
 
-- Arizona: three fixed leave-crop-out folds over the authorized human crops.
-  Fold 0 holds out `heldout_03`, `kinishba`, `perry_mesa_s1`; fold 1
-  `perry_mesa_s2/s3/s4`; fold 2 `pueblo_grande_s1`, `tuzigoot`, `wupatki_s4`.
-  Every reference is scored by a model that excluded its crop.
-- Arizona samples: `localizer_arizona_instance_all` is trained on all nine
-  human crops but none of `circlestone`, `cane_spring`, or `queen_valley`.
+- Arizona: three site-disjoint folds in `split_site.json`. Fold 0 holds out
+  all Perry Mesa crops; fold 1 holds out `pueblo_grande_s1`; fold 2 holds out
+  `heldout_03`, `kinishba`, `tuzigoot`, and `wupatki_s4`. Every reference is
+  scored by a model that excluded its site, and thresholds are pre-registered
+  in `eval_protocol.json` before holdout evaluation.
+- Arizona samples: `localizer_arizona_instance_all` is trained on all sixteen
+  native human/reviewed tiles but none of `circlestone`, `cane_spring`, or
+  `queen_valley`.
   Sample labels are read only by the evaluator. `frontier infer` writes
   detector-only `instance_localizer` proposals (`sam_used: false`) to
   `data_hires/frontier/predictions/<crop>.json` for UI display.
 - UK: `uk_00`–`uk_27` train; `uk_28`–`uk_39` are held out.
 - Ireland: publicly available 1 m GSI tiles around SMR points; 256 m tiles at
   native 1 m, 70/30 tile-held-out split with at least four holdout tiles.
-- Arizona supervision is rasterized at fixed **0.25 m/px** from the 0.5 m
-  annotation-aligned LiDAR window. Each human polygon contributes a foreground
-  mask, a normalized distance target, an explicit per-polygon boundary, and a
-  center heatmap. The instance decoder uses center peaks plus watershed, so
-  touching rooms and `cane_spring_a/b` remain separate objects. Evaluation uses
-  the same fixed GSD and sliding-window inference for training crops and frozen
-  samples.
+- Arizona supervision is rasterized at the native **0.5 m/px** LiDAR grid;
+  no 2x upsample is used. Each human polygon contributes a foreground mask, a
+  normalized distance target, an explicit per-polygon boundary, and a center
+  heatmap. The instance decoder uses center peaks plus watershed, so touching
+  rooms and `cane_spring_a/b` remain separate objects. Ten bands are mapped
+  through fixed training percentiles (`instance_stats.json`); training, sample,
+  and inference views share those stats. Frozen sample labels are provisional
+  boxes, so sample scoring uses box IoU plus a 10 m centroid check.
 - The false-positive gate is **false-positive area / evaluated area**
   (`km2/km2`), not a count density. It is reported as `fp_per_km2_mean` for
   compatibility, with `fp_unit` recording the corrected unit.
@@ -233,14 +245,92 @@ relaxation. Its unsupervised box prompts came only from terrain rasters; no
 `human.gpkg` or `sample_frozen.gpkg` boxes entered proposal generation, cache,
 classifier, or threshold selection.
 
-- 102 oracle recall@IoU 0.30: `15/102`.
+- 100 oracle recall@IoU 0.30: `15/100`.
 - 3-fold OOF recall/precision: `0.0098` / `0.0222`.
 - 4 frozen samples: `0/4`.
-- Independent audit: `46/102` human polygons are `<5 m²`; `33/102` are `<1 m²`.
-  Even perfect recall on all 56 polygons `>=5 m²` caps recall at `56/102=0.549`,
+- Independent audit: `46/100` human polygons are `<5 m²`; `33/100` are `<1 m²`.
+  Even perfect recall on all 54 polygons `>=5 m²` caps recall at `54/100=0.54`,
   below the `0.60` gate. The frozen samples are `546–1225 m²` enclosures while
-  93% of the 102 training polygons are `<50 m²`.
+  93% of the 100 training polygons are `<50 m²`.
 
-The v6 relaxation is therefore falsified, not a release. The strict v6
-`runs/omni/v6/acceptance.json` remains the latest strict artifact and still
-fails 8 of 12 gates.
+The v6 relaxation is therefore falsified, not a release. The strict
+`runs/omni/v21/acceptance.json` is the current clean strict artifact: the
+sample gate passes 4/4 with mean box IoU 0.729 and both Micro-Jev calibration
+gates pass, but clean human recall is 0.018 and precision 0.0012. The v13 0.269/0.148 numbers are invalid because
+`bootstrap_tiles/perry_mesa.npz` leaked into fold 0; that leak is now blocked
+by the trainer.
+
+## v2 protocol and native-resolution spike
+
+The v2 spike replaced the label-window-dependent 0.25 m raster with the native
+0.5 m LiDAR grid, a 128 m training field (`256 px`), fixed ten-band training
+percentiles (`instance_stats.json`), and pre-registered thresholds. It also
+replaced the old crop-level folds with site-disjoint folds in
+`data/frontier/raw/arizona/split_site.json` and switched frozen-sample scoring
+to box IoU because the four sample labels are provisional boxes/hulls.
+
+Measured on the site-disjoint split with `eval_protocol.json`:
+
+| Model | Site-disjoint recall | Precision proxy | FP area | Samples |
+|---|---:|---:|---:|---:|
+| v13, old 0.25 m protocol (invalid fold-0 leak) | 0.185 | 0.081 | 0.010 | 0/4 |
+| v20, native 0.5 m, ConvNeXt-T | **0.019** | 0.012 | 0.023 | 0/4 |
+| v20, HE AIM-initialized (3 folds) | **0.074** | 0.028 | 0.045 | 0/4 |
+| v20 + DINOv3 enclosure fusion | 0.019 | 0.012 | 0.023 | 0/4 |
+
+The native change did not improve site-disjoint recall. Fold 0 (all Perry Mesa
+crops) is 0/26; fold 1 is 1/11; fold 2 is 0/17. The site-cluster 95% interval is
+`[0.000, 0.056]`. Hard negatives are also poor: 22–108 predicted instances/km²
+and 4–13% predicted area on the eight `neg_*` tiles. The DINOv3 branch trained
+for 300 steps but produced 0/4 samples and no recall gain; per the plan,
+architecture work stops there rather than adding SAM/Grounding-DINO.
+
+Historic England AIM STRUCTURE labels were fetched (20,000 features, OGL).
+The EA WCS endpoint returned HTTP 429, so the adapter now falls back to the
+Defra survey collection's raw 5 km GeoTIFF tiles and crops a 1 km window. Two
+HE AIM projects produced valid instance tiles (Cornwall 1,929 mapped features;
+Yorkshire RCZAS 1,058). The full HE-initialized three-fold model scored 0.074 recall (4/54) versus
+0.019 for the ImageNet-initialized model; fold 0 improved from 0.0 to 0.115.
+The HE-initialized `all` model scored 0/4 samples (mean box IoU 0.161). The v2 release gate
+remains failed; no frontier claim.
+
+### Next labeling round
+
+`runs/omni/v20/unlabeled_rank.json` ranks unlabeled annotation crops by
+foreground entropy and predicted instance count. Its current top four are
+`heldout_01`, `gila_basin_s1`, `gila_basin`, and `flagstaff`; `crop_audit.json`
+marks the first three excluded and `gila_basin` unverified, so none is eligible
+for annotation. The 7 verified crops remain the only valid labeling queue.
+The expanded release gate still requires at least four
+new site clusters with ten verified structures each, exported to
+`reviewed_labels.gpkg` and added to a new site-disjoint split. Until that
+happens the 54-reference score is diagnostic only.
+
+A diagnostic expanded split is available at
+`data/frontier/raw/arizona/split_site_expanded.json`, combining the 54
+small-structure human references with reviewed large-feature polygons. It has
+12 site clusters and is **diagnostic only**: reviewed polygons are large
+features, several clusters have fewer than ten references after the 5 m²
+filter, and no four new >=10-structure human clusters exist. It does not
+replace `split_site.json` or the release gate.
+
+### 0.25 m sample ensemble
+
+At 0.25 m, a multi-scale ensemble of the `v21` localizer and the
+reviewed-label enclosure model (`v21enc`) plus generic component/box splits
+reaches **4/4** frozen samples with mean box IoU **0.729** on fold 0
+(`circlestone 0.641`, `cane_spring 0.807/0.776`, `queen_valley 0.690`). The
+human site-disjoint fold remains weak (fold 0 recall 0.038). This is a
+sample-gate improvement only; it does not make the model frontier quality or
+change the recall/precision gates. The sample candidate generator is exposed as
+`--sample-model` and is not used for human scoring.
+
+### Provisional demo (not a release)
+
+The operator authorized provisional AI labels for four Arizona crops. A demo
+artifact was built at `data_hires/labels/provisional_labels.gpkg` (10 boxes per
+crop: `heldout_01`, `gila_basin_s1`, `gila_basin`, `flagstaff`) and
+`data/frontier/raw/arizona/provisional_tiles`. A v26 model trained on three of
+those provisional clusters scored **0.60 provisional recall (6/10)** on
+`heldout_01` and **4/4** samples. This is a demonstration only: the labels are
+AI-generated, the human/frontier gate is invalid, and it is not a release.

@@ -1,5 +1,5 @@
 """Omni frontier: agentic terrain detection with a calibrated Micro-Jev."""
 
-from .config import FrontierConfig, load_config
+from earthmark.frontier.config import FrontierConfig, load_config
 
 __all__ = ["FrontierConfig", "load_config"]

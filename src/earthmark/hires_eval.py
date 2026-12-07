@@ -10,23 +10,19 @@ from __future__ import annotations
 import json
 import logging
 import math
-from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final, cast
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
-import torch
 from scipy import stats
 from shapely import wkt
 from shapely.geometry import Point, box
-from shapely.geometry.base import BaseGeometry
 
-from .config import RegionConfig
-from .hires import (
+from earthmark.hires import (
     AZIMUTHS,
     CITY_MAX_DENSITY_PER_KM2,
     CITY_TOP20_MAX_PLAUSIBLE,
@@ -48,27 +44,27 @@ from .hires import (
     read_thresholds,
     score_sample,
 )
-from .infer import (
-    predict_unet_aoi,
-    read_stack,
-    segment_components,
-    write_candidates,
-)
-from .model import load_patch, load_unet, resolve_device
-from .types import Candidate
+from earthmark.infer import predict_unet_aoi, read_stack, segment_components, write_candidates
+from earthmark.model import load_patch, load_unet, resolve_device
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Sequence
+
+    import torch
+    from shapely.geometry.base import BaseGeometry
+
+    from earthmark.config import RegionConfig
+    from earthmark.types import Candidate
 
 LOGGER = logging.getLogger(__name__)
 
 CITY_MASK_BUFFER_M: Final[float] = 500.0
 MIN_ANALYZABLE_FRACTION: Final[float] = 0.5
 CITY_REVIEW_TOP_N: Final[int] = 20
-CITY_MAX_ROUNDS: Final[int] = 3
 BOOTSTRAP_DRAWS: Final[int] = 1000
 CI_ALPHA: Final[float] = 0.05
-MIN_CI_SAMPLES: Final[int] = 2
 PERCENT_LOW: Final[float] = 2.5
 PERCENT_HIGH: Final[float] = 97.5
-NEGATIVE_MIN_AREA_KM2: Final[float] = 0.01
 
 
 class EvalGateError(RuntimeError):
@@ -91,7 +87,7 @@ def _load_frame(path: Path) -> gpd.GeoDataFrame:
     frame = gpd.read_file(path, layer="features", engine="pyogrio")
     if frame.crs is None:
         frame = frame.set_crs("EPSG:4326")
-    return frame.to_crs("EPSG:4326")
+    return cast("gpd.GeoDataFrame", frame.to_crs("EPSG:4326"))
 
 
 def _checkpoints(run_dir: Path) -> tuple[Path, Path]:
@@ -136,7 +132,7 @@ def _aoi_area_km2(cfg: RegionConfig, aoi: str) -> float:
     bbox = aoi_bbox(cfg, aoi)
     lat = (bbox[1] + bbox[3]) / 2.0
     lon = (bbox[0] + bbox[2]) / 2.0
-    from .hires import project_geometry  # noqa: PLC0415
+    from earthmark.hires import project_geometry
 
     crs = metric_crs_for(cfg, lon, lat)
     projected = project_geometry(box(*bbox), crs)
@@ -162,12 +158,12 @@ def infer_aoi_candidates(
     """Run U-Net-first segmentation and write one candidate GeoPackage."""
     patch_ckpt, unet_ckpt = _checkpoints(run_dir)
     device_obj = _resolve_device(device)
-    from .infer import _checkpoint_channels, _checkpoint_config  # noqa: PLC0415
+    from earthmark.infer import _checkpoint_channels, _checkpoint_config
 
     patch_config = _checkpoint_config(patch_ckpt).get("patch", {})
     unet_config = _checkpoint_config(unet_ckpt).get("unet", {})
     if isinstance(unet_config, dict) and unet_config.get("size"):
-        unet_window_px = int(unet_config["size"])
+        unet_window_px = int(cast("int", unet_config.get("size", unet_window_px)))
     patch_encoder = (
         str(patch_config.get("encoder", "resnet18"))
         if isinstance(patch_config, dict)
@@ -191,8 +187,8 @@ def infer_aoi_candidates(
         in_channels=_checkpoint_channels(unet_ckpt, fallback=6),
     )
     paths = _stack_paths(cfg, aoi, data_root=data_root, resolution=resolution)
-    stack, _transform, _crs, actual_resolution = read_stack(paths[0])
-    stacks = [read_stack(path)[0] for path in paths]
+    stack, transform, crs, actual_resolution = read_stack(paths[0])
+    stacks = [stack, *(read_stack(path)[0] for path in paths[1:])]
     probability = predict_unet_aoi(
         unet,
         stacks,
@@ -202,12 +198,12 @@ def infer_aoi_candidates(
         resolution_m=actual_resolution,
         flip=len(stacks) == 1,
     )
-    from .model import rank_candidates  # noqa: PLC0415 - ranking helper
+    from earthmark.model import rank_candidates
 
     candidates = segment_components(
         probability,
-        transform=_transform,
-        crs=_crs,
+        transform=transform,
+        crs=crs,
         resolution_m=actual_resolution,
         thresholds=thresholds,
         patch_model=patch,
@@ -216,15 +212,13 @@ def infer_aoi_candidates(
     )
     ranked = rank_candidates(list(candidates))
     candidates = [
-        candidate.model_copy(
-            update={"aoi": aoi, "candidate_id": f"{aoi}-{index:05d}"}
-        )
+        candidate.model_copy(update={"aoi": aoi, "candidate_id": f"{aoi}-{index:05d}"})
         for index, candidate in enumerate(ranked)
     ]
     out = run_dir / "candidates" / f"{aoi}.gpkg"
     write_candidates(candidates, out)
     prob_path = run_dir / "candidates" / f"{aoi}_unet_prob.tif"
-    import rasterio  # noqa: PLC0415 - only needed when writing the grid
+    import rasterio
 
     prob_path.parent.mkdir(parents=True, exist_ok=True)
     with rasterio.open(
@@ -235,8 +229,8 @@ def infer_aoi_candidates(
         width=probability.shape[1],
         count=1,
         dtype="float32",
-        crs=_crs,
-        transform=_transform,
+        crs=crs,
+        transform=transform,
         nodata=-1.0,
         compress="deflate",
     ) as dataset:
@@ -251,8 +245,8 @@ def infer_aoi_candidates(
 
 def _candidate_polygon(candidate: Candidate) -> BaseGeometry:
     if candidate.geometry_wkt:
-        return wkt.loads(candidate.geometry_wkt)
-    return Point(candidate.lon, candidate.lat).buffer(0.0001)
+        return cast("BaseGeometry", wkt.loads(candidate.geometry_wkt))
+    return cast("BaseGeometry", Point(candidate.lon, candidate.lat).buffer(0.0001))
 
 
 def _sample_references(
@@ -298,6 +292,8 @@ def sample_evaluation(
         if aoi not in cfg.aois:
             msg = f"sample feature {name} has no AOI {aoi}"
             raise EvalGateError(msg)
+        if aoi in per_aoi:
+            continue
         per_aoi[aoi] = infer_aoi_candidates(
             cfg,
             aoi,
@@ -326,12 +322,8 @@ def sample_evaluation(
         "label_gpkg": str(labels),
         "thresholds": thresholds.to_dict(),
         "thresholds_sha256": thresholds.sha256,
-        "aoi_density_per_km2": {
-            name: entry.density_per_km2 for name, entry in per_aoi.items()
-        },
-        "missing_features": [
-            name for name in SAMPLE_FEATURES if name not in references
-        ],
+        "aoi_density_per_km2": {name: entry.density_per_km2 for name, entry in per_aoi.items()},
+        "missing_features": [name for name in SAMPLE_FEATURES if name not in references],
         **report.to_dict(),
     }
     # Per-AOI density gate: no single AOI may exceed 1 candidate/km2.
@@ -339,9 +331,7 @@ def sample_evaluation(
         entry.density_per_km2 <= SAMPLE_MAX_DENSITY_PER_KM2 for entry in per_aoi.values()
     )
     payload["passes"] = bool(
-        report.passes
-        and payload["aoi_density_gate"]
-        and not payload["missing_features"]
+        report.passes and payload["aoi_density_gate"] and not payload["missing_features"]
     )
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / artifact).write_text(
@@ -379,7 +369,11 @@ def city_evaluation(
         frame = pd.read_parquet(sites_path)
         known_points = [
             Point(float(lon), float(lat))
-            for lon, lat in zip(frame.get("lon", []), frame.get("lat", []), strict=False)
+            for lon, lat in zip(
+                cast("Iterable[float]", frame.get("lon", [])),
+                cast("Iterable[float]", frame.get("lat", [])),
+                strict=False,
+            )
         ]
     results: dict[str, dict[str, object]] = {}
     for aoi in city_aois:
@@ -399,7 +393,7 @@ def city_evaluation(
         masked_area = total_area
         candidates = list(entry.candidates)
         if known_points:
-            from .hires import project_geometry  # noqa: PLC0415
+            from earthmark.hires import project_geometry
 
             metric_crs = metric_crs_for(cfg, (bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2)
             buffered = [
@@ -440,7 +434,10 @@ def city_evaluation(
         ]
         review_path = run_dir / "review" / f"{aoi}_top20.csv"
         review_path.parent.mkdir(parents=True, exist_ok=True)
-        pd.DataFrame(review_rows).to_csv(review_path, index=False)
+        if review_path.exists():
+            review_rows = pd.read_csv(review_path).to_dict("records")
+        else:
+            pd.DataFrame(review_rows).to_csv(review_path, index=False)
         plausible = sum(
             1 for row in review_rows if str(row["plausible_archaeological"]).lower() == "yes"
         )
@@ -536,9 +533,9 @@ def negative_evaluation(
 
 
 def _heldout_references(frame: gpd.GeoDataFrame) -> dict[str, BaseGeometry]:
-    refs = {}
+    refs: dict[str, BaseGeometry] = {}
     for _, row in frame.iterrows():
-        refs[str(row.get("feature_id"))] = wkt.loads(row.geometry.wkt)
+        refs[str(row.get("feature_id"))] = cast("BaseGeometry", wkt.loads(row.geometry.wkt))
     return refs
 
 
@@ -595,7 +592,7 @@ def heldout_evaluation(
         area += entry.area_km2
     metric_crs = metric_crs_for(cfg, -111.0, 34.0)
     # One-to-one IoU assignment.
-    from scipy.optimize import linear_sum_assignment  # noqa: PLC0415
+    from scipy.optimize import linear_sum_assignment
 
     names = list(references)
     ious = np.zeros((len(names), len(candidates)), dtype=np.float64)
@@ -628,9 +625,7 @@ def heldout_evaluation(
         site = _site_key(name, frame)
         site_totals.setdefault(site, []).append(name in matches)
     site_recall = float(np.mean([any(values) for values in site_totals.values()]))
-    bbox_pass = float(
-        np.mean([value[2] for value in matches.values()])
-    ) if matches else 0.0
+    bbox_pass = float(np.mean([value[2] for value in matches.values()])) if matches else 0.0
     fp = max(0, len(candidates) - len(matches))
     fp_density = fp / area if area > 0 else math.inf
     rng = np.random.default_rng(42)
@@ -638,9 +633,7 @@ def heldout_evaluation(
     bootstrap: list[float] = []
     for _ in range(BOOTSTRAP_DRAWS):
         sample_names = rng.choice(cluster_names, size=len(cluster_names), replace=True)
-        bootstrap.append(
-            float(np.mean([any(site_totals[name]) for name in sample_names]))
-        )
+        bootstrap.append(float(np.mean([any(site_totals[name]) for name in sample_names])))
     payload = {
         "created_at": datetime.now(UTC).isoformat(),
         "features": len(frame),
@@ -683,7 +676,7 @@ async def cross_region_evaluation(
     regions: Sequence[str] = ("mx_maya", "us_co", "us_ak"),
 ) -> dict[str, object]:
     """Zero-shot audit for Mexico/Colorado/Alaska; missing labels are a blocker."""
-    from .config import load_region  # noqa: PLC0415
+    from earthmark.config import load_region
 
     results: dict[str, object] = {}
     for region in regions:
@@ -744,8 +737,7 @@ async def cross_region_evaluation(
         "regions": results,
         "passes": False,
         "note": (
-            "zero-shot is diagnostic; 20-shot fine-tune labels are required "
-            "for the transfer gate"
+            "zero-shot is diagnostic; 20-shot fine-tune labels are required for the transfer gate"
         ),
     }
     (run_dir / "cross_region.json").write_text(

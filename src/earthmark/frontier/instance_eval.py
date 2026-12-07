@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any, Final
+from pathlib import Path  # ruff: ignore[typing-only-standard-library-import]
+from typing import Any, Final, cast
 
 import cv2
 import numpy as np
@@ -12,8 +12,8 @@ from scipy import ndimage as ndi
 from skimage.feature import peak_local_max
 from skimage.segmentation import watershed
 
-from .instance_data import INSTANCE_PATCH
-from .instance_model import load_instance_localizer
+from earthmark.frontier.instance_data import INSTANCE_PATCH
+from earthmark.frontier.instance_model import load_instance_localizer
 
 STRIDE: Final[int] = 128
 MIN_INSTANCE_PX: Final[int] = 36
@@ -24,20 +24,23 @@ def _predict_maps_single_scale(
     views: np.ndarray,
     *,
     device: str | None,
+    patch_size: int = INSTANCE_PATCH,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    runtime_device = torch.device(device) if device else next(model.parameters()).device
+    runtime_device = (
+        torch.device(device) if device not in {None, ""} else next(model.parameters()).device
+    )
     height, width = views.shape[1:]
-    pad_h = max(INSTANCE_PATCH, ((height + STRIDE - 1) // STRIDE) * STRIDE)
-    pad_w = max(INSTANCE_PATCH, ((width + STRIDE - 1) // STRIDE) * STRIDE)
+    pad_h = max(patch_size, ((height + STRIDE - 1) // STRIDE) * STRIDE)
+    pad_w = max(patch_size, ((width + STRIDE - 1) // STRIDE) * STRIDE)
     canvas = np.zeros((views.shape[0], pad_h, pad_w), dtype=np.float32)
     canvas[:, :height, :width] = views
     accum = np.zeros((4, pad_h, pad_w), dtype=np.float32)
     counts = np.zeros((pad_h, pad_w), dtype=np.float32)
     model.eval()
     with torch.no_grad():
-        for y in range(0, pad_h - INSTANCE_PATCH + 1, STRIDE):
-            for x in range(0, pad_w - INSTANCE_PATCH + 1, STRIDE):
-                patch = canvas[:10, y : y + INSTANCE_PATCH, x : x + INSTANCE_PATCH]
+        for y in range(0, pad_h - patch_size + 1, STRIDE):
+            for x in range(0, pad_w - patch_size + 1, STRIDE):
+                patch = canvas[:10, y : y + patch_size, x : x + patch_size]
                 tensor = torch.from_numpy(patch[None]).to(runtime_device)
                 rotated = torch.stack(
                     [torch.rot90(tensor[0], turns, dims=(1, 2)) for turns in range(4)]
@@ -59,8 +62,8 @@ def _predict_maps_single_scale(
                             ]
                         )
                     )
-                accum[:, y : y + INSTANCE_PATCH, x : x + INSTANCE_PATCH] += np.mean(maps, axis=0)
-                counts[y : y + INSTANCE_PATCH, x : x + INSTANCE_PATCH] += 1.0
+                accum[:, y : y + patch_size, x : x + patch_size] += np.mean(maps, axis=0)
+                counts[y : y + patch_size, x : x + patch_size] += 1.0
     counts = np.maximum(counts, 1.0)
     accum /= counts[None]
     return (
@@ -71,16 +74,18 @@ def _predict_maps_single_scale(
     )
 
 
-def _predict_maps(
+def _predict_scale_maps(
     model: torch.nn.Module,
     views: np.ndarray,
     *,
     device: str | None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    fine = _predict_maps_single_scale(model, views, device=device)
+    patch_size: int = INSTANCE_PATCH,
+) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray], tuple[np.ndarray, ...]]:
+    """Return full-resolution fine maps and the resized half-resolution maps."""
+    fine = _predict_maps_single_scale(model, views, device=device, patch_size=patch_size)
     height, width = views.shape[1:]
     if min(height, width) < 256:
-        return fine
+        return fine, fine
     half_h = max(64, round(height * 0.5))
     half_w = max(64, round(width * 0.5))
     coarse_views = np.stack(
@@ -90,11 +95,50 @@ def _predict_maps(
         ],
         axis=0,
     )
-    coarse = _predict_maps_single_scale(model, coarse_views, device=device)
-    return tuple(
-        0.5 * f_map + 0.5 * cv2.resize(c_map, (width, height), interpolation=cv2.INTER_LINEAR)
-        for f_map, c_map in zip(fine, coarse, strict=True)
-    )  # type: ignore[return-value]
+    coarse = _predict_maps_single_scale(model, coarse_views, device=device, patch_size=patch_size)
+    resized = tuple(cv2.resize(m, (width, height), interpolation=cv2.INTER_LINEAR) for m in coarse)
+    return fine, resized  # type: ignore[return-value]
+
+
+def _predict_maps(
+    model: torch.nn.Module,
+    views: np.ndarray,
+    *,
+    device: str | None,
+    patch_size: int = INSTANCE_PATCH,
+    coarse_weight: float = 0.5,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    fine, coarse = _predict_scale_maps(model, views, device=device, patch_size=patch_size)
+    if coarse_weight <= 0.0:
+        return fine
+    if coarse_weight >= 1.0:
+        return cast("tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]", coarse)
+    fine_weight = 1.0 - coarse_weight
+    return cast(
+        "tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]",
+        tuple(
+            fine_weight * f_map + coarse_weight * c_map
+            for f_map, c_map in zip(fine, coarse, strict=True)
+        ),
+    )
+
+
+def _seed_map(
+    seed_mode: str,
+    fg: np.ndarray,
+    dist: np.ndarray,
+    center: np.ndarray,
+) -> np.ndarray:
+    if seed_mode == "center":
+        return center * (0.5 + 0.5 * fg)
+    if seed_mode == "center_dist":
+        return center * (0.5 + 0.5 * fg) * dist
+    if seed_mode == "dist":
+        return dist
+    if seed_mode == "fg":
+        return fg
+    msg = f"unknown instance seed mode {seed_mode!r}"
+    raise ValueError(msg)
 
 
 def decode_instances(
@@ -106,9 +150,11 @@ def decode_instances(
     fg_threshold: float = 0.50,
     peak_threshold: float = 0.30,
     min_distance: int = 2,
+    seed_mode: str = "center",
+    min_area_px: int = MIN_INSTANCE_PX,
 ) -> list[np.ndarray]:
     fg_mask = fg >= fg_threshold
-    seed = center * (0.5 + 0.5 * fg)
+    seed = _seed_map(seed_mode, fg, dist, center)
     coordinates = peak_local_max(
         seed,
         min_distance=max(2, min_distance),
@@ -119,7 +165,10 @@ def decode_instances(
     markers = np.zeros(fg.shape, dtype=np.int32)
     for index, (row, column) in enumerate(coordinates, start=1):
         markers[row, column] = index
-    components, count = ndi.label(fg_mask, structure=np.ones((3, 3), dtype=np.uint8))
+    components, count = cast(
+        "tuple[np.ndarray, int]",
+        ndi.label(fg_mask, structure=np.ones((3, 3), dtype=np.uint8)),
+    )
     next_id = len(coordinates) + 1
     for component in range(1, count + 1):
         region = components == component
@@ -134,10 +183,79 @@ def decode_instances(
     instances: list[np.ndarray] = []
     for label in range(1, int(labels.max()) + 1):
         mask = labels == label
-        if int(mask.sum()) < MIN_INSTANCE_PX:
+        if int(mask.sum()) < min_area_px:
             continue
         instances.append(mask)
     return instances
+
+
+def suppress_duplicate_instances(
+    instances: list[np.ndarray],
+    *,
+    scores: list[float] | None = None,
+    iou_threshold: float | None = 0.5,
+    max_area_px: int | None = None,
+    min_score: float | None = None,
+) -> list[np.ndarray]:
+    """Filter by area/score, then greedily suppress near-duplicate masks by IoU."""
+    if scores is None:
+        scores = [1.0] * len(instances)
+    candidates = [
+        (float(score), mask)
+        for score, mask in zip(scores, instances, strict=True)
+        if (max_area_px is None or int(mask.sum()) <= max_area_px)
+        and (min_score is None or float(score) >= min_score)
+    ]
+    candidates.sort(key=lambda item: -item[0])
+    kept: list[np.ndarray] = []
+    for _, mask in candidates:
+        if iou_threshold is None or all(
+            mask_iou(mask, previous) < iou_threshold for previous in kept
+        ):
+            kept.append(mask)
+    return kept
+
+
+def decode_ensemble(
+    fine: tuple[np.ndarray, ...],
+    coarse: tuple[np.ndarray, ...],
+    *,
+    fg_threshold: float = 0.50,
+    peak_threshold: float = 0.30,
+    min_distance: int = 2,
+    min_area_px: int = MIN_INSTANCE_PX,
+    max_area_px: int | None = None,
+    min_score: float | None = None,
+    nms_iou: float | None = 0.5,
+) -> list[np.ndarray]:
+    """Union of fine-resolution center seeds and blended distance seeds.
+
+    The small-structure arm is trained on sub-5 m rooms: its fine maps preserve
+    room-scale structure, while the half-resolution pass supplies context that
+    splits large enclosures.  Decoding both and suppressing duplicate masks
+    keeps both scales without spending predictions on near-identical masks.
+    """
+    blended = tuple(0.5 * f + 0.5 * c for f, c in zip(fine, coarse, strict=True))
+    instances: list[np.ndarray] = []
+    scores: list[float] = []
+    for maps, seed_mode in ((fine, "center"), (blended, "dist")):
+        masks = decode_instances(
+            *maps,
+            fg_threshold=fg_threshold,
+            peak_threshold=peak_threshold,
+            min_distance=min_distance,
+            seed_mode=seed_mode,
+            min_area_px=min_area_px,
+        )
+        instances.extend(masks)
+        scores.extend(float(maps[0][mask].mean()) for mask in masks)
+    return suppress_duplicate_instances(
+        instances,
+        scores=scores,
+        iou_threshold=nms_iou,
+        max_area_px=max_area_px,
+        min_score=min_score,
+    )
 
 
 def predict_instances(
@@ -148,9 +266,22 @@ def predict_instances(
     fg_threshold: float = 0.50,
     peak_threshold: float = 0.30,
     min_distance: int = 2,
+    patch_size: int = INSTANCE_PATCH,
+    seed_mode: str = "center",
+    coarse_weight: float = 0.5,
+    min_area_px: int = MIN_INSTANCE_PX,
+    max_area_px: int | None = None,
+    min_score: float | None = None,
+    nms_iou: float | None = None,
 ) -> list[np.ndarray]:
-    fg, dist, center, boundary = _predict_maps(model, views, device=device)
-    return decode_instances(
+    fg, dist, center, boundary = _predict_maps(
+        model,
+        views,
+        device=device,
+        patch_size=patch_size,
+        coarse_weight=coarse_weight,
+    )
+    instances = decode_instances(
         fg,
         dist,
         center,
@@ -158,6 +289,45 @@ def predict_instances(
         fg_threshold=fg_threshold,
         peak_threshold=peak_threshold,
         min_distance=min_distance,
+        seed_mode=seed_mode,
+        min_area_px=min_area_px,
+    )
+    if nms_iou is None and max_area_px is None and min_score is None:
+        return instances
+    return suppress_duplicate_instances(
+        instances,
+        scores=[float(fg[mask].mean()) for mask in instances],
+        iou_threshold=nms_iou,
+        max_area_px=max_area_px,
+        min_score=min_score,
+    )
+
+
+def predict_instances_ensemble(
+    model: torch.nn.Module,
+    views: np.ndarray,
+    *,
+    device: str | None = None,
+    fg_threshold: float = 0.50,
+    peak_threshold: float = 0.30,
+    min_distance: int = 2,
+    patch_size: int = INSTANCE_PATCH,
+    min_area_px: int = MIN_INSTANCE_PX,
+    max_area_px: int | None = None,
+    min_score: float | None = None,
+    nms_iou: float | None = 0.5,
+) -> list[np.ndarray]:
+    fine, coarse = _predict_scale_maps(model, views, device=device, patch_size=patch_size)
+    return decode_ensemble(
+        fine,
+        coarse,
+        fg_threshold=fg_threshold,
+        peak_threshold=peak_threshold,
+        min_distance=min_distance,
+        min_area_px=min_area_px,
+        max_area_px=max_area_px,
+        min_score=min_score,
+        nms_iou=nms_iou,
     )
 
 

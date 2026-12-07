@@ -11,19 +11,19 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import cv2
 import numpy as np
 
-from .config import TYPE_NAMES
-from .views import derive_views, save_montage
+from earthmark.frontier.views import derive_views, save_montage
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 SIZE: Final[int] = 512
 POSITIVE_FRACTION: Final[float] = 0.70
 HARD_NEGATIVE_FRACTION: Final[float] = 0.20
-WALL_HEIGHT_M: Final[float] = 0.45
 MOUND_HEIGHT_M: Final[float] = 0.8
 CANAL_DEPTH_M: Final[float] = -0.5
 NODATA_FLOOR: Final[float] = -9998.0
@@ -74,9 +74,9 @@ def _earth(rng: np.random.Generator, size: int) -> tuple[np.ndarray, np.ndarray]
     yy = np.linspace(-1.0, 1.0, size, dtype=np.float32)[:, None]
     angle = rng.uniform(0.0, math.tau)
     slope = rng.uniform(0.0, MAX_SLOPE_DEG)
-    gradient = (math.cos(angle) * xx + math.sin(angle) * yy) * math.tan(
-        math.radians(slope)
-    ) * size * 0.5
+    gradient = (
+        (math.cos(angle) * xx + math.sin(angle) * yy) * math.tan(math.radians(slope)) * size * 0.5
+    )
     dem = (background + fine + gradient + rng.uniform(-2.0, 2.0)).astype(np.float32)
     dem = cv2.GaussianBlur(dem, (0, 0), 0.8)
     valid = np.ones((size, size), dtype=bool)
@@ -108,9 +108,7 @@ def _draw_rect(
     )
 
 
-def _positive(
-    rng: np.random.Generator, dem: np.ndarray
-) -> tuple[np.ndarray, str, dict[str, Any]]:
+def _positive(rng: np.random.Generator, dem: np.ndarray) -> tuple[np.ndarray, str, dict[str, Any]]:
     """Draw visible walls into dem and return the filled outer target mask."""
     size = dem.shape[0]
     walls = np.zeros((size, size), dtype=np.uint8)
@@ -160,8 +158,13 @@ def _positive(
         meta["rooms"] = rooms
     elif primitive == "mound":
         radius = int(rng.integers(12, 90))
-        cv2.ellipse(target, (cx, cy), (radius, int(radius * rng.uniform(0.6, 1.0))), 0, 0, 360, 255, -1)
-        dem += cv2.GaussianBlur(target.astype(np.float32) / 255.0, (0, 0), radius * 0.35) * MOUND_HEIGHT_M
+        cv2.ellipse(
+            target, (cx, cy), (radius, int(radius * rng.uniform(0.6, 1.0))), 0, 0, 360, 255, -1
+        )
+        dem += (
+            cv2.GaussianBlur(target.astype(np.float32) / 255.0, (0, 0), radius * 0.35)
+            * MOUND_HEIGHT_M
+        )
         meta["radius_m"] = radius * 0.5
     elif primitive == "linear":
         p0 = (int(rng.integers(10, size - 10)), int(rng.integers(10, size - 10)))
@@ -178,10 +181,16 @@ def _positive(
             ],
             dtype=np.int32,
         )
-        cv2.polylines(walls, [pts], False, 255, wall + 2)
-        cv2.polylines(target, [pts], False, 255, 5)
-        cv2.polylines(dem, [pts], False, float(dem[pts[0, 1], pts[0, 0]] + CANAL_DEPTH_M), wall + 2)
-        meta["length_m"] = float(cv2.arcLength(pts.astype(np.float32), False) * 0.5)
+        cv2.polylines(walls, [pts], isClosed=False, color=255, thickness=wall + 2)
+        cv2.polylines(target, [pts], isClosed=False, color=255, thickness=5)
+        cv2.polylines(
+            dem,
+            [pts],
+            isClosed=False,
+            color=float(dem[pts[0, 1], pts[0, 0]] + CANAL_DEPTH_M),
+            thickness=wall + 2,
+        )
+        meta["length_m"] = float(cv2.arcLength(pts.astype(np.float32), closed=False) * 0.5)
 
     meta["wall_pixels"] = int((walls > 0).sum())
     return target, primitive, meta
@@ -190,9 +199,7 @@ def _positive(
 def _hard_negative(rng: np.random.Generator, dem: np.ndarray) -> dict[str, Any]:
     size = dem.shape[0]
     kind = str(
-        rng.choice(
-            ["pad", "road", "parking", "tank", "quarry", "lava", "tree_throw", "pipeline"]
-        )
+        rng.choice(["pad", "road", "parking", "tank", "quarry", "lava", "tree_throw", "pipeline"])
     )
     meta: dict[str, Any] = {"hard_negative": kind}
     cx = int(rng.integers(size // 6, size * 5 // 6))
@@ -220,14 +227,31 @@ def _hard_negative(rng: np.random.Generator, dem: np.ndarray) -> dict[str, Any]:
     elif kind == "lava":
         for _ in range(80):
             x, y = rng.integers(0, size, size=2)
-            cv2.circle(dem, (int(x), int(y)), int(rng.integers(2, 12)), float(dem[int(y), int(x)] + rng.uniform(0.4, 2.2)), -1)
+            cv2.circle(
+                dem,
+                (int(x), int(y)),
+                int(rng.integers(2, 12)),
+                float(dem[int(y), int(x)] + rng.uniform(0.4, 2.2)),
+                -1,
+            )
     elif kind == "tree_throw":
         for _ in range(int(rng.integers(8, 25))):
             x, y = rng.integers(20, size - 20, size=2)
-            cv2.ellipse(dem, (int(x), int(y)), (int(rng.integers(2, 7)), int(rng.integers(2, 6))), int(rng.integers(0, 180)), 0, 360, float(dem[int(y), int(x)] + 0.5), 2)
+            cv2.ellipse(
+                dem,
+                (int(x), int(y)),
+                (int(rng.integers(2, 7)), int(rng.integers(2, 6))),
+                int(rng.integers(0, 180)),
+                0,
+                360,
+                float(dem[int(y), int(x)] + 0.5),
+                2,
+            )
     else:
-        pts = np.array([[int(rng.integers(0, size)), int(rng.integers(0, size))] for _ in range(5)], np.int32)
-        cv2.polylines(dem, [pts], False, float(dem[cy, cx] - 0.8), 4)
+        pts = np.array(
+            [[int(rng.integers(0, size)), int(rng.integers(0, size))] for _ in range(5)], np.int32
+        )
+        cv2.polylines(dem, [pts], isClosed=False, color=float(dem[cy, cx] - 0.8), thickness=4)
     return meta
 
 

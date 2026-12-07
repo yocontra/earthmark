@@ -16,8 +16,7 @@ from __future__ import annotations
 
 import logging
 import math
-from pathlib import Path
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final, cast, override
 
 import numpy as np
 import segmentation_models_pytorch as smp
@@ -27,9 +26,11 @@ from pyproj import Transformer
 from scipy import ndimage
 from torch import nn
 
-from .types import Candidate, Rank
+from earthmark.types import Candidate, Rank
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from affine import Affine
 
 LOGGER = logging.getLogger(__name__)
@@ -107,9 +108,11 @@ class PatchClassifier(nn.Module):
             _adapt_first_conv(self.net, in_channels)
         self.in_channels = in_channels
 
+    @override
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Return one logit per crop, shape ``(batch,)``."""
-        return self.net(x).reshape(x.shape[0])
+        # cast: timm's create_model returns an untyped nn.Module.
+        return cast("torch.Tensor", self.net(x).reshape(x.shape[0]))
 
 
 class ContextUNet(nn.Module):
@@ -124,8 +127,6 @@ class ContextUNet(nn.Module):
     ) -> None:
         super().__init__()
         encoder_weights = "imagenet" if pretrained else None
-        if encoder.startswith("tu-"):
-            encoder_weights = "imagenet" if pretrained else None
         self.net = smp.Unet(
             encoder_name=encoder,
             encoder_weights=encoder_weights,
@@ -134,9 +135,11 @@ class ContextUNet(nn.Module):
         )
         self.in_channels = in_channels
 
+    @override
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Return logits, shape ``(batch, 1, height, width)``."""
-        return self.net(x)
+        # cast: smp.Unet's forward is untyped in the installed stubs.
+        return cast("torch.Tensor", self.net(x))
 
 
 def _move(model: nn.Module, device: torch.device | str | None) -> nn.Module:
@@ -243,8 +246,8 @@ def _prepare_stack(stack: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         msg = f"stack must be (C, H, W); got {arr.shape}"
         raise ValueError(msg)
     finite = np.isfinite(arr)
-    sentinel = np.abs(arr - NODATA_VALUE) < SENTINEL_TOLERANCE
-    valid = finite.all(axis=0) & ~sentinel.any(axis=0)
+    nodata_mask = np.abs(arr - NODATA_VALUE) < SENTINEL_TOLERANCE
+    valid = finite.all(axis=0) & ~nodata_mask.any(axis=0)
     clean = np.where(finite, arr, 0.0)
     clean = np.clip(clean, 0.0, MAX_BAND_VALUE)
     clean[:, ~valid] = 0.0
@@ -341,7 +344,10 @@ def _candidates_from_grid(
     mask = grid >= threshold
     if not mask.any():
         return []
-    labels, count = ndimage.label(mask, structure=np.ones((3, 3), dtype=bool))
+    # cast: scipy's ndimage.label stub loses its tuple return type.
+    labels, count = cast(
+        "tuple[np.ndarray, int]", ndimage.label(mask, structure=np.ones((3, 3), dtype=bool))
+    )
     transformer: Transformer | None = None
     if transform is not None:
         transformer = _crs_transformer(crs)
@@ -429,7 +435,7 @@ def predict_patch_grid(
     if size < 1 or stride < 1:
         msg = "size and stride must be positive"
         raise ValueError(msg)
-    if aoi == "":
+    if not aoi:
         aoi = "tile"
     arr, valid = _prepare_stack(stack)
     height, width = valid.shape
@@ -513,7 +519,7 @@ def predict_unet(
 ) -> np.ndarray:
     """Run the U-Net on one ``(3, H, W)`` chip and return a same-size heatmap."""
     arr = np.asarray(chip, dtype=np.float32)
-    if arr.ndim == STACK_DIMS and arr.shape[-1] in (3, 6) and arr.shape[0] not in (3, 6):
+    if arr.ndim == STACK_DIMS and arr.shape[-1] in {3, 6} and arr.shape[0] not in {3, 6}:
         arr = np.moveaxis(arr, -1, 0)
     if arr.ndim != STACK_DIMS or arr.shape[0] < 1:
         msg = f"chip must be (C, H, W); got {arr.shape}"
@@ -552,6 +558,7 @@ def extract_chip(
     half = size // 2
     top = row - half
     left = col - half
+    origin_top, origin_left = top, left
     bottom = top + size
     right = left + size
     pad_top = max(0, -top)
@@ -568,7 +575,7 @@ def extract_chip(
         left += pad_left
         bottom += pad_top
         right += pad_left
-    return np.ascontiguousarray(arr[:, top:bottom, left:right]), top, left
+    return np.ascontiguousarray(arr[:, top:bottom, left:right]), origin_top, origin_left
 
 
 def peak_probability(probability: np.ndarray, *, row: int, col: int, radius_px: int) -> float:

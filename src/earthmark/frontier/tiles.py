@@ -6,8 +6,7 @@ import asyncio
 import json
 import math
 from collections import defaultdict
-from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import geopandas as gpd
 import httpx
@@ -17,8 +16,11 @@ from rasterio.features import rasterize
 from rasterio.io import MemoryFile
 from shapely.geometry import Point
 
-from .crops import build_crop_views, crop_meta, geometry_mask
-from .views import VIEW_NAMES, derive_chactun_views
+from earthmark.frontier.crops import build_crop_views, crop_meta, geometry_mask
+from earthmark.frontier.views import VIEW_NAMES, derive_chactun_views
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 CROP_SIZE: Final[int] = 1024
 IRELAND_IMAGE: Final[str] = (
@@ -120,7 +122,7 @@ async def _identify_one(
                 timeout=30.0,
             )
             payload = response.json()
-        except (httpx.HTTPError, ValueError):
+        except httpx.HTTPError, ValueError:
             return None
     value = payload.get("value")
     if value in {None, "NoData"}:
@@ -136,7 +138,7 @@ def _ireland_points(labels_path: Path) -> list[dict[str, Any]]:
         try:
             x = float(properties["ITM_E"])
             y = float(properties["ITM_N"])
-        except (KeyError, TypeError, ValueError):
+        except KeyError, TypeError, ValueError:
             continue
         if not (
             IRELAND_EXTENT[0] <= x <= IRELAND_EXTENT[2]
@@ -298,9 +300,7 @@ def build_ireland_tiles(
         msg = f"only {len(written)} valid Ireland 1 m LiDAR tiles"
         raise RuntimeError(msg)
     holdout_count = (
-        max(MIN_TILES, round(len(written) * HOLDOUT_FRACTION))
-        if len(written) > MIN_TILES
-        else 1
+        max(MIN_TILES, round(len(written) * HOLDOUT_FRACTION)) if len(written) > MIN_TILES else 1
     )
     split = {
         "protocol": "tile-holdout",

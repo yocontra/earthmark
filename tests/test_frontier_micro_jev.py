@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -8,6 +8,9 @@ from earthmark.frontier.jev_calibrate import calibrate_micro_jev
 from earthmark.frontier.jev_data import build_jev_dataset, load_jev_dataset, site_split
 from earthmark.frontier.jev_quantize import parity_micro_jev, quantize_micro_jev
 from earthmark.frontier.jev_train import train_micro_jev
+
+if TYPE_CHECKING:
+    from pathlib import Path
 from earthmark.frontier.micro_jev import (
     QuantizedMicroJev,
     decision_policy,
@@ -69,7 +72,9 @@ def test_policy_and_floor() -> None:
 
     accept = JevOutput(0.9, 0.05, 0.05, (0.8,) + (0.0,) * 6, (0.0, 0.0, 1.0, 0.0, 0.0), 0.1)
     assert decision_policy(accept) == "accept"
-    reject = JevOutput(0.1, 0.8, 0.1, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0), (1.0, 0.0, 0.0, 0.0, 0.0), 0.1)
+    reject = JevOutput(
+        0.1, 0.8, 0.1, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0), (1.0, 0.0, 0.0, 0.0, 0.0), 0.1
+    )
     assert decision_policy(reject) == "reject"
     assert deterministic_floor(area_m2=1.0, aspect=2.0) == "area_lt_3m2"
     assert deterministic_floor(area_m2=20.0, aspect=13.0) == "aspect_gt_12"

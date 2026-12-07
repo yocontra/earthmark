@@ -1,4 +1,4 @@
-# ruff: noqa: ASYNC240
+# ruff: file-ignore[blocking-path-method-in-async-function]
 """Hi-res data preflight, QL1 lidar fetch, and terrain orchestration.
 
 The rules here are deliberately strict: a sample AOI must have QL1-quality
@@ -14,31 +14,33 @@ import hashlib
 import json
 import logging
 import struct
-from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final, cast
 
 import anyio
 import httpx
 import numpy as np
 from shapely.geometry import box
-from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
-from .config import RegionConfig
-from .geo import bbox_around
-from .hires import HIRES_RESOLUTION_M, aoi_bbox, metric_crs_for, project_geometry
-from .regions.us_3dep import US3DEP
-from .terrain import TerrainError, TerrainResult, build_terrain, validate_terrain
-from .types import LidarTile
+from earthmark.geo import bbox_around
+from earthmark.hires import HIRES_RESOLUTION_M, aoi_bbox, metric_crs_for, project_geometry
+from earthmark.regions.us_3dep import US3DEP
+from earthmark.terrain import TerrainError, TerrainResult, build_terrain, validate_terrain
+from earthmark.types import LidarTile
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from pathlib import Path
+
+    from shapely.geometry.base import BaseGeometry
+
+    from earthmark.config import RegionConfig
 
 LOGGER = logging.getLogger(__name__)
 
 SAMPLE_CLIP_M: Final[float] = 200.0
-SAMPLE_BUFFER_M: Final[float] = 1200.0
-TRAIN_WINDOW_M: Final[float] = 1000.0
 COVERAGE_TOLERANCE_M: Final[float] = 1.0
 QL1_MIN_DENSITY: Final[float] = 8.0
 QL2_MIN_DENSITY: Final[float] = 2.0
@@ -144,7 +146,9 @@ def _tile_area_m2(tile: LidarTile, crs: str) -> float:
 
 
 def _coverage_polygon(tiles: Sequence[LidarTile], crs: str) -> BaseGeometry:
-    return unary_union([project_geometry(box(*tile.bbox), crs) for tile in tiles])
+    return cast(
+        "BaseGeometry", unary_union([project_geometry(box(*tile.bbox), crs) for tile in tiles])
+    )
 
 
 def _las_counts(payload: bytes) -> tuple[int | None, tuple[float, float, float, float] | None]:
@@ -185,7 +189,11 @@ async def _probe_tile(client: httpx.AsyncClient, tile: LidarTile, crs: str) -> T
     except httpx.HTTPError as exc:
         LOGGER.debug("header probe failed for %s: %s", tile.url, exc)
     area = _tile_area_m2(tile, crs)
-    density = (float(point_count) / area) if point_count and area > 0 else None
+    density = (
+        (float(point_count) / area)
+        if point_count is not None and point_count > 0 and area > 0
+        else None
+    )
     if density is None:
         quality = "unknown"
     elif density >= QL1_MIN_DENSITY:
@@ -252,8 +260,14 @@ async def preflight_region(
                 coverage_ok = bool(coverage.buffer(COVERAGE_TOLERANCE_M).covers(target))
             densities = [p.density_per_m2 for p in probes if p.density_per_m2 is not None]
             mean_density = float(np.mean(densities)) if densities else None
-            quality = "QL1" if mean_density and mean_density >= QL1_MIN_DENSITY else (
-                "QL2" if mean_density and mean_density >= QL2_MIN_DENSITY else "below_QL2"
+            quality = (
+                "QL1"
+                if mean_density is not None and mean_density >= QL1_MIN_DENSITY
+                else (
+                    "QL2"
+                    if mean_density is not None and mean_density >= QL2_MIN_DENSITY
+                    else "below_QL2"
+                )
             )
             reasons: list[str] = []
             if not tiles:
@@ -459,7 +473,7 @@ async def build_aoi_terrain(
             sample_polygon_wgs84=sample_polygon_wgs84,
         )
     else:
-        from .fetch import clip_dem, select_dem_for_aoi  # noqa: PLC0415
+        from earthmark.fetch import clip_dem, select_dem_for_aoi
 
         dem = await select_dem_for_aoi(cfg, aoi, data_root / "raw")
         source = data_root / "derived" / aoi / "source_dem.tif"
@@ -479,14 +493,11 @@ def preflight_summary(report: dict[str, object]) -> str:
     if not isinstance(aois, dict):
         return "no preflight AOIs"
     for name, entry in aois.items():
+        # Preflight report entries are JSON objects written by this module.
+        record = cast("dict[str, object]", entry)
         lines.append(
-            f"{name}: role={entry['role']} tiles={entry['tile_count']} "
-            f"density={entry['density_per_m2']} quality={entry['quality_level']} "
-            f"coverage={entry['coverage_ok']} passed={entry['passed']}"
+            f"{name}: role={record['role']} tiles={record['tile_count']} "
+            f"density={record['density_per_m2']} quality={record['quality_level']} "
+            f"coverage={record['coverage_ok']} passed={record['passed']}"
         )
     return "\n".join(lines)
-
-
-def example_bbox(cfg: RegionConfig, aoi: str) -> tuple[float, float, float, float]:
-    """Expose the clip bbox for tests and manifests."""
-    return aoi_clip_bbox(cfg, aoi)

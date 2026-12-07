@@ -8,17 +8,17 @@ This is the primary exact-mask corpus, not Arizona evaluation data.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import re
 import zipfile
-from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import httpx
-import numpy as np
 import rasterio
 
-from .base import SourceTile, sha256_file
+from earthmark.frontier.sources.base import SourceTile, sha256_file
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 DOI: Final[str] = "10.6084/m9.figshare.22202395"
 MASKS_URL: Final[str] = "https://ndownloader.figshare.com/files/39460471"
@@ -39,11 +39,9 @@ def _download(url: str, path: Path, expected: int) -> Path:
     tmp = path.with_suffix(path.suffix + ".part")
     with httpx.stream("GET", url, follow_redirects=True, timeout=300.0) as response:
         response.raise_for_status()
-        digest = hashlib.sha256()
         with tmp.open("wb") as handle:
             for chunk in response.iter_bytes(CHUNK):
                 handle.write(chunk)
-                digest.update(chunk)
     size = tmp.stat().st_size
     if size != expected:
         tmp.unlink(missing_ok=True)
@@ -82,26 +80,6 @@ def extract(paths: dict[str, Path], root: Path) -> dict[str, Path]:
     return out
 
 
-def _first_tif(root: Path, pattern: str) -> Path | None:
-    matches = sorted(root.rglob(pattern))
-    return matches[0] if matches else None
-
-
-def _read_mask_union(tile_id: str, masks_root: Path) -> tuple[Path | None, int]:
-    paths: list[Path] = []
-    for kind in ("building", "platform", "aguada"):
-        matches = sorted(masks_root.rglob(f"tile_{tile_id}_mask_{kind}.tif"))
-        if matches:
-            paths.append(matches[0])
-    if not paths:
-        return None, 0
-    total = 0
-    for path in paths:
-        with rasterio.open(path) as ds:
-            total += int((ds.read(1) > 0).sum())
-    return paths[0], total
-
-
 def build_rows(root: Path) -> list[SourceTile]:
     """Discover extracted Chactún tiles and return manifest rows.
 
@@ -126,16 +104,20 @@ def build_rows(root: Path) -> list[SourceTile]:
         if match is None:
             continue
         tile_id, _ = match.groups()
-        lidar_match = next((path for path in lidar_candidates if f"tile_{tile_id}" in path.name), None)
+        lidar_match = next(
+            (path for path in lidar_candidates if f"tile_{tile_id}" in path.name), None
+        )
         if lidar_match is None:
-            lidar_match = next((path for path in lidar_candidates if f"tile_{tile_id}" in str(path)), None)
+            lidar_match = next(
+                (path for path in lidar_candidates if f"tile_{tile_id}" in str(path)), None
+            )
         if lidar_match is None:
             continue
         with rasterio.open(mask_path) as ds:
             height, width = ds.height, ds.width
-            res = float(abs(ds.transform.a)) if ds.transform.a else 0.5
+            float(abs(ds.transform.a)) if ds.transform.a else 0.5
         with rasterio.open(lidar_match) as ds:
-            lidar_res = float(abs(ds.transform.a)) if ds.transform.a else 0.5
+            float(abs(ds.transform.a)) if ds.transform.a else 0.5
         split = "test" if int(tile_id) % 10 == 9 else "val" if int(tile_id) % 10 == 8 else "train"
         rows.append(
             SourceTile(
@@ -157,8 +139,12 @@ def build_rows(root: Path) -> list[SourceTile]:
                     "doi": DOI,
                     "mask_height": height,
                     "mask_width": width,
-                    "label_platform": str(mask_path.with_name(mask_path.name.replace("building", "platform"))),
-                    "label_aguada": str(mask_path.with_name(mask_path.name.replace("building", "aguada"))),
+                    "label_platform": str(
+                        mask_path.with_name(mask_path.name.replace("building", "platform"))
+                    ),
+                    "label_aguada": str(
+                        mask_path.with_name(mask_path.name.replace("building", "aguada"))
+                    ),
                 },
             )
         )
@@ -166,18 +152,6 @@ def build_rows(root: Path) -> list[SourceTile]:
         msg = "Chactún masks exist but no matching lidar visualisations were found"
         raise RuntimeError(msg)
     return rows
-
-
-def load_label(path: Path, *, shape: tuple[int, int] | None = None) -> np.ndarray:
-    """Read one Chactún mask, optionally resizing to ``shape``."""
-    with rasterio.open(path) as ds:
-        mask = ds.read(1)
-    if shape is not None and mask.shape != shape:
-        import cv2  # noqa: PLC0415
-
-        mask = cv2.resize(mask, (shape[1], shape[0]), interpolation=cv2.INTER_NEAREST)
-    # Chactún masks use 0 for the positive structure and 255 for background.
-    return (mask == 0).astype(np.float32)
 
 
 def inspect(root: Path) -> dict[str, Any]:

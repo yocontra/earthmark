@@ -4,7 +4,11 @@ import numpy as np
 from shapely.geometry import box
 
 from earthmark.frontier.config import FrontierConfig
-from earthmark.frontier.evaluate import _accepted, _mask_iou, gate_table
+from earthmark.frontier.evaluate import (
+    _accepted,  # ruff: ignore[import-private-name] -- testing private gate helper
+    _mask_iou,  # ruff: ignore[import-private-name] -- testing private gate helper
+    gate_table,
+)
 from earthmark.frontier.proposals import Candidate
 
 
@@ -13,7 +17,12 @@ def test_gate_table_fails_closed_without_external_calibration() -> None:
     gates = gate_table(
         config=config,
         chactun={"mask_ap_mean": 0.0, "mask_iou_mean": 0.0},
-        arizona={"recall_iou30": 0.0, "fp_per_km2_mean": 100.0, "sample_passed": 0, "precision_proxy": 0.0},
+        arizona={
+            "recall_iou30": 0.0,
+            "fp_per_km2_mean": 100.0,
+            "sample_passed": 0,
+            "precision_proxy": 0.0,
+        },
         mikro_jev={
             "after": {"ece": 0.001, "brier": 0.001},
             "calibration_scope": "synthetic_only",
@@ -56,7 +65,7 @@ def test_candidate_acceptance_and_iou_semantics() -> None:
     assert 0.3 <= iou < 0.8
     outside = np.zeros((16, 16), dtype=np.uint8)
     outside[12:, 12:] = 1
-    assert _mask_iou(reference > 0, outside > 0) == 0.0
+    assert _mask_iou(reference > 0, outside > 0) == 0.0  # ruff: ignore[float-equality-comparison] -- exact expected IoU
 
 
 def test_external_gates_require_available_suite() -> None:

@@ -18,7 +18,10 @@ structure footprint instead:
 - bbox centre/corner/IoU/boundary metrics in a per-region metric CRS, with
   one-to-one assignment so one component cannot satisfy two features;
 - 520 m cross-fold isolation, role-forced folds, frozen thresholds and hashes;
-- region adapters for local COG/LAZ, G-LiHT Yucatan, and 3DEP (Colorado/Alaska).
+- US 3DEP acquisition for other states (no non-US adapter is implemented).
+
+Polygon drawing rules and freeze requirements are in
+[`HIRES_ANNOTATION.md`](HIRES_ANNOTATION.md).
 
 ## Commands
 
@@ -125,9 +128,10 @@ AI labels; the model is not usable and no gate beyond negative controls passes.
    refuses to report a sample or held-out proof without these.
 3. **QL1 download throughput.** `rockyweb.usgs.gov` served ~50–60 KB/s per tile
    and stalled at ~150/195 MB in this session; the Circlestone AOI alone is 12
-   tiles (~2.6 GB). The partial file was removed and the 0.5 m full-AOI run is
-   not completed here. The 0.5 m code path is exercised by unit tests and by the
-   PDAL pipeline builder, not by a completed statewide download.
+   tiles (~2.6 GB). The partial file was removed; that session did not complete
+   a full-AOI 0.5 m run. Subsequent builds completed 0.5 m terrain for 11 AOIs
+   (see [`HIRES_LIDAR.md`](HIRES_LIDAR.md)); this blocker now applies to
+   statewide acquisition, not the priority AOIs.
 4. **GPU/SSL.** No 2×A100. `ssl.enabled=false`; the hi-res config records the
    ImageNet fallback. HRNet-W18 at 1024 px was smoke-tested, not trained for 40
    epochs.

@@ -223,7 +223,7 @@ def test_status_counts_and_listing_order(tmp_path: Path, monkeypatch: pytest.Mon
     store.save("labeled", {"polygons": [_square(100, 100)]})
     store.save("empty_reviewed", {"reviewed": True})
 
-    proposal = {
+    proposal: dict[str, object] = {
         "id": "s1",
         "source": "codex_fill",
         "name": "compound",
@@ -268,7 +268,7 @@ def test_suppression_only_and_notes_only_persist(
 ) -> None:
     root = _root(tmp_path, ["alpha", "beta"])
     store = LabelStore(root)
-    proposal = {
+    proposal: dict[str, object] = {
         "id": "codex_fill-a",
         "source": "codex_fill",
         "name": "a",
@@ -306,7 +306,7 @@ def test_suppression_keeps_string_ids_and_legacy_indices(
 ) -> None:
     root = _root(tmp_path, ["alpha"])
     store = LabelStore(root)
-    proposals = [
+    proposals: list[dict[str, object]] = [
         {
             "id": "codex_fill-a",
             "source": "codex_fill",
@@ -369,9 +369,7 @@ def test_lidar_prefers_high_res_then_registered(tmp_path: Path) -> None:
     registered = root / "data_hires" / "lidar_registered" / "registered.png"
     high_res = root / "data_hires" / "lidar_hi" / "high_res" / "lrm_0p5m.png"
     high_res_both = root / "data_hires" / "lidar_hi" / "high_res_both" / "lrm_0p5m.png"
-    structure = (
-        root / "data_hires" / "lidar_hi" / "structure" / "structure_0p25m_preview.png"
-    )
+    structure = root / "data_hires" / "lidar_hi" / "structure" / "structure_0p25m_preview.png"
 
     assert store.image_path("registered", lidar=True) == registered
     assert store.image_path("structure", lidar=True) == structure
@@ -426,7 +424,7 @@ def test_task_serialization_preserves_two_point_line_proposals(
 ) -> None:
     root = _root(tmp_path, ["alpha"])
     store = LabelStore(root)
-    line = {
+    line: dict[str, object] = {
         "id": "frontier-alpha-wall-0",
         "source": "frontier",
         "name": "alpha wall 1",
@@ -435,7 +433,7 @@ def test_task_serialization_preserves_two_point_line_proposals(
         "score": 0.4,
         "area_px": 0.0,
     }
-    polygon = {
+    polygon: dict[str, object] = {
         "id": "frontier-alpha-0",
         "source": "frontier",
         "name": "alpha structure",

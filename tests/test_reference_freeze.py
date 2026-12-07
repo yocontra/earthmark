@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import scripts.freeze_reference_data as freeze  # noqa: E402
+import scripts.freeze_reference_data as freeze  # ruff: ignore[module-import-not-at-top-of-file]
 
 HUMAN_CROPS = freeze.HUMAN_CROPS
 SAMPLE_CROPS = freeze.SAMPLE_CROPS

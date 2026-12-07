@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import Awaitable, Callable, Coroutine
 from pathlib import Path
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated, cast
 
 import anyio
 import typer
 from rich.console import Console
 
-from .config import load_region
-from .frontier.cli import frontier_app
+from earthmark.config import load_region
+from earthmark.frontier.cli import frontier_app
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Coroutine
+
+    from earthmark.fetch import Kind
 
 console = Console()
 app = typer.Typer(
@@ -50,7 +54,8 @@ def async_command[**P, R](func: Callable[P, Awaitable[R]]) -> Callable[P, R]:
 
     @functools.wraps(func)
     def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-        return anyio.run(_await_coro, func(*args, **kwargs))
+        # anyio.run returns the awaited coroutine result, i.e. R.
+        return cast("R", anyio.run(_await_coro, func(*args, **kwargs)))
 
     return wrapper
 
@@ -64,7 +69,7 @@ async def coverage(
     ),
 ) -> None:
     """Audit DEM/LPC coverage for every AOI without paginating the national tile list."""
-    from .regions.coverage import build_coverage
+    from earthmark.regions.coverage import build_coverage
 
     cfg = await load_region(region)
     path = await build_coverage(cfg, out)
@@ -80,14 +85,14 @@ async def fetch(
     out_dir: Annotated[Path, typer.Option()] = Path("data/raw"),
 ) -> None:
     """Download AOI DEM or LAZ tiles with retries and size verification."""
-    from .fetch import fetch_aoi
+    from earthmark.fetch import fetch_aoi
 
     cfg = await load_region(region)
     kind_norm = kind.lower()
     if kind_norm not in {"dem", "lidar"}:
         msg = "--kind must be dem or lidar"
         raise typer.BadParameter(msg)
-    paths = await fetch_aoi(cfg, aoi, kind_norm, out_dir)  # type: ignore[arg-type]
+    paths = await fetch_aoi(cfg, aoi, cast("Kind", kind_norm), out_dir)
     console.print(f"[green]fetched[/green] {len(paths)} files into {out_dir / aoi}")
 
 
@@ -98,10 +103,10 @@ async def terrain(
     aoi: Annotated[str, typer.Option()] = "circlestone",
     resolution: Annotated[float, typer.Option()] = 1.0,
 ) -> None:
-    """Build DEM derivatives, LRM, 3-band stack, and preview."""
-    from .fetch import clip_dem, select_dem_for_aoi
-    from .geo import bbox_around
-    from .terrain import build_terrain
+    """Build DEM derivatives, 5 m relief/openness, six-band stack, and preview."""
+    from earthmark.fetch import clip_dem, select_dem_for_aoi
+    from earthmark.geo import bbox_around
+    from earthmark.terrain import build_terrain
 
     cfg = await load_region(region)
     aoi_cfg = cfg.aois[aoi]
@@ -131,7 +136,7 @@ async def hires_preflight(
     out: Annotated[Path | None, typer.Option()] = None,
 ) -> None:
     """Verify QL1 density and tile coverage for every sample/training AOI."""
-    from .hires_data import preflight_region, preflight_summary
+    from earthmark.hires_data import preflight_region, preflight_summary
 
     cfg = await load_region(region)
     target = out if out is not None else Path(cfg.data_root) / "preflight"
@@ -149,7 +154,7 @@ async def hires_fetch(
     kind: Annotated[str, typer.Option()] = "lidar",
 ) -> None:
     """Download every QL1 LAZ tile intersecting an AOI plus its 200 m clip."""
-    from .hires_data import fetch_aoi_lidar
+    from earthmark.hires_data import fetch_aoi_lidar
 
     cfg = await load_region(region)
     if kind != "lidar":
@@ -167,7 +172,7 @@ async def hires_terrain(
     resolution: Annotated[float, typer.Option()] = 0.5,
 ) -> None:
     """Build the six-band terrain stack and four azimuth stacks for one AOI."""
-    from .hires_data import build_aoi_terrain
+    from earthmark.hires_data import build_aoi_terrain
 
     cfg = await load_region(region)
     result = await build_aoi_terrain(
@@ -190,7 +195,7 @@ async def hires_labels_assign(
     seed: Annotated[int, typer.Option()] = 42,
 ) -> None:
     """Assign role-aware grouped folds (sample/heldout 0, validation 1, train 2-4)."""
-    from .labels import assign_gpkg_splits
+    from earthmark.labels import assign_gpkg_splits
 
     cfg = await load_region(region)
     folds = await assign_gpkg_splits(gpkg, cfg, seed=seed)
@@ -206,7 +211,7 @@ async def hires_labels_validate(
     heldout: Annotated[Path | None, typer.Option()] = None,
 ) -> None:
     """Check role folds, sample census, heldout counts, and 520 m isolation."""
-    from .labels import validate_hires_labels
+    from earthmark.labels import validate_hires_labels
 
     cfg = await load_region(region)
     errors = validate_hires_labels(gpkg, cfg, sample_gpkg=sample, heldout_gpkg=heldout)
@@ -222,9 +227,7 @@ async def hires_labels_validate(
 async def hires_label_freeze(
     region: Annotated[str, typer.Option()] = "az_hires",
     samples: Annotated[Path, typer.Option()] = Path("data_hires/labels/sample_frozen.gpkg"),
-    heldout: Annotated[Path, typer.Option()] = Path(
-        "data_hires/labels/heldout_frozen.gpkg"
-    ),
+    heldout: Annotated[Path, typer.Option()] = Path("data_hires/labels/heldout_frozen.gpkg"),
     source: Annotated[Path, typer.Option()] = Path("data_hires/labels/az_hires.gpkg"),
     annotator: Annotated[str, typer.Option()] = "",
     qgis_scale: Annotated[str, typer.Option()] = "",
@@ -232,8 +235,8 @@ async def hires_label_freeze(
     """Freeze the four sample polygons and the heldout feature set with hashes."""
     from datetime import UTC, datetime
 
-    from .hires import HELDOUT_MIN_FEATURES, SAMPLE_FEATURES
-    from .labels import freeze_label_subset
+    from earthmark.hires import HELDOUT_MIN_FEATURES, SAMPLE_FEATURES
+    from earthmark.labels import freeze_label_subset
 
     cfg = await load_region(region)
     _ = cfg
@@ -281,7 +284,7 @@ async def hires_patches(
     roles: Annotated[str, typer.Option(help="Comma-separated AOI roles")] = "",
 ) -> None:
     """Build azimuth-aware 112 m polygon patches."""
-    from .hires_chips import build_hires_patches
+    from earthmark.hires_chips import build_hires_patches
 
     cfg = await load_region(region)
     stats = await build_hires_patches(
@@ -311,7 +314,7 @@ async def hires_chips(
     roles: Annotated[str, typer.Option(help="Comma-separated AOI roles")] = "",
 ) -> None:
     """Build 512 m chips with binary polygon masks and 520 m fold isolation."""
-    from .hires_chips import build_hires_chips
+    from earthmark.hires_chips import build_hires_chips
 
     cfg = await load_region(region)
     stats = await build_hires_chips(
@@ -323,9 +326,7 @@ async def hires_chips(
         stride=stride,
         roles=tuple(role.strip() for role in roles.split(",") if role.strip()),
     )
-    console.print(
-        f"[green]chips[/green] +{stats.positive_chips} -{stats.negative_chips}"
-    )
+    console.print(f"[green]chips[/green] +{stats.positive_chips} -{stats.negative_chips}")
 
 
 @hires_app.command("pretrain")
@@ -337,8 +338,8 @@ async def hires_pretrain(
     out: Annotated[Path, typer.Option()] = Path("runs/hires/ssl"),
 ) -> None:
     """DINO-style SSL on unlabelled training-AOI tiles; sample/heldout excluded."""
-    from .config import load_train
-    from .hires_ssl import pretrain
+    from earthmark.config import load_train
+    from earthmark.hires_ssl import pretrain
 
     cfg = await load_region(region)
     ssl_cfg = (await load_train("train_az_hires")).ssl
@@ -351,8 +352,7 @@ async def hires_pretrain(
         tiles=tiles,
     )
     console.print(
-        f"[green]ssl[/green] {report.backbone} loss={report.final_loss:.4f} "
-        f"device={report.device}"
+        f"[green]ssl[/green] {report.backbone} loss={report.final_loss:.4f} device={report.device}"
     )
 
 
@@ -369,8 +369,8 @@ async def hires_train(
     init_unet: Annotated[Path | None, typer.Option()] = None,
 ) -> None:
     """Train patch/U-Net on folds 2-4 and freeze fold-1 thresholds."""
-    from .config import load_train
-    from .hires_train import train_hires
+    from earthmark.config import load_train
+    from earthmark.hires_train import train_hires
 
     cfg = await load_region(region)
     manifest = await train_hires(
@@ -397,7 +397,7 @@ async def hires_hillclimb(
     """Evaluate the sample set and record the iteration; stop on PASS_SAMPLE."""
     from datetime import UTC, datetime
 
-    from .hires_eval import sample_evaluation
+    from earthmark.hires_eval import sample_evaluation
 
     cfg = await load_region(region)
     run_dir = Path("runs/hires") / run_id
@@ -440,7 +440,7 @@ async def hires_city(
     region: Annotated[str, typer.Option()] = "az_hires",
 ) -> None:
     """Screen city test AOIs with known-site masks and top-20 review sheets."""
-    from .hires_eval import city_evaluation
+    from earthmark.hires_eval import city_evaluation
 
     cfg = await load_region(region)
     payload = city_evaluation(cfg, Path("runs/hires") / run_id, data_root=Path(cfg.data_root))
@@ -456,7 +456,7 @@ async def hires_negative(
     region: Annotated[str, typer.Option()] = "az_hires",
 ) -> None:
     """Measure false positives on eval-only negative controls."""
-    from .hires_eval import negative_evaluation
+    from earthmark.hires_eval import negative_evaluation
 
     cfg = await load_region(region)
     payload = negative_evaluation(cfg, Path("runs/hires") / run_id, data_root=Path(cfg.data_root))
@@ -472,7 +472,7 @@ async def hires_eval_heldout(
     region: Annotated[str, typer.Option()] = "az_hires",
 ) -> None:
     """Run the single frozen held-out evaluation."""
-    from .hires_eval import heldout_evaluation
+    from earthmark.hires_eval import heldout_evaluation
 
     cfg = await load_region(region)
     payload = heldout_evaluation(cfg, Path("runs/hires") / run_id, data_root=Path(cfg.data_root))
@@ -488,8 +488,8 @@ async def hires_acceptance(
     config: Annotated[Path, typer.Option()] = Path("configs/train_az_hires.yaml"),
 ) -> None:
     """Write acceptance.json: one row per gate, missing artifacts fail."""
-    from .config import load_train
-    from .hires_acceptance import write_acceptance
+    from earthmark.config import load_train
+    from earthmark.hires_acceptance import write_acceptance
 
     cfg = await load_train(str(config))
     path = write_acceptance(Path("runs/hires") / run_id, cfg.gates)
@@ -502,7 +502,7 @@ async def hires_cross_region(
     run_id: Annotated[str, typer.Option()] = "iter1",
 ) -> None:
     """Zero-shot audit of Mexico, Colorado, and Alaska; writes cross_region.json."""
-    from .hires_eval import cross_region_evaluation
+    from earthmark.hires_eval import cross_region_evaluation
 
     payload = await cross_region_evaluation(Path("runs/hires") / run_id)
     console.print(f"[green]cross-region[/green] passes={payload['passes']}")
@@ -511,13 +511,12 @@ async def hires_cross_region(
 
 
 @hires_statewide_app.command("prepare")
-@async_command
-async def hires_statewide_prepare(
+def hires_statewide_prepare(
     region: Annotated[str, typer.Option()] = "az",
     workers: Annotated[int, typer.Option()] = 2,
 ) -> None:
     """Blocked until sample/city/negative/heldout/1 m gates pass."""
-    from .hires_acceptance import require_all_passed
+    from earthmark.hires_acceptance import require_all_passed
 
     _ = (region, workers)
     require_all_passed(Path("runs/hires/iter1"))
@@ -528,15 +527,14 @@ async def hires_statewide_prepare(
 
 
 @hires_statewide_app.command("screen")
-@async_command
-async def hires_statewide_screen(
+def hires_statewide_screen(
     run_id: Annotated[str, typer.Option()] = "PASS",
     stride_coarse: Annotated[int, typer.Option()] = 50,
     stride_fine: Annotated[int, typer.Option()] = 5,
     max_candidates: Annotated[int, typer.Option()] = 10000,
 ) -> None:
     """Blocked until all gates pass; never runs 5 m statewide."""
-    from .hires_acceptance import require_all_passed
+    from earthmark.hires_acceptance import require_all_passed
 
     _ = (stride_coarse, stride_fine, max_candidates)
     require_all_passed(Path("runs/hires") / run_id)
@@ -550,21 +548,18 @@ async def hires_heldout_select(
     region: Annotated[str, typer.Option()] = "az_hires",
     out: Annotated[Path, typer.Option()] = Path("data_hires/heldout"),
     target: Annotated[int, typer.Option()] = 25,
+    *,
     merge: Annotated[bool, typer.Option(help="Write a merged region YAML")] = False,
 ) -> None:
     """Deterministically select 25 NRHP clusters and write heldout AOIs."""
-    from .hires_heldout import merge_region_config, write_selection
+    from earthmark.hires_heldout import merge_region_config, write_selection
 
     cfg = await load_region(region)
     csv_path, yaml_path, clusters = await write_selection(cfg, out, target=target)
-    console.print(
-        f"[green]heldout[/green] {len(clusters)} clusters -> {csv_path} / {yaml_path}"
-    )
+    console.print(f"[green]heldout[/green] {len(clusters)} clusters -> {csv_path} / {yaml_path}")
     if merge:
         base = Path("configs/regions") / f"{region}.yaml"
-        merged = await anyio.to_thread.run_sync(
-            merge_region_config, base, yaml_path, base
-        )
+        merged = await anyio.to_thread.run_sync(merge_region_config, base, yaml_path, base)
         console.print(f"[green]merged[/green] {merged}")
 
 
@@ -575,7 +570,7 @@ async def sites_build(
     out_dir: Annotated[Path, typer.Option()] = Path("data"),
 ) -> None:
     """Aggregate Instagram, Wikipedia, NRHP, and manual seed sites."""
-    from .sites import build_sites
+    from earthmark.sites import build_sites
 
     cfg = await load_region(region)
     report = await build_sites(cfg, out_dir)
@@ -591,7 +586,7 @@ async def sites_validate(
     sites_path: Annotated[Path, typer.Option()] = Path("data/private/sites.parquet"),
 ) -> None:
     """Validate site provenance, bounds, duplicates, and sensitivity flags."""
-    from .sites import load_sites, validate_sites
+    from earthmark.sites import load_sites, validate_sites
 
     cfg = await load_region(region)
     errors = validate_sites(await load_sites(sites_path), cfg.region)
@@ -609,7 +604,7 @@ async def sites_import(
     region: Annotated[str, typer.Option()] = "az",
 ) -> None:
     """Import a user-supplied site CSV without bypassing AZSITE controls."""
-    from .sites import import_csv
+    from earthmark.sites import import_csv
 
     sites = await import_csv(csv, region)
     console.print(f"[green]imported[/green] {len(sites)} sites (not yet written)")
@@ -622,7 +617,7 @@ async def labels_init(
     out: Annotated[Path, typer.Option()] = Path("data/labels/az_labels.gpkg"),
 ) -> None:
     """Create feature/negative/review layers for QGIS annotation."""
-    from .labels import init_labels
+    from earthmark.labels import init_labels
 
     path = await init_labels(Path("data/derived") / aoi / "stack.tif", out)
     console.print(f"[green]labels[/green] {path}")
@@ -637,7 +632,7 @@ async def labels_bootstrap(
     max_weak: Annotated[int, typer.Option()] = 120,
 ) -> None:
     """Create weak site-center labels and grouped splits when manual labels are pending."""
-    from .labels import bootstrap_labels
+    from earthmark.labels import bootstrap_labels
 
     cfg = await load_region(region)
     report = await bootstrap_labels(cfg, sites_path, out, max_weak=max_weak)
@@ -653,7 +648,7 @@ async def labels_rasterize(
     sigma: Annotated[float, typer.Option()] = 6.0,
 ) -> None:
     """Rasterize vector labels to a Gaussian heatmap aligned to the terrain stack."""
-    from .labels import rasterize_labels
+    from earthmark.labels import rasterize_labels
 
     path = await rasterize_labels(gpkg, stack, out, sigma_m=sigma)
     console.print(f"[green]heatmap[/green] {path}")
@@ -666,7 +661,7 @@ async def labels_validate(
     gpkg: Annotated[Path, typer.Option()] = Path("data/labels/az_labels.gpkg"),
 ) -> None:
     """Check counts, class balance, split isolation, and duplicates."""
-    from .labels import validate_labels
+    from earthmark.labels import validate_labels
 
     cfg = await load_region(region)
     errors = validate_labels(gpkg, cfg)
@@ -688,7 +683,7 @@ async def patches_build(
     out: Annotated[Path, typer.Option()] = Path("data/patches"),
 ) -> None:
     """Build 3x112x112 patch crops, 10 positives and 25 local negatives per feature."""
-    from .chips import build_patches
+    from earthmark.chips import build_patches
 
     cfg = await load_region(region)
     stats = await build_patches(
@@ -713,7 +708,7 @@ async def chips_build(
     out: Annotated[Path, typer.Option()] = Path("data/chips"),
 ) -> None:
     """Build 512 m context chips and heatmap targets."""
-    from .chips import build_chips
+    from earthmark.chips import build_chips
 
     cfg = await load_region(region)
     stats = await build_chips(
@@ -730,8 +725,8 @@ async def eval_report(
     out: Annotated[Path, typer.Option()] = Path("runs/eval"),
 ) -> None:
     """Write metrics.json, report.md, PR curve, and error gallery."""
-    from .config import load_eval
-    from .eval import evaluate_run
+    from earthmark.config import load_eval
+    from earthmark.eval import evaluate_run
 
     metrics = await evaluate_run(run_dir, labels, await load_eval())
     out.mkdir(parents=True, exist_ok=True)
@@ -747,7 +742,7 @@ async def eval_compare(
     out: Annotated[Path, typer.Option()] = Path("runs/comparison.md"),
 ) -> None:
     """Compare baselines and the two-stage detector on the same folds."""
-    from .eval import compare_runs
+    from earthmark.eval import compare_runs
 
     path = await compare_runs(tuple(runs.split()), out)
     console.print(f"[green]comparison[/green] {path}")
@@ -762,8 +757,8 @@ async def train(
     out: Annotated[Path, typer.Option()] = Path("runs"),
 ) -> None:
     """Train the patch classifier and context U-Net on MPS/CPU."""
-    from .config import load_train
-    from .train import train_all
+    from earthmark.config import load_train
+    from earthmark.train import train_all
 
     report = await train_all(
         await load_train(str(config)), patches_dir=patches, chips_dir=chips, out_dir=out
@@ -781,7 +776,7 @@ async def infer(
     stride: Annotated[int, typer.Option()] = 5,
 ) -> None:
     """Run coarse/fine inference on one AOI and write candidates plus probability grid."""
-    from .infer import infer_aoi
+    from earthmark.infer import infer_aoi
 
     path = await infer_aoi(
         aoi,
@@ -804,7 +799,7 @@ async def screen(
     out: Annotated[Path, typer.Option()] = Path("data/candidates/az_candidates.gpkg"),
 ) -> None:
     """Screen a region coarse-to-fine; never run 5 m stride statewide."""
-    from .screen import screen_region
+    from earthmark.screen import screen_region
 
     cfg = await load_region(region)
     path = await screen_region(
@@ -826,7 +821,7 @@ async def benchmark(
     tiles: Annotated[int, typer.Option()] = 4800,
 ) -> None:
     """Measure patch throughput and project statewide hours."""
-    from .infer import benchmark_aoi
+    from earthmark.infer import benchmark_aoi
 
     result = await benchmark_aoi(aoi, stride_coarse=stride_coarse, statewide_tiles=tiles)
     console.print(result)
@@ -840,7 +835,7 @@ async def findings_verify(
     out: Annotated[Path, typer.Option()] = Path("data/verification"),
 ) -> None:
     """Generate desk-verification packets and the findings registry."""
-    from .findings import verify_findings
+    from earthmark.findings import verify_findings
 
     path = await verify_findings(candidates, out_dir=out, limit=limit)
     console.print(f"[green]findings[/green] {path}")
@@ -852,10 +847,11 @@ async def web_build(
     findings: Annotated[Path, typer.Option()] = Path("data/findings/findings.gpkg"),
     metrics: Annotated[Path, typer.Option()] = Path("runs/az_patch_fold0/metrics.json"),
     out: Annotated[Path, typer.Option()] = Path("web/dist"),
+    *,
     include_restricted: Annotated[bool, typer.Option()] = False,
 ) -> None:
     """Build the static three-panel public site."""
-    from .web import build_site
+    from earthmark.web import build_site
 
     path = await build_site(
         findings_path=findings,
@@ -872,7 +868,7 @@ async def release_check(
     root: Annotated[Path, typer.Option()] = Path(),
 ) -> None:
     """Fail on sensitive data, missing comparison, or unsupported claims."""
-    from .release import release_check as check
+    from earthmark.release import release_check as check
 
     errors = await check(root)
     if errors:

@@ -14,6 +14,7 @@ import argparse
 import json
 from collections import defaultdict
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
 import cv2
 import geopandas as gpd
@@ -22,9 +23,11 @@ import torch
 from PIL import Image, ImageDraw
 from pyproj import Transformer
 from segment_anything import SamPredictor, sam_model_registry
-from shapely.geometry import Polygon
-from shapely.geometry.base import BaseGeometry
+from shapely.geometry import MultiPolygon, Polygon
 from shapely.ops import transform as shapely_transform
+
+if TYPE_CHECKING:
+    from shapely.geometry.base import BaseGeometry
 
 MIN_SUPPORT = 2
 MATCH_DISTANCE_M = 15.0
@@ -44,14 +47,14 @@ def _load_sets(paths: list[Path]) -> dict[str, list[tuple[str, Polygon, int, str
             geometry = row.geometry
             if geometry is None or geometry.is_empty:
                 continue
-            by_crop[str(row["crop"])].append(
-                (str(row["feature_id"]), geometry, int(row["split"]), str(source))
-            )
+            # pandas stubs type element access as Series|ndarray; iterrows yields scalars.
+            split = cast("int", row["split"])
+            by_crop[str(row["crop"])].append((str(row["feature_id"]), geometry, split, str(source)))
     return by_crop
 
 
 def _project(geometry: BaseGeometry, transformer: Transformer) -> BaseGeometry:
-    return shapely_transform(transformer.transform, geometry)
+    return cast("BaseGeometry", shapely_transform(transformer.transform, geometry))
 
 
 def _cluster(
@@ -59,8 +62,7 @@ def _cluster(
 ) -> list[list[tuple[str, Polygon, int, str]]]:
     transform = Transformer.from_crs("EPSG:4326", "EPSG:26912", always_xy=True)
     projected = [
-        (_project(geom, transform), name, split, source)
-        for name, geom, split, source in items
+        (_project(geom, transform), name, split, source) for name, geom, split, source in items
     ]
     used = [False] * len(projected)
     clusters: list[list[tuple[str, Polygon, int, str]]] = []
@@ -88,7 +90,7 @@ def _cluster(
     return clusters
 
 
-def _box_pixels(geometry: Polygon, meta: dict[str, object], size: int) -> np.ndarray:
+def _box_pixels(geometry: Polygon, meta: dict[str, Any], size: int) -> np.ndarray:
     west, south = float(meta["west"]), float(meta["south"])
     east, north = float(meta["east"]), float(meta["north"])
     minx, miny, maxx, maxy = geometry.bounds
@@ -106,9 +108,7 @@ def _box_pixels(geometry: Polygon, meta: dict[str, object], size: int) -> np.nda
     )
 
 
-def _mask_polygon(
-    mask: np.ndarray, meta: dict[str, object], size: int
-) -> Polygon | None:
+def _mask_polygon(mask: np.ndarray, meta: dict[str, Any], size: int) -> BaseGeometry | None:
     contours, _ = cv2.findContours(
         mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
     )
@@ -129,9 +129,9 @@ def _mask_polygon(
         )
         for x, y in approx
     ]
-    polygon = Polygon(coords)
+    polygon: BaseGeometry = Polygon(coords)
     if not polygon.is_valid:
-        polygon = polygon.buffer(0)
+        polygon = cast("BaseGeometry", polygon.buffer(0))
     if polygon.is_empty:
         return None
     return polygon
@@ -173,7 +173,7 @@ def main() -> int:
             name, geometry, split, _ = best
             box_px = _box_pixels(geometry, meta, size)
             masks, scores, _ = predictor.predict(box=box_px, multimask_output=True)
-            chosen = None
+            chosen: tuple[BaseGeometry, float] | None = None
             chosen_area = 0.0
             for mask, score in zip(masks, scores, strict=True):
                 polygon = _mask_polygon(mask, meta, size)
@@ -200,8 +200,7 @@ def main() -> int:
                     "annotator": "codex-consensus-sam",
                     "date": "2026-11-25",
                     "notes": (
-                        f"support={len(sources)} sam_iou={score:.3f} "
-                        f"area_m2={chosen_area:.1f}"
+                        f"support={len(sources)} sam_iou={score:.3f} area_m2={chosen_area:.1f}"
                     ),
                     "split": split,
                     "sensitive": False,
@@ -212,8 +211,15 @@ def main() -> int:
             )
             north, south = float(meta["north"]), float(meta["south"])
             west, east = float(meta["west"]), float(meta["east"])
-            parts = [polygon] if polygon.geom_type == "Polygon" else list(polygon.geoms)
+            if isinstance(polygon, Polygon):
+                parts: list[BaseGeometry] = [polygon]
+            elif isinstance(polygon, MultiPolygon):
+                parts = list(polygon.geoms)
+            else:
+                parts = []
             for part in parts:
+                if not isinstance(part, Polygon):
+                    continue
                 pixels = [
                     (
                         (lon - west) / (east - west) * size,

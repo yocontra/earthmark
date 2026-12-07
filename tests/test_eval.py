@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import geopandas as gpd
 import numpy as np
@@ -18,6 +18,9 @@ from shapely.geometry import Point, box
 
 from earthmark import baselines
 from earthmark.baselines import run_baseline
+
+if TYPE_CHECKING:
+    from pathlib import Path
 from earthmark.config import EvalConfig, RegionConfig
 from earthmark.eval import (
     EvalError,
@@ -151,7 +154,7 @@ def test_metrics_at_threshold_counts() -> None:
     assert point_metrics["tp"] == 2
     assert point_metrics["fp"] == 0
     assert point_metrics["fn"] == 1
-    assert point_metrics["precision"] == 1.0
+    assert point_metrics["precision"] == 1.0  # ruff: ignore[float-equality-comparison] -- exact metric value
     assert point_metrics["recall"] == pytest.approx(2.0 / 3.0)
 
 
@@ -192,14 +195,14 @@ def test_compute_metrics_includes_class_fold_and_site_breakdowns() -> None:
     assert metrics["class.canal.n"] == 2
     assert metrics["fold.0.n"] == 1
     assert metrics["fold.1.n"] == 2
-    assert metrics["fold.1.precision"] == 1.0
+    assert metrics["fold.1.precision"] == 1.0  # ruff: ignore[float-equality-comparison] -- exact metric value
     assert metrics["sites_total"] == 3
     assert metrics["sites_detected"] == 2
     assert metrics["site_detection_rate"] == pytest.approx(2.0 / 3.0)
-    assert metrics["site.site_a.detected"] == 1.0
-    assert metrics["site.site_c.detected"] == 0.0
-    assert metrics["fp_per_km2"] == 0.0
-    assert metrics["suggestions_per_desk_verified_finding"] == 1.0
+    assert metrics["site.site_a.detected"] == 1.0  # ruff: ignore[float-equality-comparison] -- exact metric value
+    assert metrics["site.site_c.detected"] == 0.0  # ruff: ignore[float-equality-comparison] -- exact metric value
+    assert metrics["fp_per_km2"] == 0.0  # ruff: ignore[float-equality-comparison] -- exact metric value
+    assert metrics["suggestions_per_desk_verified_finding"] == 1.0  # ruff: ignore[float-equality-comparison] -- exact metric value
 
 
 def test_bootstrap_is_deterministic_and_privacy_free() -> None:
@@ -220,11 +223,11 @@ def test_cell_metrics() -> None:
     probability = np.array([[0.9, 0.1], [0.6, 0.2]], dtype=np.float32)
     target = np.array([[1, 0], [0, 0]], dtype=np.float32)
     metrics = cell_metrics(probability, target, threshold=0.5)
-    assert metrics["tp"] == 1.0
-    assert metrics["fp"] == 1.0
-    assert metrics["fn"] == 0.0
-    assert metrics["precision"] == 0.5
-    assert metrics["recall"] == 1.0
+    assert metrics["tp"] == 1.0  # ruff: ignore[float-equality-comparison] -- exact metric value
+    assert metrics["fp"] == 1.0  # ruff: ignore[float-equality-comparison] -- exact metric value
+    assert metrics["fn"] == 0.0  # ruff: ignore[float-equality-comparison] -- exact metric value
+    assert metrics["precision"] == 0.5  # ruff: ignore[float-equality-comparison] -- exact metric value
+    assert metrics["recall"] == 1.0  # ruff: ignore[float-equality-comparison] -- exact metric value
 
 
 def _write_labels(path: Path, gts: list[Feature]) -> None:
@@ -432,9 +435,9 @@ def test_chip_meta_is_parsed_and_projected_center_is_converted() -> None:
         }
     )
     raw = np.asarray([payload], dtype="<U256")
-    meta = baselines._meta_for_chip(raw, 0)  # noqa: SLF001
+    meta = baselines._meta_for_chip(raw, 0)
     assert meta["aoi"] == "cane_spring"
-    centre = baselines._chip_center(meta, default_epsg=26912)  # noqa: SLF001
+    centre = baselines._chip_center(meta, default_epsg=26912)
     assert centre is not None
     lat, lon = centre
     assert math.isclose(lat, 33.5481, abs_tol=0.005)

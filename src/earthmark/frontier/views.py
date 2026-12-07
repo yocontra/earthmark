@@ -10,36 +10,28 @@ resampling is allowed.
 from __future__ import annotations
 
 import math
-from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import cv2
 import numpy as np
 import rasterio
 from scipy import ndimage
 
-from ..terrain import (
-    NODATA,
+from earthmark.frontier.config import VIEW_NAMES
+from earthmark.terrain import (
     _hillshade,
     _local_relief,
     _percentile_normalize,
     sky_view_factor,
 )
-from .config import VIEW_NAMES
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 OUT_PX: Final[int] = 512
-FOV_M: Final[float] = 512.0
 FAST_SVF_PX: Final[int] = 128
 NODATA_FLOOR: Final[float] = -9998.0
 VIEW_COUNT: Final[int] = len(VIEW_NAMES)
-CHACTUN_VIEW_NAMES: Final[tuple[str, ...]] = (
-    "panel_0",
-    "panel_1",
-    "panel_2",
-    "gradient",
-    "relief",
-    "hillshade",
-)
 
 
 def _fill(dem: np.ndarray, valid: np.ndarray) -> np.ndarray:
@@ -47,7 +39,9 @@ def _fill(dem: np.ndarray, valid: np.ndarray) -> np.ndarray:
         return dem.astype(np.float32, copy=True)
     if not valid.any():
         return np.zeros_like(dem, dtype=np.float32)
-    indices = ndimage.distance_transform_edt(~valid, return_distances=False, return_indices=True)
+    indices = np.asarray(
+        ndimage.distance_transform_edt(~valid, return_distances=False, return_indices=True)
+    )
     return np.where(valid, dem, dem[tuple(indices)]).astype(np.float32)
 
 
@@ -96,12 +90,10 @@ def derive_views(
 
     filled = _fill(arr, mask)
     work = filled
-    work_mask = mask
     factor = 1
     if fast and max(arr.shape) > FAST_SVF_PX:
         factor = max(1, math.ceil(max(arr.shape) / FAST_SVF_PX))
         work = cv2.resize(filled, (max(2, arr.shape[1] // factor), max(2, arr.shape[0] // factor)))
-        work_mask = cv2.resize(mask.astype(np.uint8), (work.shape[1], work.shape[0])) > 0
 
     svf, openness = sky_view_factor(work, resolution_m * factor)
     if work.shape != arr.shape:
@@ -176,7 +168,9 @@ def derive_chactun_views(
     sigma_px = max(10.0 / max(float(resolution_m), 0.05), 0.5)
     relief = _panel_norm(luma - ndimage.gaussian_filter(luma, sigma=sigma_px, mode="nearest"))
     hillshade = np.clip(
-        _hillshade(luma, max(float(resolution_m), 0.05), max(float(resolution_m), 0.05), azimuth_deg=315.0)
+        _hillshade(
+            luma, max(float(resolution_m), 0.05), max(float(resolution_m), 0.05), azimuth_deg=315.0
+        )
         / 255.0,
         0.0,
         1.0,
@@ -210,7 +204,6 @@ def _read_band(path: Path, index: int = 1) -> tuple[np.ndarray, float]:
     if nodata is not None:
         arr[arr == nodata] = np.nan
     return arr, max(res, 1e-6)
-
 
 
 def _fallback_views(root: Path, aoi: str, *, out_px: int) -> tuple[np.ndarray, dict[str, Any]]:
@@ -278,7 +271,10 @@ def _canvas_band(band: np.ndarray) -> np.ndarray:
     low, high = np.percentile(values, [2.0, 98.0])
     return np.clip((arr - low) / max(float(high - low), 1e-6), 0.0, 1.0).astype(np.float32)
 
-def build_views_from_aoi(root: Path, aoi: str, *, out_px: int = OUT_PX) -> tuple[np.ndarray, dict[str, Any]]:
+
+def build_views_from_aoi(
+    root: Path, aoi: str, *, out_px: int = OUT_PX
+) -> tuple[np.ndarray, dict[str, Any]]:
     """Read an existing Earthmark terrain stack and return eight views.
 
     Supports both ``data_hires/derived/<aoi>`` and ``data/derived/<aoi>``.
@@ -315,7 +311,7 @@ def build_views_from_aoi(root: Path, aoi: str, *, out_px: int = OUT_PX) -> tuple
         if dem_path.is_file():
             dem_band, res = _read_band(dem_path)
         else:
-            dem_band = dem_band * 100.0
+            dem_band *= 100.0
     valid = np.isfinite(dem_band) & (dem_band > NODATA_FLOOR)
     derived = derive_views(dem_band, res, valid=valid, fast=True)
 
@@ -344,13 +340,13 @@ def build_views_from_aoi(root: Path, aoi: str, *, out_px: int = OUT_PX) -> tuple
 
 def montage(views: np.ndarray, *, panels: tuple[int, ...] = (3, 4, 5, 6)) -> np.ndarray:
     """Create an RGB-ish 2x2 montage from selected scalar views."""
-    panels = tuple(index for index in panels if 0 <= index < views.shape[0]) or (0,)
-    while len(panels) < 4:
-        panels = panels + (panels[-1],)
+    selected: list[int] = [index for index in panels if 0 <= index < int(views.shape[0])] or [0]
+    while len(selected) < 4:
+        selected.append(selected[-1])
     rows = []
-    for start in range(0, len(panels), 2):
+    for start in range(0, len(selected), 2):
         row = []
-        for idx in panels[start : start + 2]:
+        for idx in selected[start : start + 2]:
             band = np.clip(views[idx], 0.0, 1.0)
             rgb = np.repeat((band * 255).astype(np.uint8)[..., None], 3, axis=2)
             row.append(cv2.resize(rgb, (256, 256)))
@@ -367,8 +363,3 @@ def save_montage(views: np.ndarray, path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(path), cv2.cvtColor(montage(views), cv2.COLOR_RGB2BGR))
     return path
-
-
-def sentinel_mask(views: np.ndarray) -> np.ndarray:
-    """Cells that carry any valid view signal."""
-    return np.any(np.abs(views) > 1e-6, axis=0)

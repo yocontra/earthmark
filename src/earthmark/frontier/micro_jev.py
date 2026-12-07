@@ -9,17 +9,20 @@ The runtime path is fixed-point only after quantization.
 from __future__ import annotations
 
 import json
-import math
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final, cast, override
 
 import numpy as np
 import torch
-import torch.nn.functional as F
+import torch.nn.functional as F  # ruff: ignore[lowercase-imported-as-non-lowercase] - torch idiom
 from torch import nn
 
-from .config import BOUNDARY_LEVELS, TYPE_NAMES
+from earthmark.frontier.config import BOUNDARY_LEVELS, TYPE_NAMES
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from torch.autograd.function import FunctionCtx
 
 FEATURES: Final[int] = 64
 HIDDEN: Final[int] = 32
@@ -103,17 +106,19 @@ class FeatureSpec:
 
 class _FakeQuant(torch.autograd.Function):
     @staticmethod
-    def forward(ctx: torch.Tensor, x: torch.Tensor) -> torch.Tensor:  # type: ignore[override]
+    @override
+    def forward(ctx: FunctionCtx, x: torch.Tensor) -> torch.Tensor:
         scale = 127.0 / torch.clamp(x.abs().amax(), min=1e-6)
         return torch.round(x * scale) / scale
 
     @staticmethod
-    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor]:  # type: ignore[override]
-        return (grad_output,)
+    @override
+    def backward(ctx: FunctionCtx, *grad_output: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        return grad_output
 
 
 def _fake_quant(x: torch.Tensor) -> torch.Tensor:
-    return _FakeQuant.apply(x)
+    return cast("torch.Tensor", _FakeQuant.apply(x))
 
 
 class MicroJev(nn.Module):
@@ -131,6 +136,7 @@ class MicroJev(nn.Module):
         self.head_boundary = nn.Linear(64, NUM_BOUNDARY)
         self.head_uncertainty = nn.Linear(64, 1)
 
+    @override
     def forward(
         self,
         sequence: torch.Tensor,
@@ -142,6 +148,7 @@ class MicroJev(nn.Module):
             msg = f"sequence must be (B,{STEPS},{self.features}), got {tuple(sequence.shape)}"
             raise ValueError(msg)
         state = torch.zeros(sequence.shape[0], self.hidden, device=sequence.device)
+        hidden = state
         for step in range(STEPS):
             observation = sequence[:, step]
             if quantize:
@@ -151,9 +158,11 @@ class MicroJev(nn.Module):
             if quantize:
                 hidden = _fake_quant(hidden)
             state = hidden[:, : self.hidden]
+
         def head(layer: nn.Linear) -> torch.Tensor:
-            output = layer(hidden)
+            output = cast("torch.Tensor", layer(hidden))
             return _fake_quant(output) if quantize else output
+
         return {
             "archaeological": torch.sigmoid(head(self.head_arch)).squeeze(1),
             "modern": torch.sigmoid(head(self.head_modern)).squeeze(1),
@@ -169,13 +178,15 @@ class MicroJev(nn.Module):
         tensor = torch.from_numpy(np.asarray(sequence, dtype=np.float32))
         if tensor.ndim == 2:
             tensor = tensor[None]
-        target = torch.device(device) if device else next(self.parameters()).device
+        target = torch.device(device) if device is not None else next(self.parameters()).device
         output = self.forward(tensor.to(target))
         return JevOutput(
             archaeological=float(output["archaeological"][0].cpu()),
             modern=float(output["modern"][0].cpu()),
             natural=float(output["natural"][0].cpu()),
-            type_probs=tuple(float(value) for value in torch.softmax(output["type"][0], dim=0).cpu()),
+            type_probs=tuple(
+                float(value) for value in torch.softmax(output["type"][0], dim=0).cpu()
+            ),
             boundary_probs=tuple(
                 float(value) for value in torch.softmax(output["boundary"][0], dim=0).cpu()
             ),
@@ -216,7 +227,7 @@ class QuantizedMicroJev:
         sequence = torch.from_numpy(np.asarray(calibration, dtype=np.float32))
         with torch.no_grad():
             output = model(sequence)
-            max_hidden = max(float(output["hidden"].abs().max()), 1e-6)
+            max(float(output["hidden"].abs().max()), 1e-6)
             state = torch.zeros(sequence.shape[0], model.hidden)
             hidden_max = 1e-6
             for step in range(STEPS):
@@ -232,9 +243,7 @@ class QuantizedMicroJev:
             return np.rint(values / scale).clip(-127, 127).astype(np.int8), scale
 
         w1, w1_scale = qweight(model.fc1.weight)
-        b1 = np.rint(
-            model.fc1.bias.detach().cpu().numpy() / (x_scale * w1_scale)
-        ).astype(np.int64)
+        b1 = np.rint(model.fc1.bias.detach().cpu().numpy() / (x_scale * w1_scale)).astype(np.int64)
         head_names = ("arch", "modern", "natural", "type", "boundary", "uncertainty")
         layers = {
             "arch": model.head_arch,
@@ -252,14 +261,21 @@ class QuantizedMicroJev:
             weight, scale = qweight(layer.weight)
             head_w[name] = weight
             head_scale[name] = scale
-            head_b[name] = np.rint(
-                layer.bias.detach().cpu().numpy() / (h_scale * scale)
-            ).astype(np.int64)
+            head_b[name] = np.rint(layer.bias.detach().cpu().numpy() / (h_scale * scale)).astype(
+                np.int64
+            )
 
         logits = np.arange(-128, 128, dtype=np.float32) / 127.0 * LOGIT_SCALE
-        lut = np.rint(255.0 / (1.0 + np.exp(-logits / max(temperature, 1e-3)))).clip(0, 255).astype(np.uint8)
+        lut = (
+            np.rint(255.0 / (1.0 + np.exp(-logits / max(temperature, 1e-3))))
+            .clip(0, 255)
+            .astype(np.uint8)
+        )
         calibrated = (
-            {name: np.asarray(values, dtype=np.uint8).clip(0, 255) for name, values in probability_lut.items()}
+            {
+                name: np.asarray(values, dtype=np.uint8).clip(0, 255)
+                for name, values in probability_lut.items()
+            }
             if probability_lut is not None
             else None
         )
@@ -277,7 +293,7 @@ class QuantizedMicroJev:
             head_w=head_w,
             head_b=head_b,
             head_scale=head_scale,
-            out_scale={name: 1.0 for name in head_names},
+            out_scale=dict.fromkeys(head_names, 1.0),
             lut=lut,
             spec=spec,
             metadata=metadata or {},
@@ -285,7 +301,7 @@ class QuantizedMicroJev:
         )
         # The integer accumulators have their own scale; deriving the LUT
         # index scale from float logits sends almost every value to saturation.
-        integer_logits = packet._fixed_logits_np(spec.quantize(np.asarray(calibration)))
+        integer_logits = packet.fixed_logits_np(spec.quantize(np.asarray(calibration)))
         packet.out_scale = {
             name: max(float(np.abs(values).max()), 1.0) / 127.0
             for name, values in integer_logits.items()
@@ -296,16 +312,14 @@ class QuantizedMicroJev:
         with torch.no_grad():
             for name in ("type", "boundary"):
                 float_logits = layers[name](output["hidden"]).cpu().numpy()
-                actual = integer_logits[name].astype(np.float64) * (
-                    h_scale * head_scale[name]
-                )
+                actual = integer_logits[name].astype(np.float64) * (h_scale * head_scale[name])
                 residual = (float_logits - actual).mean(axis=0)
-                packet.head_b[name] = packet.head_b[name] + np.rint(
+                packet.head_b[name] += np.rint(
                     residual / max(h_scale * head_scale[name], 1e-8)
                 ).astype(np.int64)
         return packet
 
-    def _fixed_logits_np(self, x: np.ndarray) -> dict[str, np.ndarray]:
+    def fixed_logits_np(self, x: np.ndarray) -> dict[str, np.ndarray]:
         state = np.zeros((x.shape[0], HIDDEN), dtype=np.int64)
         last_hidden = np.zeros((x.shape[0], 64), dtype=np.int64)
         for step in range(STEPS):
@@ -337,9 +351,10 @@ class QuantizedMicroJev:
             state = last_hidden[:, :HIDDEN]
         output: dict[str, torch.Tensor] = {}
         for name, weight in self.head_w.items():
-            acc = last_hidden @ torch.from_numpy(weight).to(x.device).long().T + torch.from_numpy(
-                self.head_b[name]
-            ).to(x.device).long()[None, :]
+            acc = (
+                last_hidden @ torch.from_numpy(weight).to(x.device).long().T
+                + torch.from_numpy(self.head_b[name]).to(x.device).long()[None, :]
+            )
             output[name] = acc
         return output
 
@@ -363,7 +378,7 @@ class QuantizedMicroJev:
 
     def predict_np(self, sequence: np.ndarray) -> JevOutput:
         x = self.spec.quantize(np.asarray(sequence)[None])
-        logits = self._fixed_logits_np(x)
+        logits = self.fixed_logits_np(x)
         probs = self.probabilities_from_logits(logits)
         type_logits = logits["type"][0]
         boundary_logits = logits["boundary"][0]
@@ -404,7 +419,7 @@ class QuantizedMicroJev:
                 arrays.update(
                     {f"cal_{name}": value for name, value in self.calibration_lut.items()}
                 )
-            np.savez_compressed(handle, **arrays)
+            np.savez_compressed(handle, **arrays, allow_pickle=False)
         return path
 
     @classmethod
@@ -516,6 +531,7 @@ def _train_loss(output: dict[str, torch.Tensor], batch: dict[str, torch.Tensor])
     teacher_arch = batch["teacher_arch"].float()
     teacher_modern = batch["teacher_modern"].float()
     teacher_natural = batch["teacher_natural"].float()
+
     def balanced_bce(prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         frequency = target.mean().clamp(1e-4, 1.0 - 1e-4)
         positive_weight = (1.0 / frequency).clamp(1.0, 5.0)
@@ -541,4 +557,11 @@ def _train_loss(output: dict[str, torch.Tensor], batch: dict[str, torch.Tensor])
         + F.binary_cross_entropy(output["modern"], teacher_modern)
         + F.binary_cross_entropy(output["natural"], teacher_natural)
     ) / 3.0
-    return 0.5 * bce + 0.2 * type_ce + 0.1 * boundary_ce + 0.1 * brier + 0.1 * kl + 0.1 * uncertainty_bce
+    return (
+        0.5 * bce
+        + 0.2 * type_ce
+        + 0.1 * boundary_ce
+        + 0.1 * brier
+        + 0.1 * kl
+        + 0.1 * uncertainty_bce
+    )

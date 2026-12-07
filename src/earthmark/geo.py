@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING
 
-from shapely.geometry import Point, Polygon, box
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 BBox = tuple[float, float, float, float]
 
@@ -15,19 +16,6 @@ def bbox_around(lat: float, lon: float, buffer_m: float) -> BBox:
     dlat = buffer_m / 111_320.0
     dlon = buffer_m / (111_320.0 * max(math.cos(math.radians(lat)), 1e-6))
     return (lon - dlon, lat - dlat, lon + dlon, lat + dlat)
-
-
-def bbox_union(boxes: Iterable[Sequence[float]]) -> BBox:
-    vals = list(boxes)
-    if not vals:
-        msg = "empty bbox list"
-        raise ValueError(msg)
-    return (
-        min(b[0] for b in vals),
-        min(b[1] for b in vals),
-        max(b[2] for b in vals),
-        max(b[3] for b in vals),
-    )
 
 
 def bbox_intersects(a: Sequence[float], b: Sequence[float]) -> bool:
@@ -41,21 +29,6 @@ def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     dlambda = math.radians(lon2 - lon1)
     a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
     return 2 * radius * math.asin(math.sqrt(a))
-
-
-def bbox_polygon(bbox: Sequence[float]) -> Polygon:
-    return box(*bbox)
-
-
-def point_from_latlon(lat: float, lon: float) -> Point:
-    return Point(lon, lat)
-
-
-def metric_buffer(lat: float, lon: float, radius_m: float) -> Polygon:
-    """Small-area local metric approximation; fine for AOI-scale buffers."""
-    dlat = radius_m / 111_320.0
-    dlon = radius_m / (111_320.0 * max(math.cos(math.radians(lat)), 1e-6))
-    return box(lon - dlon, lat - dlat, lon + dlon, lat + dlat)
 
 
 def nms_boxes(boxes: list[dict[str, float]], iou_threshold: float = 0.2) -> list[dict[str, float]]:

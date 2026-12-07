@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import httpx
 import pandas as pd
@@ -14,12 +13,12 @@ from earthmark import sites as sites_mod
 from earthmark.config import RegionConfig, load_region
 from earthmark.sites import (
     SiteBuildReport,
-    _canonical_type,
-    _extract_wiki_titles,
-    _fetch_instagram_posts,
-    _InstagramPost,
-    _parse_instagram_embed,
-    _public_feature,
+    _canonical_type,  # ruff: ignore[import-private-name] -- testing the private helper
+    _extract_wiki_titles,  # ruff: ignore[import-private-name] -- testing the private helper
+    _fetch_instagram_posts,  # ruff: ignore[import-private-name] -- testing the private fetcher
+    _InstagramPost,  # ruff: ignore[import-private-name] -- constructing private post records
+    _parse_instagram_embed,  # ruff: ignore[import-private-name] -- testing the private parser
+    _public_feature,  # ruff: ignore[import-private-name] -- testing the private projector
     build_sites,
     dedupe_sites,
     fetch_instagram,
@@ -30,6 +29,10 @@ from earthmark.sites import (
     validate_sites,
 )
 from earthmark.types import Site
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping, Sequence
+    from pathlib import Path
 
 INSTAGRAM_JSON_EMBED = """
 <html><head>
@@ -82,7 +85,9 @@ async def az_cfg() -> RegionConfig:
     return await load_region("az")
 
 
-def install_transport(monkeypatch: pytest.MonkeyPatch, handler) -> None:
+def install_transport(
+    monkeypatch: pytest.MonkeyPatch, handler: Callable[[httpx.Request], httpx.Response]
+) -> None:
     def factory() -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
@@ -126,8 +131,8 @@ async def test_fetch_instagram_mocked(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(posts) == 1
     post = posts[0]
     assert post.name == "Circlestone"
-    assert post.lat == 33.4775
-    assert post.lon == -111.1343
+    assert post.lat == 33.4775  # ruff: ignore[float-equality-comparison] -- exact parsed coordinate
+    assert post.lon == -111.1343  # ruff: ignore[float-equality-comparison] -- exact parsed coordinate
     assert post.post_type == "circular_enclosure"
     assert post.image_url == "https://cdn.example.test/display.jpg"
 
@@ -442,7 +447,7 @@ def test_public_feature_rounds_public_coordinates() -> None:
     public = make_site("p", "Public Site", 33.4775, -111.1343, source="wikipedia")
     feature = _public_feature(public)
     assert feature["geometry"]["coordinates"] == [-111.1, 33.5]
-    assert feature["properties"]["notes"] == ""
+    assert not feature["properties"]["notes"]
 
 
 # ---------------------------------------------------------------------------
@@ -506,7 +511,9 @@ async def test_build_sites_writes_private_and_public(
     az_cfg: RegionConfig,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def fake_posts(shortcodes, *, seeds=None):
+    async def fake_posts(  # ruff: ignore[unused-async] -- replaces an awaited coroutine
+        shortcodes: Sequence[str], *, seeds: Mapping[str, object] | None = None
+    ) -> list[_InstagramPost]:
         return [
             _InstagramPost(
                 shortcode="DfkzugOnVS6",
@@ -520,16 +527,16 @@ async def test_build_sites_writes_private_and_public(
             )
         ]
 
-    async def fake_wiki() -> list[Site]:
+    async def fake_wiki() -> list[Site]:  # ruff: ignore[unused-async] -- replaces an awaited coroutine
         return [
             make_site("wiki-100", "Kinishba Ruins", 33.81, -110.05, source="wikipedia"),
             make_site("wiki-101", "Pueblo Grande Ruins", 33.44, -111.95, source="wikipedia"),
         ]
 
-    async def fake_nrhp(state: str = "ARIZONA") -> list[Site]:
+    async def fake_nrhp(state: str = "ARIZONA") -> list[Site]:  # ruff: ignore[unused-async] -- replaces an awaited coroutine
         return [make_site("nrhp-1", "Tuzigoot Pueblo", 34.77, -112.04, source="nrhp")]
 
-    async def fake_osm(path: Path) -> list[Site]:
+    async def fake_osm(path: Path) -> list[Site]:  # ruff: ignore[unused-async] -- replaces an awaited coroutine
         return [
             make_site("osm-1", "Snaketown", 33.18, -111.92, source="openstreetmap"),
             make_site("osm-ut", "Buckskin Gulch", 37.06, -111.99, source="openstreetmap"),
@@ -588,14 +595,16 @@ async def test_build_sites_isolates_failing_source(
     az_cfg: RegionConfig,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def empty_posts(shortcodes, *, seeds=None):
+    async def empty_posts(  # ruff: ignore[unused-async] -- replaces an awaited coroutine
+        shortcodes: Sequence[str], *, seeds: Mapping[str, object] | None = None
+    ) -> list[_InstagramPost]:
         return []
 
-    async def broken_wiki() -> list[Site]:
+    async def broken_wiki() -> list[Site]:  # ruff: ignore[unused-async] -- replaces an awaited coroutine
         message = "wikipedia unavailable"
         raise RuntimeError(message)
 
-    async def empty_nrhp(state: str = "ARIZONA") -> list[Site]:
+    async def empty_nrhp(state: str = "ARIZONA") -> list[Site]:  # ruff: ignore[unused-async] -- replaces an awaited coroutine
         return []
 
     monkeypatch.setattr(sites_mod, "_fetch_instagram_posts", empty_posts)

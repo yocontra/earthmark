@@ -7,14 +7,15 @@ derived, so retrieval cannot smuggle labels into training.
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import numpy as np
 
-from .corpus import path_violations
+from earthmark.frontier.corpus import path_violations
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 MAX_INDEXED: Final[int] = 20_000
 
@@ -113,9 +114,3 @@ class RetrievalIndex:
 
     def summary(self) -> dict[str, Any]:
         return {"exemplars": len(self._items), "dim": int(self._ensure_matrix().shape[1])}
-
-
-def write_retrieval_report(index: RetrievalIndex, path: Path) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(index.summary(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return path

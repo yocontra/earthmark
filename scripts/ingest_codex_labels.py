@@ -12,7 +12,7 @@ import argparse
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import geopandas as gpd
 import yaml
@@ -78,7 +78,7 @@ def _classify(geometry: Polygon | MultiPolygon) -> str:
     return "rectangular"
 
 
-def ingest(  # noqa: PLR0912 - flat filter list
+def ingest(
     labels_root: Path,
     crops_root: Path,
     cfg_path: Path,
@@ -105,7 +105,10 @@ def ingest(  # noqa: PLR0912 - flat filter list
             continue
         split = 1 if role == "validation" else 2 if role in {"train", "sample"} else 0
         for index, feature in enumerate(features):
-            geometry = _geometry(feature, meta)
+            if not isinstance(feature, dict):
+                continue
+            # JSON objects always have string keys; the narrowing loses that.
+            geometry = _geometry(cast("dict[str, Any]", feature), meta)
             if geometry is None or geometry.is_empty:
                 continue
             if not geometry.is_valid:

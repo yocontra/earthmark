@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from typing import TYPE_CHECKING, cast
 
 import geopandas as gpd
 import numpy as np
@@ -17,6 +17,9 @@ from shapely.geometry import Point
 from earthmark.chips import build_chips, build_patches, dataset_stats
 from earthmark.config import AoiConfig, RegionConfig
 from earthmark.geo import haversine_m
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 UTM = "EPSG:32612"
 STACK_SIZE = 1536
@@ -143,8 +146,8 @@ async def test_patches_keys_counts_and_isolation(tmp_path: Path) -> None:
     assert stats.positive_patches == 4
     assert stats.negative_patches == 6
     index = pd.read_parquet(patch_dir / "index.parquet")
-    assert int((index["y"] == 1).sum()) == 4
-    assert int((index["y"] == 0).sum()) == 6
+    assert int(cast("int", (index["y"] == 1).sum())) == 4
+    assert int(cast("int", (index["y"] == 0).sum())) == 6
     assert set(index.loc[index["y"] == 1, "feature_id"]) == {
         "test-feature",
         "train-feature",
@@ -177,12 +180,12 @@ async def test_patches_keys_counts_and_isolation(tmp_path: Path) -> None:
 
     transform = _transform()
     for _, row in index.iterrows():
-        if int(row["split"]) == 0:
+        if int(cast("int", row["split"])) == 0:
             continue
         lat, lon = _latlon(
             transform,
-            float(row["row"]) + PATCH_SIZE / 2,
-            float(row["col"]) + PATCH_SIZE / 2,
+            float(cast("float", row["row"])) + PATCH_SIZE / 2,
+            float(cast("float", row["col"])) + PATCH_SIZE / 2,
         )
         assert haversine_m(lat, lon, test_lat, test_lon) > 1000.0
 
@@ -228,8 +231,8 @@ async def test_chips_keys_heatmaps_and_stats(tmp_path: Path) -> None:
     assert stats.positive_patches == 2
     assert stats.negative_patches == 2
     index = pd.read_parquet(chip_dir / "index.parquet")
-    assert int((index["positive"] == 1).sum()) == stats.positive_chips
-    assert int((index["positive"] == 0).sum()) == stats.negative_chips
+    assert int(cast("int", (index["positive"] == 1).sum())) == stats.positive_chips
+    assert int(cast("int", (index["positive"] == 0).sum())) == stats.negative_chips
     assert dataset_stats(patch_dir=patch_dir, chip_dir=chip_dir) == stats
 
     seen_positive_ids: set[str] = set(index["aoi"].astype(str))
@@ -246,10 +249,10 @@ async def test_chips_keys_heatmaps_and_stats(tmp_path: Path) -> None:
             assert parsed["aoi"] == "circlestone"
             assert parsed["split"] in {0, 2}
         for position, (_, row) in enumerate(group.iterrows()):
-            if int(row["positive"]) == 1:
+            if int(cast("int", row["positive"])) == 1:
                 assert float(shard["y"][position].max()) > 0.9
             else:
-                assert float(shard["y"][position].max()) == 0.0
+                assert float(shard["y"][position].max()) == 0.0  # ruff: ignore[float-equality-comparison] -- exact mask value
     assert seen_positive_ids == {"circlestone"}
 
 
@@ -332,8 +335,8 @@ async def test_positive_crops_reject_foreign_split_features(tmp_path: Path) -> N
         "solo-feature": (800, 800),
     }
     for _, row in positives.iterrows():
-        window_rows = (int(row["row"]), int(row["row"]) + 112)
-        window_cols = (int(row["col"]), int(row["col"]) + 112)
+        window_rows = (int(cast("int", row["row"])), int(cast("int", row["row"])) + 112)
+        window_cols = (int(cast("int", row["col"])), int(cast("int", row["col"])) + 112)
         for feature_id, (feature_row, feature_col) in feature_pixels.items():
             if feature_id == row["feature_id"]:
                 continue
@@ -345,7 +348,7 @@ async def test_positive_crops_reject_foreign_split_features(tmp_path: Path) -> N
 
 
 def test_low_confidence_manual_labels_keep_manual_sigma(tmp_path: Path) -> None:
-    from earthmark.chips import _read_labels  # noqa: PLC0415 - private reader probe
+    from earthmark.chips import _read_labels  # ruff: ignore[import-private-name] -- testing the private reader
 
     labels = tmp_path / "labels.gpkg"
     frame = gpd.GeoDataFrame(

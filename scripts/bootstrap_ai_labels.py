@@ -6,9 +6,9 @@ import argparse
 import concurrent.futures
 import datetime as dt
 import json
-import subprocess
+import subprocess  # ruff: ignore[suspicious-subprocess-import] - codex CLI
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import cv2
 import geopandas as gpd
@@ -16,7 +16,11 @@ import numpy as np
 import pandas as pd
 import torch
 from segment_anything import SamPredictor, sam_model_registry
-from shapely.geometry import Polygon, box
+from shapely.geometry import MultiPolygon, Polygon, box
+
+if TYPE_CHECKING:
+    from numpy.typing import NDArray
+    from shapely.geometry.base import BaseGeometry
 
 from earthmark.frontier.crop_audit import (
     STATUS_EXCLUDED,
@@ -83,7 +87,7 @@ CODEX_SCHEMA: dict[str, Any] = {
                 "required": ["points", "confidence", "notes"],
                 "additionalProperties": False,
             },
-        }
+        },
     },
     "required": ["structures", "walls"],
     "additionalProperties": False,
@@ -99,10 +103,9 @@ def forbidden_crops(root: Path) -> set[str]:
 
 
 def _has_real_dem(root: Path, crop: str) -> bool:
-    return (
-        (root / "data_hires" / "lidar_hi" / crop / "dem_0p5m.tif").is_file()
-        or (root / "data_hires" / "derived" / crop / "dem_1m.tif").is_file()
-    )
+    return (root / "data_hires" / "lidar_hi" / crop / "dem_0p5m.tif").is_file() or (
+        root / "data_hires" / "derived" / crop / "dem_1m.tif"
+    ).is_file()
 
 
 def eligible_unlabeled_crops(root: Path, *, allow_unverified: bool = False) -> list[str]:
@@ -149,10 +152,32 @@ def _draw_grid(panel_rgb: np.ndarray) -> np.ndarray:
         cv2.line(img, (0, px), (IMG_SIZE - 1, px), color, thickness, lineType=cv2.LINE_AA)
         if 0 < tick < 1000:
             label = str(tick)
-            cv2.putText(img, label, (px + 3, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3, cv2.LINE_AA)
-            cv2.putText(img, label, (px + 3, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1, cv2.LINE_AA)
-            cv2.putText(img, label, (4, px - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3, cv2.LINE_AA)
-            cv2.putText(img, label, (4, px - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1, cv2.LINE_AA)
+            cv2.putText(
+                img, label, (px + 3, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3, cv2.LINE_AA
+            )
+            cv2.putText(
+                img,
+                label,
+                (px + 3, 20),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (255, 255, 0),
+                1,
+                cv2.LINE_AA,
+            )
+            cv2.putText(
+                img, label, (4, px - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3, cv2.LINE_AA
+            )
+            cv2.putText(
+                img,
+                label,
+                (4, px - 4),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (255, 255, 0),
+                1,
+                cv2.LINE_AA,
+            )
     return img
 
 
@@ -175,9 +200,8 @@ def render_gridded_composite(
     has_dem = _has_real_dem(root, crop)
     if has_dem:
         views, _ = build_crop_views(root, crop, out_px=IMG_SIZE, fast=False)
-        blend = (
-            0.55 * _to_u8(views[5]).astype(np.float32)
-            + 0.45 * _to_u8(views[1]).astype(np.float32)
+        blend = 0.55 * _to_u8(views[5]).astype(np.float32) + 0.45 * _to_u8(views[1]).astype(
+            np.float32
         )
         gray = _to_u8(blend)
         clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
@@ -199,7 +223,9 @@ def render_gridded_composite(
         f"crop={crop} | width={2.0 * half_m:.0f}m (half_m={half_m:.0f}m) | "
         f"LEFT=NAIP RGB | {right_label} | grid coords 0..1000 per panel"
     )
-    cv2.putText(footer, caption, (16, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.68, (255, 255, 255), 2, cv2.LINE_AA)
+    cv2.putText(
+        footer, caption, (16, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.68, (255, 255, 255), 2, cv2.LINE_AA
+    )
 
     composite = np.vstack([panels, footer])
     out_png.parent.mkdir(parents=True, exist_ok=True)
@@ -222,25 +248,40 @@ def label_crop_with_codex(
 
     out_json.parent.mkdir(parents=True, exist_ok=True)
     prompt = (
-        f"You are producing DRAFT archaeology polygon-box annotations for human archaeologist review and fine-tuning "
-        f"on Arizona archaeological site crop '{crop}' (total field of view = {2.0 * half_m:.0f}m x {2.0 * half_m:.0f}m).\n"
-        "LEFT panel: NAIP aerial RGB. RIGHT panel: high-contrast grayscale relief (LiDAR hillshade+SLRM or CLAHE relief) "
+        "You are producing DRAFT archaeology polygon-box annotations for human archaeologist "
+        "review and fine-tuning "
+        f"on Arizona archaeological site crop '{crop}' (total field of view = "
+        f"{2.0 * half_m:.0f}m x {2.0 * half_m:.0f}m).\n"
+        "LEFT panel: NAIP aerial RGB. RIGHT panel: high-contrast grayscale relief "
+        "(LiDAR hillshade+SLRM or CLAHE relief) "
         "for the EXACT same area.\n"
-        "Both panels share a 0..1000 coordinate grid (0=top/left edge of each 1024x1024 panel, "
+        "Both panels share a 0..1000 coordinate grid (0=top/left edge of each 1024x1024 "
+        "panel, "
         "1000=bottom/right edge of each panel).\n\n"
         "Goal (recall-oriented draft labels >= 5 m^2):\n"
-        "- Identify ALL visible or plausible prehistoric masonry wall traces, dry-stone circular/oval enclosures, "
-        "rectangular compounds, pueblo roomblocks, excavated wall foundations, ballcourts, terraced compounds, and mounds.\n"
-        "- Arizona ruins are often subtle low stone alignments, soil marks, pale rubble scatters, or rectangular/curved "
-        "relief signatures partially obscured by desert scrub — mark clear features with confidence='high' and subtle/partial "
-        "prehistoric outlines with confidence='medium' so a human reviewer can refine them.\n"
-        "- In `walls`, return open wall/room outlines as polylines of 2+ points in the 0..1000 grid. Follow each "
+        "- Identify ALL visible or plausible prehistoric masonry wall traces, dry-stone "
+        "circular/oval enclosures, "
+        "rectangular compounds, pueblo roomblocks, excavated wall foundations, ballcourts, "
+        "terraced compounds, and mounds.\n"
+        "- Arizona ruins are often subtle low stone alignments, soil marks, pale rubble "
+        "scatters, or rectangular/curved "
+        "relief signatures partially obscured by desert scrub — mark clear features with "
+        "confidence='high' and subtle/partial "
+        "prehistoric outlines with confidence='medium' so a human reviewer can refine "
+        "them.\n"
+        "- In `walls`, return open wall/room outlines as polylines of 2+ points in the "
+        "0..1000 grid. Follow each "
         "visible wall centerline or room edge; do not put a box around every wall.\n"
-        "- In `structures`, use boxes only for distinct closed compounds, circular enclosures, roomblocks, ballcourts, "
+        "- In `structures`, use boxes only for distinct closed compounds, circular "
+        "enclosures, roomblocks, ballcourts, "
         "and mounds. Give each one tight, non-overlapping bounds.\n"
-        "- Do not emit nested duplicate walls, duplicate room outlines, or a second drawing of the same wall.\n"
-        "- IGNORE modern paved roads, parking lots, modern white/metal roofs and visitor centers, cars, wooden timber piles/lumber stacks/woodpiles, and natural desert shrubs/arroyos.\n"
-        "- Do NOT run shell commands, search files, or inspect the workspace. Look ONLY at the attached image and output JSON immediately."
+        "- Do not emit nested duplicate walls, duplicate room outlines, or a second "
+        "drawing of the same wall.\n"
+        "- IGNORE modern paved roads, parking lots, modern white/metal roofs and visitor "
+        "centers, cars, wooden timber piles/lumber stacks/woodpiles, and natural desert "
+        "shrubs/arroyos.\n"
+        "- Do NOT run shell commands, search files, or inspect the workspace. Look ONLY "
+        "at the attached image and output JSON immediately."
     )
     cmd = [
         "codex",
@@ -263,7 +304,7 @@ def label_crop_with_codex(
     last_exc: subprocess.TimeoutExpired | None = None
     for _attempt in range(2):
         try:
-            proc = subprocess.run(
+            proc = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] - argv literals
                 cmd, capture_output=True, text=True, check=False, timeout=90
             )
             last_exc = None
@@ -271,11 +312,14 @@ def label_crop_with_codex(
         except subprocess.TimeoutExpired as exc:
             last_exc = exc
     if last_exc is not None or proc is None:
-        raise RuntimeError(f"codex exec timed out after 2 attempts (90s each) for {crop}") from last_exc
+        msg = f"codex exec timed out after 2 attempts (90s each) for {crop}"
+        raise RuntimeError(msg) from last_exc
     if proc.returncode != 0:
-        raise RuntimeError(
-            f"codex exec failed for {crop} (rc={proc.returncode}): {proc.stderr[-600:] or proc.stdout[-600:]}"
+        msg = (
+            f"codex exec failed for {crop} (rc={proc.returncode}): "
+            f"{proc.stderr[-600:] or proc.stdout[-600:]}"
         )
+        raise RuntimeError(msg)
     return json.loads(out_json.read_text(encoding="utf-8"))
 
 
@@ -299,8 +343,7 @@ def _fallback_shape(px_box: np.ndarray, stype: str) -> np.ndarray:
         cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
         rx, ry = 0.5 * (x1 - x0), 0.5 * (y1 - y0)
         angles = np.linspace(0.0, 2.0 * np.pi, 24, endpoint=False)
-        pts = np.stack([cx + rx * np.cos(angles), cy + ry * np.sin(angles)], axis=-1)
-        return pts
+        return np.stack([cx + rx * np.cos(angles), cy + ry * np.sin(angles)], axis=-1)
     return np.asarray([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=np.float64)
 
 
@@ -318,14 +361,14 @@ def _pts_px_to_lonlat(pts: np.ndarray, meta: dict[str, Any]) -> Polygon | None:
     ]
     if len(coords) < 3:
         return None
-    poly = Polygon(coords)
+    poly: BaseGeometry = Polygon(coords)
     if not poly.is_valid:
-        poly = poly.buffer(0)
+        poly = cast("BaseGeometry", poly.buffer(0))
     if poly.is_empty:
         return None
-    if poly.geom_type == "MultiPolygon":
+    if isinstance(poly, MultiPolygon):
         poly = max(poly.geoms, key=lambda g: g.area)
-    if poly.geom_type != "Polygon":
+    if not isinstance(poly, Polygon):
         return None
     return poly
 
@@ -346,7 +389,7 @@ def snap_crop_structures(
     if not structures and not walls:
         return [], []
 
-    sam_candidates: list[tuple[np.ndarray, float]] = []
+    sam_candidates: list[tuple[np.ndarray | None, float]] = []
     if predictor is not None:
         # Prepare predictor images once per crop
         pred_items: list[tuple[str, np.ndarray]] = [("naip", naip_rgb), ("terrain", ter_rgb)]
@@ -380,15 +423,26 @@ def snap_crop_structures(
                         dtype=np.float32,
                     )
                     with torch.no_grad():
-                        masks, ious, _ = predictor.predict(box=px_box[None, :], multimask_output=True)
-                    for ki in range(masks.shape[0]):
-                        seg = masks[ki].astype(bool)
+                        masks, ious, _ = predictor.predict(
+                            box=px_box[None, :], multimask_output=True
+                        )
+                    # SAM annotates these as torch.Tensor but predict() returns numpy arrays.
+                    mask_array = cast("NDArray[np.bool_]", masks)
+                    for ki in range(mask_array.shape[0]):
+                        seg = mask_array[ki].astype(bool)
                         ys, xs = np.where(seg)
                         if len(ys) < 16:
                             continue
-                        mbox = np.asarray([xs.min(), ys.min(), xs.max(), ys.max()], dtype=np.float32)
+                        mbox = np.asarray(
+                            [xs.min(), ys.min(), xs.max(), ys.max()], dtype=np.float32
+                        )
                         # Reject runaway masks spilling way outside the Codex box
-                        if mbox[0] < pad[0] - 4 or mbox[1] < pad[1] - 4 or mbox[2] > pad[2] + 4 or mbox[3] > pad[3] + 4:
+                        if (
+                            mbox[0] < pad[0] - 4
+                            or mbox[1] < pad[1] - 4
+                            or mbox[2] > pad[2] + 4
+                            or mbox[3] > pad[3] + 4
+                        ):
                             continue
                         biou = _box_iou_xyxy(mbox, px_box)
                         if biou < 0.45:
@@ -415,9 +469,9 @@ def snap_crop_structures(
     rows: list[dict[str, Any]] = []
     ui_proposals: list[dict[str, Any]] = []
     accepted_polys_utm: list[Any] = []
-    today = dt.date.today().isoformat()
+    today = dt.datetime.now(tz=dt.UTC).date().isoformat()
 
-    for idx, (entry, (seg, sam_score)) in enumerate(zip(structures, sam_candidates)):
+    for entry, (seg, sam_score) in zip(structures, sam_candidates, strict=False):
         b = [float(v) for v in entry["bbox"]]
         px_box = np.asarray(
             [
@@ -436,8 +490,8 @@ def snap_crop_structures(
             )
             if contours:
                 largest = max(contours, key=cv2.contourArea)
-                eps = 0.008 * cv2.arcLength(largest, True)
-                approx = cv2.approxPolyDP(largest, eps, True)
+                eps = 0.008 * cv2.arcLength(largest, closed=True)
+                approx = cv2.approxPolyDP(largest, eps, closed=True)
                 if len(approx) >= 3:
                     pts_px = approx.reshape(-1, 2).astype(np.float64)
                     snapped = True
@@ -465,7 +519,9 @@ def snap_crop_structures(
         accepted_polys_utm.append(poly_utm)
 
         conf_str = str(entry["confidence"])
-        score_val = round(float(sam_score if snapped else (0.75 if conf_str == "high" else 0.55)), 4)
+        score_val = round(
+            float(sam_score if snapped else (0.75 if conf_str == "high" else 0.55)), 4
+        )
         fid = f"ai-{crop}-{len(rows):03d}"
         rows.append(
             {
@@ -491,7 +547,14 @@ def snap_crop_structures(
                 "name": f"{crop} {entry['type']} {len(rows)}",
                 "points": [[float(x), float(y)] for x, y in pts_px],
                 "score": score_val,
-                "area_px": round(float(box(*px_box).area if not snapped else cv2.contourArea(pts_px.astype(np.float32))), 2),
+                "area_px": round(
+                    float(
+                        box(*px_box).area
+                        if not snapped
+                        else cv2.contourArea(pts_px.astype(np.float32))
+                    ),
+                    2,
+                ),
                 "score_source": "codex_sam_bootstrap",
                 "jev": {},
             }
@@ -526,7 +589,9 @@ def snap_crop_structures(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Bootstrap AI labels on unlabeled real-LiDAR Arizona crops")
+    parser = argparse.ArgumentParser(
+        description="Bootstrap AI labels on unlabeled real-LiDAR Arizona crops"
+    )
     parser.add_argument("--root", type=Path, default=ROOT_DEFAULT)
     parser.add_argument("--run-id", type=str, default="v6")
     parser.add_argument("--crops", type=str, default="")
@@ -594,9 +659,10 @@ def main() -> None:
                 continue
             try:
                 raw_results[crop] = json.loads(out_json.read_text(encoding="utf-8"))
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # ruff: ignore[blind-except]
                 errors[crop] = f"{type(exc).__name__}: {exc}"
     else:
+
         def _run_one(crop: str) -> tuple[str, dict[str, Any]]:
             _, _, half_m, out_png = rendered_data[crop]
             out_json = raw_dir / f"{crop}.json"
@@ -621,7 +687,7 @@ def main() -> None:
                         f"[codex] {crop:22s} raw_boxes={len(res.get('structures', [])):2d}",
                         flush=True,
                     )
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:  # ruff: ignore[blind-except]
                     errors[crop] = f"{type(exc).__name__}: {exc}"
                     print(f"[codex ERROR] {crop}: {errors[crop]}", flush=True)
 
@@ -643,7 +709,8 @@ def main() -> None:
 
     for crop in targets:
         if crop in blocked:
-            raise RuntimeError(f"Refusing to write proposals for forbidden crop: {crop}")
+            msg_0 = f"Refusing to write proposals for forbidden crop: {crop}"
+            raise RuntimeError(msg_0)
         if crop not in raw_results:
             continue
         naip_rgb, ter_rgb, _, _ = rendered_data[crop]
@@ -658,7 +725,9 @@ def main() -> None:
         per_crop_counts[crop] = len(rows)
         has_dem_map[crop] = _has_real_dem(root, crop)
         all_rows.extend(rows)
-        payload = json.dumps({"crop": crop, "source": "frontier", "proposals": ui_props}, indent=2) + "\n"
+        payload = (
+            json.dumps({"crop": crop, "source": "frontier", "proposals": ui_props}, indent=2) + "\n"
+        )
         (prop_dir / f"{crop}.json").write_text(payload, encoding="utf-8")
         (pred_dir / f"{crop}.json").write_text(payload, encoding="utf-8")
 
@@ -668,16 +737,27 @@ def main() -> None:
     else:
         gdf = gpd.GeoDataFrame(
             columns=[
-                "feature_id", "site_id", "type", "confidence", "annotator",
-                "date", "notes", "split", "sensitive", "crop", "geometry_type",
-                "area_m2", "geometry",
+                "feature_id",
+                "site_id",
+                "type",
+                "confidence",
+                "annotator",
+                "date",
+                "notes",
+                "split",
+                "sensitive",
+                "crop",
+                "geometry_type",
+                "area_m2",
+                "geometry",
             ],
             geometry="geometry",
             crs="EPSG:4326",
         )
     # Double-check zero forbidden crops leaked into ai_bootstrap.gpkg
     if len(gdf) and set(gdf["crop"].astype(str)) & blocked:
-        raise RuntimeError("Leak check failed: forbidden crop detected in output GeoDataFrame")
+        msg_0 = "Leak check failed: forbidden crop detected in output GeoDataFrame"
+        raise RuntimeError(msg_0)
     gdf.to_file(out_gpkg, layer="features", driver="GPKG", engine="pyogrio")
 
     areas = pd.Series([r["area_m2"] for r in all_rows], dtype=float)
@@ -688,7 +768,9 @@ def main() -> None:
         "total_polygons": len(all_rows),
         "crops_with_polygons": sum(v > 0 for v in per_crop_counts.values()),
         "forbidden_overlap": sorted(set(gdf["crop"].astype(str)) & blocked) if len(gdf) else [],
-        "by_type": pd.Series([r["type"] for r in all_rows], dtype=str).value_counts().to_dict() if all_rows else {},
+        "by_type": pd.Series([r["type"] for r in all_rows], dtype=str).value_counts().to_dict()
+        if all_rows
+        else {},
         "area_buckets_m2": {
             "5_to_50": int(((areas >= 5) & (areas < 50)).sum()) if len(areas) else 0,
             "50_to_250": int(((areas >= 50) & (areas < 250)).sum()) if len(areas) else 0,

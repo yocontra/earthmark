@@ -7,17 +7,24 @@ Field review remains unchecked until a human signs ``review_hires/SIGNOFF.md``.
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from typing import TYPE_CHECKING, cast
 
-from .config import GateConfig
-from .hires import FIELD_MIN_CONFIRMED, Acceptance, AcceptanceRow, HiresError, gate_rows
+from earthmark.hires import FIELD_MIN_CONFIRMED, Acceptance, AcceptanceRow, HiresError, gate_rows
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from earthmark.config import GateConfig
 
 
 def _read(path: Path) -> dict[str, object] | None:
     if not path.exists():
         return None
     payload = json.loads(path.read_text(encoding="utf-8"))
-    return payload if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        return None
+    # JSON objects always have string keys; the stub types them loosely.
+    return cast("dict[str, object]", payload)
 
 
 def _flag(payload: dict[str, object] | None, key: str = "passes") -> bool:
@@ -29,7 +36,7 @@ def build_acceptance(run_dir: Path, gate: GateConfig) -> Acceptance:
     values = gate_rows(gate)
     rows: list[AcceptanceRow] = []
 
-    def add(  # noqa: PLR0917 - acceptance row is a flat record
+    def add(
         name: str,
         requirement: str,
         command: str,
@@ -59,7 +66,9 @@ def build_acceptance(run_dir: Path, gate: GateConfig) -> Acceptance:
         f"uv run earthmark hires hillclimb --run-id {run_dir.name}",
         "runs/hires/<run>/sample.json",
         "4/4 pass",
-        "missing" if sample is None else json.dumps(
+        "missing"
+        if sample is None
+        else json.dumps(
             {
                 "hits": sample.get("hit_count"),
                 "bbox_pass": sample.get("bbox_pass_count"),
@@ -75,9 +84,9 @@ def build_acceptance(run_dir: Path, gate: GateConfig) -> Acceptance:
         f"uv run earthmark hires hillclimb --run-id {run_dir.name}",
         "runs/hires/<run>/sample_1m.json",
         "4/4 pass",
-        "missing" if sample_1m is None else json.dumps(
-            {"hits": sample_1m.get("hit_count"), "passes": sample_1m.get("passes")}
-        ),
+        "missing"
+        if sample_1m is None
+        else json.dumps({"hits": sample_1m.get("hit_count"), "passes": sample_1m.get("passes")}),
         passed=_flag(sample_1m),
     )
     city = _read(run_dir / "city.json")
@@ -97,7 +106,9 @@ def build_acceptance(run_dir: Path, gate: GateConfig) -> Acceptance:
         f"uv run earthmark hires negative --run-id {run_dir.name}",
         "runs/hires/<run>/negative_controls.json",
         "<=0.5/km2",
-        "missing" if negative is None else json.dumps(
+        "missing"
+        if negative is None
+        else json.dumps(
             {"fp": negative.get("fp_per_km2"), "upper": negative.get("fp_per_km2_upper_95")}
         ),
         passed=_flag(negative),
@@ -109,7 +120,9 @@ def build_acceptance(run_dir: Path, gate: GateConfig) -> Acceptance:
         f"uv run earthmark hires eval-heldout --run-id {run_dir.name}",
         "runs/hires/<run>/heldout.json",
         "recall>=0.80, FP<=0.5, bbox>=0.90",
-        "missing" if heldout is None else json.dumps(
+        "missing"
+        if heldout is None
+        else json.dumps(
             {
                 "recall": heldout.get("site_recall"),
                 "fp": heldout.get("fp_per_km2"),

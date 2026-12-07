@@ -10,14 +10,14 @@ import cv2
 import numpy as np
 from shapely.geometry import Polygon
 
-from .jev_data import observation
-from .views import montage
+from earthmark.frontier.jev_data import observation
+from earthmark.frontier.views import montage
 
 MIN_AREA_M2: Final[float] = 3.0
 MAX_AREA_M2: Final[float] = 50_000.0
 MAX_CANDIDATES: Final[int] = 1500
 SAM_CHECKPOINT: Final[Path] = Path("data_hires/models/sam_vit_b_01ec64.pth")
-_SAM_CACHE: dict[tuple[str, str], Any] = {}
+_SAM_CACHE: dict[tuple[str, str, str | int], Any] = {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,7 +41,7 @@ def _polygon_from_mask(mask: np.ndarray) -> tuple[Polygon | None, tuple[int, int
     if len(contour) < 3:
         return None, (0, 0, 0, 0)
     x, y, w, h = cv2.boundingRect(contour)
-    simplified = cv2.approxPolyDP(contour, 0.8, True).reshape(-1, 2)
+    simplified = cv2.approxPolyDP(contour, 0.8, closed=True).reshape(-1, 2)
     if len(simplified) < 3:
         return None, (int(x), int(y), int(x + w), int(y + h))
     polygon = Polygon([(float(px), float(py)) for px, py in simplified])
@@ -120,8 +120,8 @@ def sam_candidates(
     if not checkpoint.is_file():
         return [], "unavailable"
     try:
-        from segment_anything import SamAutomaticMaskGenerator, sam_model_registry  # noqa: PLC0415
-    except Exception:
+        from segment_anything import SamAutomaticMaskGenerator, sam_model_registry
+    except Exception:  # ruff: ignore[blind-except] - optional segment-anything dependency
         return [], "unavailable"
     try:
         size = int(views.shape[-1])
@@ -151,7 +151,7 @@ def sam_candidates(
         else:
             image = montage(views)
         segments = generator.generate(image)
-    except Exception:
+    except Exception:  # ruff: ignore[blind-except] - optional segment-anything dependency
         return [], "unavailable"
     candidates: list[Candidate] = []
     for index, segment in enumerate(segments):
@@ -181,8 +181,8 @@ def sam_image_candidates(
     if not checkpoint.is_file():
         return []
     try:
-        from segment_anything import SamAutomaticMaskGenerator, sam_model_registry  # noqa: PLC0415
-    except Exception:
+        from segment_anything import SamAutomaticMaskGenerator, sam_model_registry
+    except Exception:  # ruff: ignore[blind-except] - optional segment-anything dependency
         return []
     try:
         key = ("image", str(checkpoint.resolve()), int(image.shape[0]))
@@ -198,7 +198,7 @@ def sam_image_candidates(
             )
             _SAM_CACHE[key] = generator
         segments = generator.generate(np.asarray(image, dtype=np.uint8))
-    except Exception:
+    except Exception:  # ruff: ignore[blind-except] - optional segment-anything dependency
         return []
     candidates: list[Candidate] = []
     for index, segment in enumerate(segments):
@@ -290,8 +290,8 @@ def morphology_candidates(views: np.ndarray, *, resolution_m: float) -> list[Can
                 circle_mask = np.zeros(edges.shape, dtype=np.uint8)
                 cv2.circle(
                     circle_mask,
-                    (int(round(circle_x)), int(round(circle_y))),
-                    max(int(round(circle_radius)), 1),
+                    (round(circle_x), round(circle_y)),
+                    max(round(circle_radius), 1),
                     1,
                     thickness=thickness,
                 )
@@ -322,8 +322,8 @@ def morphology_candidates(views: np.ndarray, *, resolution_m: float) -> list[Can
         if circles is None:
             continue
         for circle_index, (cx, cy, radius) in enumerate(circles[0][:20]):
-            center = (int(round(cx)), int(round(cy)))
-            radius_px = int(round(radius))
+            center = (round(cx), round(cy))
+            radius_px = round(radius)
             for thickness, shape in ((3, "ring"), (cv2.FILLED, "disk")):
                 mask = np.zeros(edges.shape, dtype=np.uint8)
                 cv2.circle(mask, center, radius_px, 1, thickness=thickness)
@@ -428,7 +428,8 @@ def candidate_features(
         "solidity": float(
             min(1.0, candidate.area_m2 / max(candidate.polygon.convex_hull.area * 0.25, 1e-6))
         ),
-        "aspect": max(float(x1 - x0), float(y1 - y0)) / max(min(float(x1 - x0), float(y1 - y0)), 1.0),
+        "aspect": max(float(x1 - x0), float(y1 - y0))
+        / max(min(float(x1 - x0), float(y1 - y0)), 1.0),
         "compactness": float(min(1.0, candidate.area_m2 / max(bbox_area, 1e-6))),
         "boundary_gradient": float(
             np.abs(np.diff(np.pad(mask.astype(np.uint8), 1, mode="edge"), axis=0)).mean()

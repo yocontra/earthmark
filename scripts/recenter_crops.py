@@ -9,14 +9,20 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import TypedDict
 
-from scripts.make_crops import crop
-from scripts.make_lidar_crops import render
 from shapely.geometry import MultiPoint, Point
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.make_crops import crop  # ruff: ignore[module-import-not-at-top-of-file]
+from scripts.make_lidar_crops import render  # ruff: ignore[module-import-not-at-top-of-file]
+
 CROPS = ROOT / "data_hires/annotation_crops"
 LIDAR = ROOT / "data_hires/lidar_crops"
 AI_DIRS = [
@@ -33,7 +39,18 @@ MIN_POINTS = 3
 BLEND = 0.75
 
 
-def _ai_points(crop_name: str, meta: dict[str, object]) -> list[tuple[float, float]]:
+class CropMeta(TypedDict):
+    size: list[int]
+    west: float
+    south: float
+    east: float
+    north: float
+    center_lat: float
+    center_lon: float
+    half_m: float
+
+
+def _ai_points(crop_name: str, meta: CropMeta) -> list[tuple[float, float]]:
     size = int(meta["size"][0])
     west, south = float(meta["west"]), float(meta["south"])
     east, north = float(meta["east"]), float(meta["north"])
@@ -62,9 +79,7 @@ def _ai_points(crop_name: str, meta: dict[str, object]) -> list[tuple[float, flo
     return points
 
 
-def _remap(
-    points: list[list[float]], old: dict[str, object], new: dict[str, object]
-) -> list[list[float]]:
+def _remap(points: list[list[float]], old: CropMeta, new: CropMeta) -> list[list[float]]:
     size = int(old["size"][0])
     old_w, old_s = float(old["west"]), float(old["south"])
     old_e, old_n = float(old["east"]), float(old["north"])
@@ -123,9 +138,7 @@ def recenter_one(meta_path: Path) -> str | None:
                     polygons = [coords[0]]
                 elif geom.get("type") == "MultiPolygon" and coords:
                     polygons = [poly[0] for poly in coords if poly]
-                ai_polys.extend(
-                    {"points": _remap(ring, old, new)} for ring in polygons
-                )
+                ai_polys.extend({"points": _remap(ring, old, new)} for ring in polygons)
     (RECENTERED / f"{crop_name}.json").write_text(
         json.dumps({"polygons": ai_polys}, indent=2) + "\n", encoding="utf-8"
     )
@@ -151,7 +164,7 @@ def main() -> int:
     paths = sorted(CROPS.glob("*.json"))
     with ThreadPoolExecutor(max_workers=4) as pool:
         for name in pool.map(recenter_one, paths):
-            if name:
+            if name is not None:
                 print(f"recentered {name}", flush=True)
     return 0
 

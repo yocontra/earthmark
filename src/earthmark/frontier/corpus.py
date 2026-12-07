@@ -7,14 +7,16 @@ twice: when rows are added and again by ``verify-no-human`` before training.
 
 from __future__ import annotations
 
-import json
 from collections import Counter
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Final, Iterable
+from typing import TYPE_CHECKING, Any, Final
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from pathlib import Path
 
 FORBIDDEN_PATH_PARTS: Final[tuple[str, ...]] = (
     "human_labels",
@@ -95,9 +97,7 @@ def path_violations(*paths: str) -> tuple[str, ...]:
     hits: list[str] = []
     for value in paths:
         normalized = value.replace("\\", "/").lower()
-        for part in FORBIDDEN_PATH_PARTS:
-            if part in normalized:
-                hits.append(part)
+        hits.extend(part for part in FORBIDDEN_PATH_PARTS if part in normalized)
     return tuple(sorted(set(hits)))
 
 
@@ -136,9 +136,3 @@ def manifest_summary(path: Path) -> dict[str, Any]:
         "label_kinds": dict(sorted(by_kind.items())),
         "total_fov_km2": sum(float(row.get("fov_m", 0.0)) ** 2 for row in rows) / 1e6,
     }
-
-
-def write_report(path: Path, payload: dict[str, Any]) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return path

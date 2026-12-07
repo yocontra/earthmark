@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -16,7 +17,6 @@ RED_MIN = 130
 RED_RATIO = 1.25
 MIN_AREA_PX = 25.0
 MIN_POINTS = 3
-WALL_BUFFER_PX = 2
 
 
 def red_mask(path: Path) -> np.ndarray:
@@ -26,17 +26,17 @@ def red_mask(path: Path) -> np.ndarray:
         & (image[..., 0] >= image[..., 1] * RED_RATIO)
         & (image[..., 0] >= image[..., 2] * RED_RATIO)
     )
-    mask = (red.astype(np.uint8) * 255)
+    mask = red.astype(np.uint8) * 255
     kernel = np.ones((3, 3), np.uint8)
     return cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=1)
 
 
-def polygons(mask: np.ndarray, meta: dict[str, object]) -> list[dict[str, object]]:
+def polygons(mask: np.ndarray, meta: dict[str, Any]) -> list[dict[str, Any]]:
     height, width = mask.shape
-    west, south = float(meta["west"]), float(meta["south"])  # type: ignore[arg-type]
-    east, north = float(meta["east"]), float(meta["north"])  # type: ignore[arg-type]
+    west, south = float(meta["west"]), float(meta["south"])
+    east, north = float(meta["east"]), float(meta["north"])
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    features: list[dict[str, object]] = []
+    features: list[dict[str, Any]] = []
     for index, contour in enumerate(contours):
         if float(cv2.contourArea(contour)) < MIN_AREA_PX:
             continue
@@ -72,17 +72,17 @@ def polygons(mask: np.ndarray, meta: dict[str, object]) -> list[dict[str, object
 
 def draw(
     image_path: Path,
-    features: list[dict[str, object]],
-    meta: dict[str, object],
+    features: list[dict[str, Any]],
+    meta: dict[str, Any],
     out: Path,
 ) -> None:
     image = Image.open(image_path).convert("RGB")
     draw_obj = ImageDraw.Draw(image)
     width, height = image.size
-    west, south = float(meta["west"]), float(meta["south"])  # type: ignore[arg-type]
-    east, north = float(meta["east"]), float(meta["north"])  # type: ignore[arg-type]
+    west, south = float(meta["west"]), float(meta["south"])
+    east, north = float(meta["east"]), float(meta["north"])
     for feature in features:
-        coords = feature["geometry"]["coordinates"][0]  # type: ignore[index]
+        coords = feature["geometry"]["coordinates"][0]
         points = [
             (
                 (lon - west) / (east - west) * width,

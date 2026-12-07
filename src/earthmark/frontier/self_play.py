@@ -15,15 +15,15 @@ from typing import Any
 
 import numpy as np
 
-from .agent import JevTeacher, QwenVerifier, TeacherEnsemble
-from .jev_data import build_synthetic_jevs, load_jev_dataset, site_split
-from .jev_train import train_micro_jev
-from .micro_jev import MicroJev, QuantizedMicroJev
+from earthmark.frontier.agent import JevTeacher, QwenVerifier, TeacherEnsemble
+from earthmark.frontier.jev_data import build_synthetic_jevs, site_split
+from earthmark.frontier.jev_train import train_micro_jev
+from earthmark.frontier.micro_jev import MicroJev
 
 
 def _excluded_crops() -> set[str]:
     """Read evaluation-only crop identifiers without using their labels."""
-    import geopandas as gpd  # noqa: PLC0415
+    import geopandas as gpd
 
     excluded: set[str] = set()
     human = Path("data_hires/labels/human.gpkg")
@@ -55,7 +55,6 @@ def run_self_play(
     rounds: int = 3,
     tiles_per_round: int = 256,
     seed: int = 42,
-    device: str | None = None,
     use_teachers: bool = False,
     qwen_backend: str = "unavailable",
 ) -> dict[str, Any]:
@@ -67,9 +66,11 @@ def run_self_play(
     jev = None
     if use_teachers:
         primary = QwenVerifier(backend=qwen_backend, cache_path=run_dir / "qwen_cache.json")
-        jev = JevTeacher(cache_path=run_dir / "jev_cache.json", budget_path=run_dir / "jev_usage.json")
+        jev = JevTeacher(
+            cache_path=run_dir / "jev_cache.json", budget_path=run_dir / "jev_usage.json"
+        )
         teacher_status["jev"] = "available" if jev.available else "unavailable"
-    ensemble = TeacherEnsemble(primary=primary, jev=jev)
+    TeacherEnsemble(primary=primary, jev=jev)
     history: list[dict[str, Any]] = []
     best_brier = float("inf")
     best_round = 0
@@ -93,8 +94,8 @@ def run_self_play(
             )
         round_dir = run_dir / f"round_{round_index}"
         round_dir.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(round_dir / "jev_dataset.npz", **subset)
-        metrics = train_micro_jev(
+        np.savez_compressed(round_dir / "jev_dataset.npz", **subset, allow_pickle=False)
+        train_micro_jev(
             run_dir=round_dir,
             epochs=8,
             batch_size=256,
@@ -107,22 +108,22 @@ def run_self_play(
         if len(val) == 0:
             val = np.where(splits == 1)[0]
         model = MicroJev()
-        import torch  # noqa: PLC0415
+        import torch
 
         checkpoint = torch.load(round_dir / "micro_jev.pt", map_location="cpu", weights_only=False)
         model.load_state_dict(checkpoint["model"])
         model.eval()
         with torch.no_grad():
-            probabilities = model(
-                torch.from_numpy(subset["sequence"][val].astype(np.float32))
-            )["archaeological"].numpy()
-        from .micro_jev import brier  # noqa: PLC0415
+            probabilities = model(torch.from_numpy(subset["sequence"][val].astype(np.float32)))[
+                "archaeological"
+            ].numpy()
+        from earthmark.frontier.micro_jev import brier
 
         val_brier = brier(probabilities, subset["arch"][val])
         row = {
             "round": round_index + 1,
-            "samples": int(len(data["sequence"])),
-            "retained": int(len(retained)),
+            "samples": len(data["sequence"]),
+            "retained": len(retained),
             "val_brier": float(val_brier),
             "checkpoint": str(round_dir / "micro_jev.pt"),
             "teacher_status": teacher_status,
@@ -143,12 +144,4 @@ def run_self_play(
     (run_dir / "self_play.json").write_text(
         json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
-    return report
-
-
-def self_play_smoke(*, run_dir: Path, rounds: int = 1, tiles: int = 64) -> dict[str, Any]:
-    report = run_self_play(run_dir=run_dir, rounds=rounds, tiles_per_round=tiles, seed=7)
-    if not report["history"]:
-        msg = "self-play produced no rounds"
-        raise RuntimeError(msg)
     return report

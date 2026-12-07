@@ -17,13 +17,12 @@ import math
 import os
 import platform
 import re
-import subprocess
+import subprocess  # ruff: ignore[suspicious-subprocess-import] - fixed argv, no shell
 import sys
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import geopandas as gpd
 import numpy as np
@@ -33,10 +32,13 @@ from pyproj import CRS, Transformer
 from rasterio.enums import Resampling
 from rasterio.transform import Affine, from_bounds
 
-from .config import AoiConfig, RegionConfig, project_path
-from .eval import DEFAULT_OPERATING_THRESHOLD, write_predictions
-from .geo import bbox_around
-from .types import BBox, Candidate
+from earthmark.config import AoiConfig, RegionConfig, project_path
+from earthmark.eval import DEFAULT_OPERATING_THRESHOLD, write_predictions
+from earthmark.geo import bbox_around
+from earthmark.types import BBox, Candidate
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 LOGGER = logging.getLogger(__name__)
 
@@ -63,7 +65,6 @@ LON_MAX = 180.0
 LAT_MIN = -90.0
 LAT_MAX = 90.0
 CHIP_SINGLE_NDIM = 3
-CHIP_BATCH_NDIM = 4
 AFFINE_PARAMETERS = 6
 DEFAULT_CHIP_SIZE = 512
 POSITIVE_HEATMAP = 0.5
@@ -141,8 +142,8 @@ def _fold_aois(cfg: RegionConfig, fold: int) -> list[str]:
             if frame.crs is not None and frame.crs.to_epsg() != TARGET_WGS84:
                 frame = frame.to_crs(TARGET_WGS84)
             if "split" in frame.columns:
-                splits = pd.to_numeric(frame["split"], errors="coerce").to_numpy(dtype=float)
-                subset = frame[splits == float(fold)]
+                splits = np.asarray(pd.to_numeric(frame["split"], errors="coerce"), dtype=float)
+                subset = frame[splits == fold]
                 if not subset.empty:
                     centroids = [geometry.centroid for geometry in subset.geometry]
                     selected = [
@@ -303,8 +304,8 @@ def _load_relief(path: Path) -> _Relief | None:
 
 
 def _classical_predictions(cfg: RegionConfig, fold: int) -> list[Candidate]:
-    from skimage.feature import canny  # noqa: PLC0415 - optional CV dependency
-    from skimage.transform import hough_circle, hough_circle_peaks  # noqa: PLC0415
+    from skimage.feature import canny
+    from skimage.transform import hough_circle, hough_circle_peaks
 
     candidates: list[Candidate] = []
     processed = 0
@@ -408,9 +409,9 @@ def _meta_for_chip(raw_meta: object, index: int) -> Mapping[str, object]:
     value = _meta_value(raw_meta, index)
     if not isinstance(value, Mapping):
         return {}
-    mapping = cast(Mapping[str, object], value)
+    mapping = cast("Mapping[str, object]", value)
     if isinstance(mapping.get("meta"), Mapping):
-        return cast(Mapping[str, object], mapping["meta"])
+        return cast("Mapping[str, object]", mapping["meta"])
     if any(
         isinstance(item, np.ndarray) and item.ndim > 0 and index < len(item)
         for item in mapping.values()
@@ -479,7 +480,8 @@ def _chip_center(
         except json.JSONDecodeError, ValueError:
             values = []
     elif isinstance(raw_transform, (list, tuple, np.ndarray)):
-        values = [float(value) for value in raw_transform]
+        # Cast: the metadata schema stores affine parameters as JSON numbers.
+        values = [float(value) for value in cast("Sequence[float]", raw_transform)]
     else:
         values = []
     if len(values) == AFFINE_PARAMETERS:
@@ -496,14 +498,14 @@ def _chip_center(
             epsg = default_epsg
         if epsg is None:
             if LON_MIN <= x <= LON_MAX and LAT_MIN <= y <= LAT_MAX:
-                return y, x
+                return float(y), float(x)
             return None
         if epsg != TARGET_WGS84:
             transformer = Transformer.from_crs(
                 CRS.from_epsg(epsg), CRS.from_epsg(TARGET_WGS84), always_xy=True
             )
             x, y = transformer.transform(x, y)
-        return y, x
+        return float(y), float(x)
     return None
 
 
@@ -539,7 +541,9 @@ def _epsg_for_aoi(aoi: str, cache: dict[str, int | None]) -> int | None:
             try:
                 with rasterio.open(stack) as dataset:
                     if dataset.crs is not None:
-                        epsg = dataset.crs.to_epsg()
+                        epsg_value = dataset.crs.to_epsg()
+                        if isinstance(epsg_value, int):
+                            epsg = epsg_value
             except OSError:
                 epsg = None
     cache[aoi] = epsg
@@ -563,9 +567,9 @@ def _meta_str(meta: Mapping[str, object], key: str, default: str = "") -> str:
 
 
 def _embeddings(arrays: Sequence[np.ndarray]) -> np.ndarray:
-    import timm  # noqa: PLC0415 - heavy optional model stack
-    import torch  # noqa: PLC0415
-    from torch.nn import functional  # noqa: PLC0415
+    import timm
+    import torch
+    from torch.nn import functional
 
     device = "mps" if torch.backends.mps.is_available() else "cpu"
     try:
@@ -613,9 +617,9 @@ def _dino_predictions(fold: int) -> list[Candidate]:
     if labels.min() == labels.max():
         msg = "DINOv2 baseline needs both positive and negative training chips"
         raise BaselineUnavailableError(msg)
-    from sklearn.linear_model import LogisticRegression  # noqa: PLC0415
-    from sklearn.pipeline import make_pipeline  # noqa: PLC0415
-    from sklearn.preprocessing import StandardScaler  # noqa: PLC0415
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
 
     try:
         train_features = _embeddings([chip.array for chip in train_chips])
@@ -693,7 +697,7 @@ def _adaf_predictions() -> list[Candidate]:
         "print(hasattr(adaf, 'infer'), hasattr(adaf, 'predict'))\n"
     )
     try:
-        completed = subprocess.run(  # noqa: S603 - fixed interpreter invocation, no shell
+        completed = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] - fixed interpreter invocation, no shell
             [sys.executable, "-c", probe],
             capture_output=True,
             text=True,

@@ -23,7 +23,10 @@ advice; downstream redistributors must verify the current upstream terms.
 |---|---|---|
 | Qwen3-VL | Alibaba Qwen | Apache-2.0 |
 | V-JEPA 2 | Meta FAIR | MIT repository; check checkpoint terms |
-| SAM 3 / SAM 2.1 | Meta | SAM licence; check redistribution |
+| SAM (ViT-B) | Meta | Apache-2.0; check checkpoint terms |
+| SAM 2.1 | Meta | upstream model licence; check redistribution |
+| DINOv3 | Meta | upstream model licence; check checkpoint terms |
+| Gemma | Google | Gemma Terms of Use |
 | TypeSafe Jev API | TypeSafe | hosted API terms; optional teacher, no weight redistribution |
 | ConvNeXt-T | timm / Meta | Apache-2.0-compatible model implementation |
 | TerrainForge | this repository | generated data; no human labels |

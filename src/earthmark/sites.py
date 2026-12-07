@@ -26,7 +26,7 @@ from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, cast
 from urllib.parse import quote
 
 import anyio
@@ -35,9 +35,9 @@ import pandas as pd
 import yaml
 from pydantic import ValidationError
 
-from .config import CONFIG_DIR, RegionConfig
-from .geo import bbox_around, haversine_m
-from .types import Sensitivity, Site
+from earthmark.config import CONFIG_DIR, RegionConfig
+from earthmark.geo import bbox_around, haversine_m
+from earthmark.types import Sensitivity, Site
 
 logger = logging.getLogger(__name__)
 
@@ -256,15 +256,10 @@ _DEFAULT_SEEDS: Final[Mapping[str, _SeedPost]] = {
 # ---------------------------------------------------------------------------
 
 
-def _msg(value: str) -> str:
-    """Indirection that keeps exception messages out of raise statements."""
-    return value
-
-
 def _normalize_name(name: str) -> str:
     decomposed = unicodedata.normalize("NFKD", name)
     stripped = "".join(char for char in decomposed if not unicodedata.combining(char))
-    return " ".join(re.findall(r"[a-z0-9]+", stripped.lower()))
+    return " ".join(str(match) for match in re.findall(r"[a-z0-9]+", stripped.lower()))
 
 
 def _slug(text: str, *, max_len: int = 60) -> str:
@@ -294,7 +289,7 @@ def _to_float(value: Any) -> float | None:
 def _is_precise(site: Site) -> bool:
     if not (math.isfinite(site.lat) and math.isfinite(site.lon)):
         return False
-    return not (site.lat == 0.0 and site.lon == 0.0)
+    return not (site.lat == 0 and site.lon == 0)
 
 
 def _in_world(lat: float, lon: float) -> bool:
@@ -316,7 +311,7 @@ def _taxonomy() -> tuple[frozenset[str], Mapping[str, str]]:
     path = CONFIG_DIR / "taxonomy.yaml"
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(data, Mapping):
-        msg = _msg("taxonomy.yaml must be a mapping")
+        msg = "taxonomy.yaml must be a mapping"
         raise SiteSourceError(msg)
     canonical = frozenset(
         str(item) for item in (*data.get("canonical_types", ()), *data.get("non_target", ()))
@@ -380,7 +375,7 @@ async def _request(
         except httpx.TransportError as exc:
             last_error = f"{url}: {exc}"
             if attempt == _MAX_ATTEMPTS - 1:
-                msg = _msg(last_error)
+                msg = last_error
                 raise SiteSourceError(msg) from exc
             await asyncio.sleep(delay)
             delay = min(delay * 2, _BACKOFF_CAP_S)
@@ -391,10 +386,10 @@ async def _request(
             continue
         if response.is_error:
             last_error = f"{url} returned HTTP {response.status_code}"
-            msg = _msg(last_error)
+            msg = last_error
             raise SiteSourceError(msg)
         return response
-    msg = _msg(last_error or f"{url} could not be read")
+    msg = last_error or f"{url} could not be read"
     raise SiteSourceError(msg)
 
 
@@ -416,10 +411,10 @@ async def _get_json(
     try:
         payload = response.json()
     except ValueError as exc:
-        msg = _msg(f"{url} returned invalid JSON")
+        msg = f"{url} returned invalid JSON"
         raise SiteSourceError(msg) from exc
     if not isinstance(payload, dict):
-        msg = _msg(f"{url} returned an unexpected JSON payload")
+        msg = f"{url} returned an unexpected JSON payload"
         raise SiteSourceError(msg)
     return payload
 
@@ -427,7 +422,7 @@ async def _get_json(
 async def _isolated[T](name: str, work: Awaitable[list[T]]) -> list[T]:
     try:
         return await work
-    except Exception as exc:  # noqa: BLE001 - one source must never abort the registry
+    except Exception as exc:  # ruff: ignore[blind-except] - one source must never abort the registry
         logger.warning("%s source failed: %s", name, exc)
         return []
 
@@ -493,14 +488,14 @@ def _parse_instagram_embed(text: str, shortcode: str) -> tuple[str, str]:
 
     caption = " ".join(caption.split())
     if not image_url and not caption:
-        msg = _msg(f"Instagram embed {shortcode} contained neither caption nor image")
+        msg = f"Instagram embed {shortcode} contained neither caption nor image"
         raise SiteSourceError(msg)
     return caption, image_url
 
 
 def _name_from_caption(caption: str, shortcode: str) -> str:
     first = caption.splitlines()[0] if caption else ""
-    candidate = _NAME_SPLIT_RE.split(first, maxsplit=1)[0].strip()
+    candidate = str(_NAME_SPLIT_RE.split(first, maxsplit=1)[0]).strip()
     return candidate[:80] or f"Instagram post {shortcode}"
 
 
@@ -550,7 +545,7 @@ async def _fetch_instagram_posts(
             )
 
     if ordered and not posts and failures:
-        msg = _msg(f"all {len(ordered)} Instagram embeds failed")
+        msg = f"all {len(ordered)} Instagram embeds failed"
         raise SiteSourceError(msg)
     return posts
 
@@ -607,7 +602,7 @@ def _payload_pages(payload: Mapping[str, Any]) -> list[Mapping[str, Any]]:
         pages = list(pages.values())
     if not isinstance(pages, list):
         return []
-    return [page for page in pages if isinstance(page, Mapping)]
+    return [cast("Mapping[str, Any]", page) for page in pages if isinstance(page, Mapping)]
 
 
 def _wiki_site(page: Mapping[str, Any]) -> Site | None:
@@ -741,7 +736,7 @@ async def fetch_wikipedia_sites() -> list[Site]:
             failures.append(f"list page: {exc}")
             logger.warning("Wikipedia list page query failed: %s", exc)
     if not sites and failures:
-        msg = _msg("Wikipedia sources failed: " + "; ".join(failures))
+        msg = "Wikipedia sources failed: " + "; ".join(failures)
         raise SiteSourceError(msg)
 
     by_id: dict[str, Site] = {}
@@ -764,7 +759,7 @@ def _nrhp_field(attrs: Mapping[str, Any], names: Sequence[str]) -> Any:
     lowered = {str(key).lower(): value for key, value in attrs.items()}
     for name in names:
         value = lowered.get(name.lower())
-        if value not in (None, ""):
+        if value not in {None, ""}:
             return value
     return None
 
@@ -814,22 +809,22 @@ def _nrhp_site(feature: Mapping[str, Any], seen: set[str]) -> Site | None:
     category = _nrhp_field(attrs, ("ResType", "Resource_Type", "Category", "ResourceType"))
     csite = _nrhp_field(attrs, ("NumCSite", "CSite"))
 
-    identifier = str(object_id) if object_id not in (None, "") else _slug(name)
+    identifier = str(object_id) if object_id not in {None, ""} else _slug(name)
     site_id = _unique_id(f"nrhp-{_slug(identifier)}", seen)
 
     notes: list[str] = ["NPS NRHP locations"]
-    if reference not in (None, ""):
+    if reference not in {None, ""}:
         notes.append(f"ref {reference}")
-    if csite not in (None, ""):
+    if csite not in {None, ""}:
         notes.append(f"site {csite}")
-    if county not in (None, ""):
+    if county not in {None, ""}:
         notes.append(f"{county} County")
-    if category not in (None, ""):
+    if category not in {None, ""}:
         notes.append(str(category))
     notes.append("not archaeology-verified")
 
     source_url = _NRHP_LAYER_URL
-    if reference not in (None, ""):
+    if reference not in {None, ""}:
         source_url = f"https://npgallery.nps.gov/AssetDetail/NRIS/{reference}"
     return Site(
         site_id=site_id,
@@ -868,7 +863,7 @@ async def fetch_nrhp_sites(state: str = "ARIZONA") -> list[Site]:
             }
             payload = await _get_json(client, url, params)
             if "error" in payload:
-                msg = _msg(f"NRHP service error: {payload['error']}")
+                msg = f"NRHP service error: {payload['error']}"
                 raise SiteSourceError(msg)
             features = payload.get("features")
             if not isinstance(features, list) or not features:
@@ -922,8 +917,9 @@ def _osm_site(record: Mapping[str, Any], seen: set[str]) -> Site | None:
     notes = ["OpenStreetMap (ODbL)", "historic=archaeological_site"]
     if site_kind:
         notes.append(f"site={site_kind}")
-    if tags.get("wikidata"):
-        notes.append(f"wikidata={tags['wikidata']}")
+    wikidata = tags.get("wikidata") or ""
+    if wikidata:
+        notes.append(f"wikidata={wikidata}")
     return Site(
         site_id=_unique_id(f"osm-{_slug(raw_id.removeprefix('osm:'))}", seen),
         name=name,
@@ -948,10 +944,10 @@ async def fetch_osm_sites(path: Path) -> list[Site]:
     try:
         payload = json.loads(text)
     except json.JSONDecodeError as exc:
-        msg = _msg(f"{path} is not valid JSON")
+        msg = f"{path} is not valid JSON"
         raise SiteSourceError(msg) from exc
     if not isinstance(payload, list):
-        msg = _msg(f"{path} must contain a JSON list of OSM records")
+        msg = f"{path} must contain a JSON list of OSM records"
         raise SiteSourceError(msg)
     sites: list[Site] = []
     seen: set[str] = set()
@@ -1001,7 +997,7 @@ async def import_csv(path: Path, region: str) -> list[Site]:
         or not header.intersection(lat_keys)
         or not header.intersection(lon_keys)
     ):
-        msg = _msg(f"{path} needs name, lat/latitude, and lon/longitude columns")
+        msg = f"{path} needs name, lat/latitude, and lon/longitude columns"
         raise ValueError(msg)
 
     sites: list[Site] = []
@@ -1088,13 +1084,13 @@ def dedupe_sites(sites: Sequence[Site]) -> list[Site]:
     """
     if not sites:
         return []
-    parent = list(range(len(sites)))
+    parent: list[int] = list(range(len(sites)))
 
     def find(index: int) -> int:
         while parent[index] != index:
             parent[index] = parent[parent[index]]
-            index = parent[index]
-        return index
+            index = int(parent[index])
+        return int(index)
 
     def union(left: int, right: int) -> None:
         left_root, right_root = find(left), find(right)

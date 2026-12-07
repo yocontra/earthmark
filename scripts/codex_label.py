@@ -12,13 +12,14 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import subprocess
+import subprocess  # ruff: ignore[suspicious-subprocess-import] - invokes the local codex CLI by design
+from itertools import starmap
 from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageDraw
 from pyproj import Transformer
-from shapely.geometry import LineString, Point, box, mapping
+from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box, mapping
 
 PROMPT = """You are labeling a {half} m x {half} m aerial image of Arizona desert.
 Image is {size}x{size} pixels, north up. Bounds: west={west}, south={south},
@@ -66,7 +67,7 @@ def _run_model(image: Path, prompt: str) -> dict[str, Any]:
         "-i",
         str(image),
     ]
-    result = subprocess.run(  # noqa: S603 - fixed codex CLI
+    result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] - fixed codex CLI
         command, capture_output=True, text=True, check=False, timeout=600
     )
     if result.returncode != 0:
@@ -75,9 +76,7 @@ def _run_model(image: Path, prompt: str) -> dict[str, Any]:
     return _extract_json(result.stdout)
 
 
-def _pixel_to_lonlat(
-    x: float, y: float, meta: dict[str, Any], size: int
-) -> tuple[float, float]:
+def _pixel_to_lonlat(x: float, y: float, meta: dict[str, Any], size: int) -> tuple[float, float]:
     west, south = float(meta["west"]), float(meta["south"])
     east, north = float(meta["east"]), float(meta["north"])
     return (
@@ -88,21 +87,20 @@ def _pixel_to_lonlat(
 
 def build_geometries(
     payload: dict[str, Any], meta: dict[str, Any], size: int
-) -> list[tuple[str, object]]:
+) -> list[tuple[str, Polygon]]:
     """Return (kind, geometry) in EPSG:4326, filtered by area."""
     metric = Transformer.from_crs("EPSG:4326", "EPSG:26912", always_xy=True)
     inverse = Transformer.from_crs("EPSG:26912", "EPSG:4326", always_xy=True)
-    geometries: list[tuple[str, object]] = []
+    geometries: list[tuple[str, Polygon]] = []
 
-    def add(kind: str, native: object) -> None:
+    def add(kind: str, native: Polygon | MultiPolygon) -> None:
         area = native.area
         if area < MIN_AREA_M2 or area > MAX_AREA_M2:
             return
-        polygons = [native] if native.geom_type == "Polygon" else list(native.geoms)
-        from shapely.geometry import Polygon  # noqa: PLC0415
+        polygons = [native] if isinstance(native, Polygon) else list(native.geoms)
 
         for polygon in polygons:
-            lonlat = [inverse.transform(x, y) for x, y in polygon.exterior.coords]
+            lonlat = list(starmap(inverse.transform, polygon.exterior.coords))
             geometries.append((kind, Polygon(lonlat)))
 
     for circle in payload.get("circles", []):
@@ -114,14 +112,14 @@ def build_geometries(
 
     for rectangle in payload.get("rectangles", []):
         points = [_pixel_to_lonlat(x, y, meta, size) for x, y in rectangle["corners"]]
-        native = [metric.transform(lon, lat) for lon, lat in points]
+        native = list(starmap(metric.transform, points))
         xs = [p[0] for p in native]
         ys = [p[1] for p in native]
         add("rectangle", box(min(xs), min(ys), max(xs), max(ys)))
 
     for wall in payload.get("walls", []):
         points = [_pixel_to_lonlat(x, y, meta, size) for x, y in wall["polyline"]]
-        native = [metric.transform(lon, lat) for lon, lat in points]
+        native = list(starmap(metric.transform, points))
         line = LineString(native)
         add("wall", line.buffer(WALL_WIDTH_M / 2.0, cap_style=2))
 
@@ -130,7 +128,7 @@ def build_geometries(
 
 def draw_overlay(
     image_path: Path,
-    geometries: list[tuple[str, object]],
+    geometries: list[tuple[str, Polygon]],
     meta: dict[str, Any],
     out: Path,
 ) -> None:
@@ -139,17 +137,15 @@ def draw_overlay(
     west, south = float(meta["west"]), float(meta["south"])
     east, north = float(meta["east"]), float(meta["north"])
     width, height = image.size
-    for _, geometry in geometries:
-        polygons = [geometry] if geometry.geom_type == "Polygon" else list(geometry.geoms)  # type: ignore[attr-defined]
-        for polygon in polygons:
-            coords = [
-                (
-                    (lon - west) / (east - west) * width,
-                    (north - lat) / (north - south) * height,
-                )
-                for lon, lat in polygon.exterior.coords  # type: ignore[attr-defined]
-            ]
-            draw.line([*coords, coords[0]], fill=RED, width=3)
+    for _, polygon in geometries:
+        coords = [
+            (
+                (lon - west) / (east - west) * width,
+                (north - lat) / (north - south) * height,
+            )
+            for lon, lat in polygon.exterior.coords
+        ]
+        draw.line([*coords, coords[0]], fill=RED, width=3)
     image.save(out)
 
 

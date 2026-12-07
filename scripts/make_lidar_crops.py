@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import math
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -42,10 +43,10 @@ def _dem(meta: dict[str, object], size: int) -> tuple[np.ndarray, str]:
             "f": "image",
         }
     )
-    request = urllib.request.Request(  # noqa: S310
+    request = urllib.request.Request(  # ruff: ignore[suspicious-url-open-usage]
         f"{SERVICE}?{query}", headers={"User-Agent": USER_AGENT}
     )
-    data = urllib.request.urlopen(request, timeout=180).read()  # noqa: S310
+    data = urllib.request.urlopen(request, timeout=180).read()  # ruff: ignore[suspicious-url-open-usage]
     with rasterio.open(io.BytesIO(data)) as ds:
         array = ds.read(1).astype(np.float32)
         crs = ds.crs.to_string() if ds.crs is not None else ""
@@ -55,17 +56,36 @@ def _dem(meta: dict[str, object], size: int) -> tuple[np.ndarray, str]:
     return array, crs
 
 
+def _meters_per_pixel(meta: dict[str, object], size: int) -> float:
+    west, south, east, north = (float(str(meta[key])) for key in ("west", "south", "east", "north"))
+    mid_lat = math.radians((south + north) / 2.0)
+    width_m = (east - west) * 111_320.0 * math.cos(mid_lat)
+    return width_m / size
+
+
 def render(meta: dict[str, object], size: int, out: Path) -> None:
     dem, crs = _dem(meta, size)
     filled = np.where(np.isfinite(dem), dem, np.nanmedian(dem))
-    lrm = np.clip(filled - ndimage.gaussian_filter(filled, LRM_SIGMA_M), -LRM_CLIP_M, LRM_CLIP_M)
+    mpp = _meters_per_pixel(meta, size)
+    sigma_px = LRM_SIGMA_M / mpp
+    lrm = np.clip(filled - ndimage.gaussian_filter(filled, sigma_px), -LRM_CLIP_M, LRM_CLIP_M)
     low, high = np.percentile(lrm, PERCENTILES)
     normalized = np.clip((lrm - low) / max(high - low, 1e-6), 0.0, 1.0)
     Image.fromarray((normalized * 255).astype(np.uint8)).resize(
         (1024, 1024), Image.Resampling.BILINEAR
     ).save(out)
     (out.with_suffix(".json")).write_text(
-        json.dumps({**meta, "lrm_sigma_m": LRM_SIGMA_M, "crs": crs}, indent=2) + "\n",
+        json.dumps(
+            {
+                **meta,
+                "lrm_sigma_m": LRM_SIGMA_M,
+                "lrm_sigma_px": round(sigma_px, 3),
+                "gsd_m": round(mpp, 4),
+                "crs": crs,
+            },
+            indent=2,
+        )
+        + "\n",
         encoding="utf-8",
     )
 
@@ -85,7 +105,7 @@ def main() -> int:
         try:
             render(meta, args.size, out)
             print(f"ok {out.name}", flush=True)
-        except Exception as exc:  # noqa: BLE001 - batch continues on bad tiles
+        except Exception as exc:  # ruff: ignore[blind-except] - batch continues on bad tiles
             print(f"fail {meta_path.stem}: {exc}", flush=True)
     return 0
 

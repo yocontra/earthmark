@@ -15,19 +15,22 @@ import logging
 import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final, cast, override
 
 import numpy as np
 import rasterio
 import timm
 import torch
-import torch.nn.functional as F  # noqa: N812
+import torch.nn.functional as F  # ruff: ignore[lowercase-imported-as-non-lowercase]
 from torch import nn
 
-from .config import RegionConfig, SslConfig
-from .hires import HIRES_RESOLUTION_M, SAMPLE_FEATURES
-from .model import resolve_device
+from earthmark.hires import HIRES_RESOLUTION_M, SAMPLE_FEATURES
+from earthmark.model import resolve_device
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from earthmark.config import RegionConfig, SslConfig
 
 LOGGER = logging.getLogger(__name__)
 
@@ -137,8 +140,9 @@ class _DinoHead(nn.Module):
         self.mlp = nn.Sequential(*layers)
         self.last_norm = nn.utils.parametrizations.weight_norm(nn.Linear(HEAD_OUT, HEAD_OUT))
 
+    @override
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.last_norm(self.mlp(x))
+        return cast("torch.Tensor", self.last_norm(self.mlp(x)))
 
 
 class _DinoNet(nn.Module):
@@ -152,8 +156,9 @@ class _DinoNet(nn.Module):
             features = 768
         self.head = _DinoHead(features)
 
+    @override
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.head(self.backbone(x))
+        return cast("torch.Tensor", self.head(self.backbone(x)))
 
 
 def _ema_update(student: nn.Module, teacher: nn.Module, momentum: float) -> None:
@@ -282,7 +287,7 @@ async def pretrain(
     tiles: int,
     device: str | None = None,
 ) -> SslReport:
-    import asyncio  # noqa: PLC0415
+    import asyncio
 
     return await asyncio.to_thread(
         pretrain_sync,

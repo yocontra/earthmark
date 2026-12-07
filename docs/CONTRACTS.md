@@ -1,9 +1,12 @@
 # Module contracts
 
-Python 3.14+, **async first**, fully typed, `ruff`/`ty` clean. All public I/O is `async def`.
+> Historical build plan from the initial implementation. Current behavior is
+> defined by the code, [`README.md`](../README.md), and [`METHODS.md`](METHODS.md);
+> this file is not current API documentation.
+
+Python 3.15+, **async first**, fully typed, `ruff`/`ty` clean. Run `make check` before committing. All public I/O is `async def`.
 Use `httpx.AsyncClient`, `anyio.Path`, and `asyncio.to_thread` for blocking CPU libraries.
 CPU array math may be private sync helpers; every CLI-facing entry point is async.
-Read `local://earthmark-plan.md` for behavior; this file is the file/API boundary.
 
 ## Shared
 
@@ -17,9 +20,8 @@ Data roots (relative to repo): `data/{raw,derived,labels,patches,chips,candidate
 verification,regions,sites,reference,cache,private}`; `runs/`; `web/dist/`; `review/`.
 Public artifacts must never include restricted coordinates.
 
-## regions (owner: regions agent)
+## regions
 
-`src/earthmark/regions/base.py`: `RegionSource` protocol already exists.
 `src/earthmark/regions/us_3dep.py`:
 - `class US3DEP: async def query_dem(self, bbox: BBox, *, max_items: int = 1000) -> list[DemTile]`
 - `async def query_lidar(...) -> list[LidarTile]`
@@ -30,24 +32,25 @@ Use TNM API `https://tnmaccess.nationalmap.gov/api/v1/products`, dataset names
 `Digital Elevation Model (DEM) 1 meter` and `Lidar Point Cloud (LPC)`.
 Rate-limit downloads, retry 429/5xx with backoff, `.part` then rename, verify size.
 
-`src/earthmark/fetch.py` (owner: terrain agent):
+`src/earthmark/fetch.py`:
 - `async def fetch_aoi(cfg: RegionConfig, aoi: str, kind: Literal["dem","lidar"], out_dir: Path) -> list[Path]`
 - `async def select_dem_for_aoi(cfg, aoi, out_dir) -> Path` (highest valid coverage; record manifest)
 - `async def clip_dem(src: Path, bbox_4326: BBox, dest: Path) -> Path`
 Use GDAL/rasterio; do not block the event loop.
 
-## terrain (owner: terrain agent)
+## terrain
 
 `src/earthmark/terrain.py`:
 - `@dataclass(frozen=True, slots=True) class TerrainResult: out_dir: Path; stack: Path; dem: Path; preview: Path; crs: str; resolution_m: float; valid_fraction: float`
 - `async def build_terrain(dem_path: Path, out_dir: Path, aoi: str, *, resolution_m: float = 1.0, lidar_paths: Sequence[Path] = ()) -> TerrainResult`
 - `def terrain_stats(path: Path) -> dict[str, float | str]` (sync private accepted; public wrapper async)
 - `async def build_dem_from_laz(laz_paths: Sequence[Path], dest: Path, resolution_m: float) -> Path` (PDAL subprocess via to_thread)
-Outputs: `dem_1m.tif`, `hillshade_315.tif`, `hillshade_45.tif`, `lrm_10m.tif`,
-`slope.tif`, `stack.tif` (3 bands float32 `[lrm, hillshade315, slope]`, nodata -9999),
+Outputs: `dem_1m.tif`, `slrm_5m.tif`, `svf_5m.tif`,
+`positive_openness_5m.tif`, `slope.tif`, `hillshade_*.tif`,
+`stack.tif` (6 bands float32 `[dem, slrm_5m, svf_5m, positive_openness_5m, slope, hillshade_315]`, nodata -9999),
 `preview.png`, `preview.json`, `manifest.json`.
 
-## sites (owner: sites agent)
+## sites
 
 `src/earthmark/sites.py`:
 - `@dataclass(frozen=True, slots=True) class SiteBuildReport: count: int; precise: int; sources: dict[str,int]; sites_path: Path; public_path: Path`
@@ -61,7 +64,7 @@ Outputs: `dem_1m.tif`, `hillshade_315.tif`, `hillshade_45.tif`, `lrm_10m.tif`,
 Write `data/private/sites.parquet` (all) and `data/sites/sites_public.geojson` (rounded coords
 or omitted for restricted). Public GeoJSON must not contain exact restricted coordinates.
 
-## labels and chips (owner: labels agent)
+## labels and chips
 
 `src/earthmark/labels.py`:
 - `async def init_labels(stack: Path, out_gpkg: Path) -> Path` (layers features, negatives, review)
@@ -81,7 +84,7 @@ Write `data/labels/az_labels.gpkg`, `data/labels/splits.json`.
 Patch `.npz` keys `x` (3,H,W float16), `y` (0/1), `feature_id`, `aoi`, `transform`,
 `split`, `valid_mask`; chips `x`, `y` heatmap, `meta`. Write shards + `index.parquet`.
 
-## eval and baselines (owner: eval agent)
+## eval and baselines
 
 `src/earthmark/eval.py`:
 - `@dataclass(frozen=True, slots=True) class MatchResult: tp:int; fp:int; fn:int; matches: tuple[tuple[str,str,float],...]`
@@ -94,7 +97,7 @@ Patch `.npz` keys `x` (3,H,W float16), `y` (0/1), `feature_id`, `aoi`, `transfor
 - `async def run_baseline(name: Literal["random","classical","dino","adaf"], cfg, region, fold, out_dir: Path) -> Path`
 Classical Hough on LRM; DINOv2 via timm; ADAF timeboxed (write FAILED.md on failure).
 
-## model and training (owner: model agent)
+## model and training
 
 `src/earthmark/model.py`:
 - `class PatchClassifier(nn.Module)` wrapping `timm.create_model("resnet18", pretrained=True, num_classes=1)`.
@@ -114,7 +117,7 @@ write `metrics.json`, `config.yaml`.
 - `async def screen_region(cfg, *, patch_ckpt, unet_ckpt, stride_coarse, stride_fine, out: Path) -> Path`
 Coarse-to-fine, NMS 20 m, resume manifest, never 5 m statewide.
 
-## findings and web (owner: web agent)
+## findings and web
 
 `src/earthmark/findings.py`:
 - `async def verify_finding(finding: Candidate, *, stack: Path, out_dir: Path, satellite: bool=True) -> Finding`

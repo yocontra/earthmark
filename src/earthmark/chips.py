@@ -13,21 +13,25 @@ import json
 import logging
 import math
 import shutil
-from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from typing import TYPE_CHECKING, cast
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
 import rasterio
 from affine import Affine
-from numpy.typing import NDArray
 from pyproj import Transformer
 
-from .config import AoiConfig, RegionConfig, project_path
-from .geo import haversine_m
-from .labels import TEST_ROLES, aoi_bbox, read_splits
+from earthmark.config import AoiConfig, RegionConfig, project_path
+from earthmark.geo import haversine_m
+from earthmark.labels import TEST_ROLES, aoi_bbox, read_splits
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from pathlib import Path
+
+    from numpy.typing import NDArray
 
 LOGGER = logging.getLogger(__name__)
 
@@ -225,11 +229,11 @@ def _load_test_centers(
     manifest = read_splits(splits_path)
     raw_centers = manifest.get("test_centers")
     if isinstance(raw_centers, list):
-        centers.extend(
-            (float(pair[0]), float(pair[1]))
-            for pair in raw_centers
-            if isinstance(pair, (list, tuple)) and len(pair) == COORD_PAIR_LEN
-        )
+        for pair in raw_centers:
+            if isinstance(pair, (list, tuple)) and len(pair) == COORD_PAIR_LEN:
+                # Cast: the manifest stores each center as a two-number array.
+                coord = cast("Sequence[float]", pair)
+                centers.append((float(coord[0]), float(coord[1])))
     for name in cfg.test_sites:
         coordinate = cfg.seed_coordinates.get(name)
         if coordinate is not None:
@@ -310,7 +314,7 @@ def _feature_pixel(label: _LabelPoint, stack: _Stack) -> tuple[float, float] | N
     col, row = ~stack.transform @ (x, y)
     if not (0.0 <= col < stack.width and 0.0 <= row < stack.height):
         return None
-    return row, col
+    return float(row), float(col)
 
 
 def _pixel_lonlat(stack: _Stack, row: float, col: float) -> tuple[float, float]:
@@ -369,7 +373,7 @@ def _contains_foreign_split(
         & (features[:, 0] < row + size)
         & (features[:, 1] >= col)
         & (features[:, 1] < col + size)
-        & (features[:, 2] != float(split))
+        & (features[:, 2] != split)
     )
     return bool(inside.any())
 
@@ -795,7 +799,7 @@ def _window_starts(extent: int, size: int, stride: int) -> list[int]:
     return starts
 
 
-def _build_chips_sync(  # noqa: PLR0912 - window sweep and sampling policy are explicit
+def _build_chips_sync(
     cfg: RegionConfig,
     labels_gpkg: Path,
     splits_path: Path,
@@ -957,7 +961,7 @@ def _count_index(path: Path, column: str) -> tuple[int, int]:
     if not path.exists():
         return 0, 0
     frame = pd.read_parquet(path, columns=[column])
-    values = frame[column].astype(int)
+    values = frame[column].astype(int).to_numpy()
     return int((values == 1).sum()), int((values == 0).sum())
 
 
@@ -1029,7 +1033,7 @@ async def build_patches(
     chip_root = chip_dir if chip_dir is not None else _default_chip_dir()
     positive_chips, negative_chips = _count_index(chip_root / "index.parquet", "positive")
     frame = pd.read_parquet(out_dir / "index.parquet", columns=["y"])
-    values = frame["y"].astype(int)
+    values = frame["y"].astype(int).to_numpy()
     return DatasetStats(
         positive_patches=int((values == 1).sum()),
         negative_patches=int((values == 0).sum()),
@@ -1091,17 +1095,3 @@ async def build_chips(
         patch_dir=patch_root,
         chip_dir=out_dir,
     )
-
-
-def read_chip_meta(path: Path) -> list[dict[str, object]]:
-    """Read a chip shard's JSON metadata records (helper for consumers/tests)."""
-    with np.load(path) as archive:
-        meta = archive["meta"]
-    records: list[dict[str, object]] = []
-    for item in meta.tolist():
-        parsed = json.loads(str(item))
-        if not isinstance(parsed, dict):
-            msg = f"invalid chip meta in {path}"
-            raise TypeError(msg)
-        records.append(parsed)
-    return records

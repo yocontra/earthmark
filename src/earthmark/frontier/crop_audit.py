@@ -11,9 +11,11 @@ treating every crop as allowed would defeat the audit.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping
 
 AUDIT_RELPATH: Final[Path] = Path("data_hires/audit/crop_audit.json")
 STATUS_VERIFIED: Final[str] = "verified"
@@ -63,9 +65,7 @@ def load_crop_audit(root: Path) -> dict[str, str]:
             raise CropAuditError(msg)
         status = entry.get("status")
         if status not in KNOWN_STATUSES:
-            msg = (
-                f"crop audit malformed: {path}: crop {crop!r} has unknown status {status!r}"
-            )
+            msg = f"crop audit malformed: {path}: crop {crop!r} has unknown status {status!r}"
             raise CropAuditError(msg)
         statuses[crop] = str(status)
     return statuses
@@ -74,9 +74,7 @@ def load_crop_audit(root: Path) -> dict[str, str]:
 def verified_crops(root: Path) -> frozenset[str]:
     """Crops whose audit status is exactly ``verified``."""
     statuses = load_crop_audit(root)
-    return frozenset(
-        crop for crop, status in statuses.items() if status == STATUS_VERIFIED
-    )
+    return frozenset(crop for crop, status in statuses.items() if status == STATUS_VERIFIED)
 
 
 def trainable_crops(root: Path) -> frozenset[str]:

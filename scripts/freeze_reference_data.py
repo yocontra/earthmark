@@ -23,11 +23,13 @@ import hashlib
 import json
 import sys
 import tempfile
-from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 ROOT: Final[Path] = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST: Final[Path] = ROOT / "data_hires" / "audit" / "reference_manifest.json"
@@ -59,8 +61,10 @@ CORE_FILES: Final[tuple[tuple[str, str, str], ...]] = (
     (
         "labels",
         "data_hires/labels/sample_frozen.gpkg",
-        "Four frozen Arizona sample polygons across circlestone, cane_spring, and "
-        "queen_valley; evaluator-only.",
+        (
+            "Four frozen Arizona sample polygons across circlestone, cane_spring, and "
+            "queen_valley; evaluator-only."
+        ),
     ),
     (
         "split",
@@ -202,7 +206,7 @@ def _tile_description(
     kind: str,
     root: Path,
 ) -> str:
-    if not facts:
+    if facts is None or len(facts) == 0:
         return f"{kind} for {crop}."
     details: list[str] = [kind]
     features = facts.get("features")
@@ -262,7 +266,6 @@ def _holdout_sources(
 
 def collect_sources(root: Path) -> list[Source]:
     """Return every file that must be frozen, in deterministic order."""
-
     root = root.resolve()
     audit = _crop_audit(root)
     sources = [
@@ -365,7 +368,6 @@ def _file_record(source: Source, root: Path) -> dict[str, Any]:
 
 def build_manifest(root: Path = ROOT) -> dict[str, Any]:
     """Build a manifest for the current tree without writing it."""
-
     root = root.resolve()
     sources = collect_sources(root)
     missing = [_relative(source.path, root) for source in sources if not source.path.is_file()]
@@ -393,7 +395,6 @@ def build_manifest(root: Path = ROOT) -> dict[str, Any]:
 
 def write_manifest(manifest: dict[str, Any], path: Path = DEFAULT_MANIFEST) -> None:
     """Atomically write a manifest JSON file."""
-
     path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
@@ -415,7 +416,6 @@ def verify_manifest(
     root: Path = ROOT,
 ) -> VerificationReport:
     """Check every manifest record against the current tree."""
-
     root = root.resolve()
     try:
         manifest = _read_json(manifest_path)
@@ -478,7 +478,6 @@ def protected_export_paths(
     manifest_path: Path = DEFAULT_MANIFEST,
 ) -> frozenset[Path]:
     """Return resolved paths that a label export must never replace."""
-
     root = root.resolve()
     protected = {
         (root / "data_hires" / "labels" / "human.gpkg").resolve(),
@@ -511,7 +510,6 @@ def assert_safe_export(
     this before writing its output; the reviewed destination is
     ``data_hires/labels/reviewed_labels.gpkg``.
     """
-
     resolved = Path(target).resolve()
     if resolved in protected_export_paths(root, manifest_path):
         message = (

@@ -11,7 +11,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
-import subprocess
+import subprocess  # ruff: ignore[suspicious-subprocess-import] - invokes the local codex CLI by design
 from pathlib import Path
 
 PROMPT = """Annotate the attached aerial image. Draw a thin red outline around every
@@ -39,7 +39,7 @@ def annotate(image: Path, out_root: Path) -> tuple[str, bool, str]:
         "-i",
         str(image),
     ]
-    result = subprocess.run(  # noqa: S603 - fixed codex CLI
+    result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] - fixed codex CLI
         command,
         capture_output=True,
         text=True,

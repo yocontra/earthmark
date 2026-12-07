@@ -168,7 +168,7 @@ The packet generator also writes `data/findings/findings.gpkg` and `public_findi
 ## 8. Reproducing the pilot
 
 ```bash
-uv sync --extra dev
+uv sync --group dev
 uv run earthmark coverage --region az --out data/regions/az_coverage.csv
 uv run earthmark fetch --region az --aoi circlestone --kind dem
 uv run earthmark terrain --region az --aoi circlestone --resolution 1
@@ -184,7 +184,7 @@ uv run python web/build.py
 uv run earthmark release-check
 ```
 
-Hardware: Apple M2 Max, MPS backend, float32. Training used the cached 3DEP DEMs, not raw LAZ. Environment: Python 3.14, GDAL 3.8+, PDAL 2.10+.
+Hardware: Apple M2 Max, MPS backend, float32. Training used the cached 3DEP DEMs, not raw LAZ. Environment: Python 3.15, GDAL 3.8+, PDAL 2.10+.
 
 ## 9. What was not run
 

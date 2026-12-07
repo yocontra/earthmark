@@ -20,7 +20,7 @@ New-site coordinates are withheld until tribal and SHPO review. Field verificati
 - `data/private/sites.parquet` contains 709 records with precise coordinates where available. It is gitignored.
 - `data/sites/sites_public.geojson` contains 709 records with coordinates rounded to 0.1° and a `location_withheld` flag.
 - One record is marked `sensitivity = restricted`: Queen Valley.
-- 75 records are marked `verified = true` because a coordinate exists (3 seed sites, 72 Wikipedia pages). This is **coordinate presence**, not archaeological verification.
+- 74 records are marked `verified = true` because a coordinate exists (3 seed sites, 71 Wikipedia pages). This is **coordinate presence**, not archaeological verification.
 
 ### Findings registry
 

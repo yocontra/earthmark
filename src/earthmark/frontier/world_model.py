@@ -12,18 +12,19 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final, cast, override
 
 import cv2
 import numpy as np
 import torch
-import torch.nn.functional as F
+import torch.nn.functional as F  # ruff: ignore[lowercase-imported-as-non-lowercase] - torch idiom
 from torch import nn
 
-from ..model import resolve_device
+from earthmark.model import resolve_device
 
-EMBED_DIM: Final[int] = 1024
+if TYPE_CHECKING:
+    from pathlib import Path
+
 VIEW_TOKEN_DIM: Final[int] = 1024
 CLIP_FRAMES: Final[int] = 2
 CLIP_PX: Final[int] = 256
@@ -53,11 +54,12 @@ class TinyViewEncoder(nn.Module):
             nn.Linear(256, out_dim),
         )
         for parameter in self.parameters():
-            parameter.requires_grad_(False)
+            parameter.requires_grad = False
 
+    @override
     def forward(self, clips: torch.Tensor) -> torch.Tensor:
         # clips: (B,T,3,H,W); average the short temporal clip.
-        return self.net(clips.mean(dim=1))
+        return cast("torch.Tensor", self.net(clips.mean(dim=1)))
 
 
 class MaskedViewPredictor(nn.Module):
@@ -77,13 +79,14 @@ class MaskedViewPredictor(nn.Module):
         self.encoder = nn.TransformerEncoder(layer, num_layers=layers)
         self.out = nn.Linear(dim, dim)
 
+    @override
     def forward(self, tokens: torch.Tensor, mask_index: int = 0) -> torch.Tensor:
         # tokens: (B,8,D); replace the held-out token with a learned zero and
         # predict it from the visible set.
         visible = tokens.clone()
         visible[:, mask_index] = 0.0
-        output = self.encoder(visible + self.position[None, :, :])
-        return self.out(output[:, mask_index])
+        output = cast("torch.Tensor", self.encoder(visible + self.position[None, :, :]))
+        return cast("torch.Tensor", self.out(output[:, mask_index]))
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,19 +107,6 @@ class WorldModelResult:
         }
 
 
-def _rgb_clip(views: np.ndarray) -> np.ndarray:
-    """Turn terrain views into a deterministic 3-channel clip."""
-    if views.ndim != 3:
-        msg = f"views must be (8,H,W), got {views.shape}"
-        raise ValueError(msg)
-    dem = views[0]
-    relief = views[1] if views.shape[0] > 1 else dem
-    shade = views[5] if views.shape[0] > 5 else dem
-    rgb = np.stack([dem, relief, shade], axis=0)
-    rgb = np.nan_to_num(rgb, nan=0.0, posinf=1.0, neginf=0.0)
-    return np.clip(rgb, 0.0, 1.0).astype(np.float32)
-
-
 class WorldModel:
     """V-JEPA 2 or deterministic fallback, with a trainable masked predictor."""
 
@@ -132,7 +122,7 @@ class WorldModel:
         self.device = resolve_device(device)
         self.backend = "fallback"
         self.encoder: nn.Module
-        self.processor = None
+        self.processor: Any = None
         self.predictor = predictor or MaskedViewPredictor()
         self.predictor.to(self.device).eval()
         self.token_mean = np.zeros(VIEW_TOKEN_DIM, dtype=np.float32)
@@ -141,17 +131,18 @@ class WorldModel:
         self.encoder = TinyViewEncoder().to(self.device).eval()
         if prefer_vjepa:
             try:
-                from transformers import AutoModel, AutoVideoProcessor  # noqa: PLC0415
+                from transformers import AutoModel, AutoVideoProcessor
 
-                self.processor = AutoVideoProcessor.from_pretrained(model_id)
+                processor_factory: Any = AutoVideoProcessor
+                self.processor = processor_factory.from_pretrained(model_id)
                 self.encoder = AutoModel.from_pretrained(model_id, torch_dtype=torch.float32)
                 self.encoder.to(self.device).eval()
                 self.backend = "vjepa2"
-            except Exception:
+            except Exception:  # ruff: ignore[blind-except] - optional V-JEPA2 backend
                 self.backend = "fallback"
 
     @torch.no_grad()
-    def _encode_views(self, views: np.ndarray) -> torch.Tensor:
+    def encode_views(self, views: np.ndarray) -> torch.Tensor:
         dem = np.clip(np.nan_to_num(views[0], nan=0.0), 0.0, 1.0)
         shade = np.clip(np.nan_to_num(views[5], nan=0.0), 0.0, 1.0)
         clips_list = []
@@ -171,8 +162,8 @@ class WorldModel:
             inputs = {key: value.to(self.device) for key, value in inputs.items()}
             output = self.encoder(**inputs, skip_predictor=True)
             hidden = output.last_hidden_state
-            return hidden.mean(dim=1)
-        return self.encoder(clips)
+            return cast("torch.Tensor", hidden.mean(dim=1))
+        return cast("torch.Tensor", self.encoder(clips))
 
     def inspect(self, views: np.ndarray) -> WorldModelResult:
         """Return mean embedding and normalized masked-view residual."""
@@ -183,7 +174,7 @@ class WorldModel:
                 [views, np.zeros((8 - views.shape[0], *views.shape[1:]), dtype=np.float32)],
                 axis=0,
             )
-        tokens = self._encode_views(views)
+        tokens = self.encode_views(views)
         mean = torch.from_numpy(self.token_mean).to(tokens.device)
         std = torch.from_numpy(self.token_std).to(tokens.device)
         normalized = (tokens - mean) / std
@@ -271,7 +262,7 @@ def train_predictor(
     prefer_vjepa: bool = False,
 ) -> dict[str, Any]:
     """Train the masked-view predictor on normalized synthetic features."""
-    from .synthetic import generate  # noqa: PLC0415
+    from earthmark.frontier.synthetic import generate
 
     torch.manual_seed(seed)
     model = WorldModel(device=device, prefer_vjepa=prefer_vjepa)
@@ -279,11 +270,10 @@ def train_predictor(
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(steps, 1))
     history: list[dict[str, float]] = []
     model.predictor.train()
-    all_tokens = None
     for step in range(steps):
         tiles = [generate(seed + step * batch + index) for index in range(batch)]
         with torch.no_grad():
-            all_tokens = torch.stack([model._encode_views(tile.views) for tile in tiles])
+            all_tokens = torch.stack([model.encode_views(tile.views) for tile in tiles])
         mean = all_tokens.mean(dim=(0, 1), keepdim=True)
         std = all_tokens.std(dim=(0, 1), keepdim=True).clamp_min(1e-6)
         normalized = (all_tokens - mean) / std
@@ -299,7 +289,7 @@ def train_predictor(
         if step == 0:
             model.token_mean = mean[0, 0].detach().cpu().numpy().astype(np.float32)
             model.token_std = std[0, 0].detach().cpu().numpy().astype(np.float32)
-        elif all_tokens is not None and step % 50 == 0:
+        elif step % 50 == 0:
             # Keep normalization statistics current without a second encoder pass.
             model.token_mean = (
                 0.99 * model.token_mean + 0.01 * mean[0, 0].detach().cpu().numpy()
@@ -356,7 +346,7 @@ def train_predictor(
 
 def world_model_smoke(*, device: str | None = None) -> dict[str, Any]:
     """Prove embedding shape, residual positivity, and structure sensitivity."""
-    from .synthetic import generate  # noqa: PLC0415
+    from earthmark.frontier.synthetic import generate
 
     model = WorldModel(device=device)
     structured = generate(1)

@@ -1,4 +1,3 @@
-# ruff: noqa: E501
 #!/usr/bin/env python3
 """Ask an OpenAI image model to outline structures, then vectorize its red lines.
 
@@ -13,6 +12,7 @@ import base64
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 import cv2
 import httpx
@@ -23,9 +23,11 @@ from shapely.geometry import Polygon, mapping
 DEFAULT_PROMPT = (
     "This is a 120 m x 120 m aerial image of Arizona desert. Draw a thin solid "
     "bright-red outline around every prehistoric stone structure: circular stone "
-    "enclosures, room blocks, and low stone walls. Do not outline bushes, shrubs, "
-    "Avoid labelling modern buildings, roads, parking lots, fences, vehicles, and other modern infrastructure; we are looking for ancient structures. individual rocks, roads, tracks, shadows, or modern fences. Preserve every "
-    "other pixel unchanged. Return the edited image at the same framing."
+    "enclosures, room blocks, and low stone walls. Exclude bushes, shrubs, "
+    "individual rocks, tracks, shadows, modern roads, fences, vehicles, parking "
+    "lots, buildings, and other modern infrastructure; we are looking for ancient "
+    "structures. Preserve every other pixel unchanged. Return the edited image at "
+    "the same framing."
 )
 MODEL = "gpt-image-1"
 IMAGE_SIZE = "1024x1024"
@@ -82,7 +84,7 @@ def red_mask(image_path: Path) -> np.ndarray:
         & (image[..., 0] >= image[..., 1] * RED_RATIO)
         & (image[..., 0] >= image[..., 2] * RED_RATIO)
     )
-    mask = (red.astype(np.uint8) * 255)
+    mask = red.astype(np.uint8) * 255
     kernel = np.ones((3, 3), np.uint8)
     return cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
 
@@ -93,12 +95,12 @@ def polygons_from_mask(
     bounds: tuple[float, float, float, float],
     min_area_px: float = 20.0,
     max_area_frac: float = 0.25,
-) -> list[dict[str, object]]:
+) -> list[dict[str, Any]]:
     """Convert red contours to lon/lat polygons."""
     height, width = mask.shape
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     west, south, east, north = bounds
-    features: list[dict[str, object]] = []
+    features: list[dict[str, Any]] = []
     for index, contour in enumerate(contours):
         area = float(cv2.contourArea(contour))
         if area < min_area_px or area > width * height * max_area_frac:
@@ -134,13 +136,11 @@ def polygons_from_mask(
     return features
 
 
-def overlay(
-    image_path: Path, features: list[dict[str, object]], out: Path
-) -> Path:
+def overlay(image_path: Path, features: list[dict[str, Any]], out: Path) -> Path:
     image = Image.open(image_path).convert("RGB")
     draw = ImageDraw.Draw(image)
     for feature in features:
-        coords = feature["geometry"]["coordinates"][0]  # type: ignore[index]
+        coords = feature["geometry"]["coordinates"][0]
         pixels = []
         for lon, lat in coords:
             x = (lon - BOUNDS[0]) / (BOUNDS[2] - BOUNDS[0]) * image.width
@@ -167,9 +167,9 @@ BOUNDS: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
 
 
 def main(argv: list[str] | None = None) -> int:
-    global BOUNDS  # noqa: PLW0603 - tiny CLI
+    global BOUNDS  # ruff: ignore[global-statement] - tiny CLI
     args = parse_args(argv)
-    BOUNDS = (args.west, args.south, args.east, args.north)
+    BOUNDS = (float(args.west), float(args.south), float(args.east), float(args.north))
     args.out_dir.mkdir(parents=True, exist_ok=True)
     labeled = edit_image(args.image, args.prompt, args.out_dir / "labeled.png")
     mask = red_mask(labeled)
