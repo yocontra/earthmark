@@ -399,3 +399,28 @@ provenance are maintained by:
 python scripts/hillclimb_fold0.py leaderboard
 cat runs/omni/hillclimb.json
 ```
+
+### Room-separation fine-tune and candidate ceiling (goal attempt 8)
+
+A final diagnostic fine-tune (`clean_sep`) resumed `clean_all` for 600 steps
+with each training polygon's foreground target eroded by one pixel. The intent
+was to keep a gap between touching rooms while leaving `instance_ids` full-size
+for scoring. It was clean: `fit_instances=266`, `separate_fg=true`, no Perry
+synthetic source, and `casa_grande`/`tuzigoot` were excluded from fit.
+
+| run | decoder / thresholds | recall | matched | predictions | precision | FP area km2/km2 |
+|---|---|---:|---:|---:|---:|---:|
+| `clean_sep` | single, inner-val selected | 0.1538 | 4/26 | 13 | **0.308** | 0.0014 |
+| `clean_sep` | single, protocol | 0.1538 | 4/26 | 34 | 0.118 | 0.0040 |
+| `clean_sep` | ensemble, protocol | 0.2308 | 6/26 | 112 | 0.054 | 0.0075 |
+
+The separation prior raised precision at low recall but did not recover the
+large s1 room block: `clean_all` remains the best clean recall point at 7/26.
+
+A union of four proposal generators (ensemble masks, fg-seeded watershed,
+high-threshold components, and room-sized boxes at fg peaks) has a measured
+**ceiling of 10/26** on fold 0. The best operating point with 10 matches used
+158 predictions (precision `0.063`); global ranking, per-generator budgets, and
+a logistic reranker trained only on `casa_grande`/`tuzigoot` could not place all
+10 matches within 100 predictions. The 10/26 + precision >=0.10 goal was not met
+within the 8-attempt cap. No gate or release status changes.

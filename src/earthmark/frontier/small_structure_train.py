@@ -428,6 +428,7 @@ def train_small_structure_fold0(
     patch: int = 256,
     eval_every: int = 100,
     resume: Path | None = None,
+    separate_fg: bool = False,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed)
@@ -518,7 +519,9 @@ def train_small_structure_fold0(
         leaked = sorted(set(fit_stems) & set(inner_val_sites))
         msg = f"inner validation sites leaked into fit paths: {leaked}"
         raise ValueError(msg)
-    fit_dataset = InstancePatchDataset(fit_paths, patch=patch, length=8192, seed=seed)
+    fit_dataset = InstancePatchDataset(
+        fit_paths, patch=patch, length=8192, seed=seed, separate_fg=separate_fg
+    )
     train_loader = DataLoader(fit_dataset, batch_size=batch, shuffle=True, num_workers=0)
     val_dataset = _DeterministicEvalDataset(val_paths, patch=patch, length=160, seed=seed + 1)
     val_loader = DataLoader(val_dataset, batch_size=batch, shuffle=False, num_workers=0)
@@ -722,6 +725,7 @@ def train_small_structure_fold0(
         "checkpoint": str(out_dir / "best.pt"),
         "final_checkpoint": str(out_dir / "final.pt"),
         "elapsed_s": time.time() - started,
+        "separate_fg": bool(separate_fg),
         "last_parts": last_parts,
         "history": history,
     }

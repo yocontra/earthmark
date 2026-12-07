@@ -81,6 +81,11 @@ def main() -> None:
     )
     parser.add_argument("--out-name", default="localizer_arizona_instance_fold0")
     parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument(
+        "--separate-fg",
+        action="store_true",
+        help="erode each room's foreground target so touching rooms keep a gap",
+    )
     args = parser.parse_args()
 
     if args.diagnostic_perry_bootstrap:
@@ -131,6 +136,7 @@ def main() -> None:
         patch=args.patch,
         eval_every=args.eval_every,
         resume=args.resume,
+        separate_fg=args.separate_fg,
     )
     print(json.dumps({key: value for key, value in metrics.items() if key != "history"}, indent=2))
 

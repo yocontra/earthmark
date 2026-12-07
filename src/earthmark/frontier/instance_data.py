@@ -502,6 +502,7 @@ class InstancePatchDataset(Dataset[dict[str, torch.Tensor]]):
         patch: int = INSTANCE_PATCH,
         length: int = 4096,
         seed: int = 42,
+        separate_fg: bool = False,
     ) -> None:
         self.tiles: list[dict[str, np.ndarray]] = []
         for path in sorted(tile_paths):
@@ -515,6 +516,7 @@ class InstancePatchDataset(Dataset[dict[str, torch.Tensor]]):
         self.patch = patch
         self.length = length
         self.seed = seed
+        self.separate_fg = separate_fg
         self.instances: list[tuple[int, int]] = []
         for tile_index, tile in enumerate(self.tiles):
             labels = np.unique(tile["instance_ids"])
@@ -642,6 +644,16 @@ class InstancePatchDataset(Dataset[dict[str, torch.Tensor]]):
                 )
             )
         fg, dist, center, boundary, ids = warped_masks
+        if self.separate_fg:
+            # Erode each polygon independently so touching rooms keep a gap in
+            # the foreground target.  instance_ids stay full-size for scoring.
+            separated = np.zeros_like(fg, dtype=np.uint8)
+            for label in np.unique(ids):
+                if int(label) > 0:
+                    separated |= ndi.binary_erosion(
+                        ids == int(label), iterations=1, border_value=0
+                    ).astype(np.uint8)
+            fg = separated.astype(np.float32)
         if rng.random() < 0.10:
             warped_views[0:6] = 0.0
         elif rng.random() < 0.25:
