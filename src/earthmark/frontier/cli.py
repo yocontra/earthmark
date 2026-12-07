@@ -12,6 +12,7 @@ import typer
 from rich.console import Console
 
 from earthmark.frontier.config import DEFAULT_CONFIG, load_config
+from earthmark.net import make_client
 
 if TYPE_CHECKING:
     from earthmark.frontier.sources.base import SourceTile
@@ -62,21 +63,26 @@ def dataset_fetch(
     unresolved: dict[str, str] = {}
     if source not in {"chactun", "he_uk", "ireland"}:
         _unknown_source(source)
-    try:
+
+    async def acquire() -> list[SourceTile]:
         if source == "chactun":
-            archives = asyncio.run(chactun.download(root / "data" / "frontier"))
+            archives = await chactun.download(root / "data" / "frontier")
             extracted = chactun.extract(archives, root / "data" / "frontier")
             rows = chactun.build_rows(root / "data" / "frontier")
             _require_chactun_rows(extracted, rows)
-        elif source == "he_uk":
-            raw = root / "data" / "frontier" / "raw" / "uk"
-            labels = he_uk.fetch_labels(raw / "HE_AIM.geojson")
-            he_uk.fetch_tiles(labels, raw / "lidar", max_tiles=max_tiles)
-            rows = he_uk.build_rows(labels, raw / "lidar")
-        else:
+            return rows
+        async with make_client() as client:
+            if source == "he_uk":
+                raw = root / "data" / "frontier" / "raw" / "uk"
+                labels = await he_uk.fetch_labels(client, raw / "HE_AIM.geojson")
+                await he_uk.fetch_tiles(client, labels, raw / "lidar", max_tiles=max_tiles)
+                return he_uk.build_rows(labels, raw / "lidar")
             raw = root / "data" / "frontier" / "raw" / "ireland"
-            labels = ireland.fetch(raw / "SMR.geojson")
-            rows = ireland.build_rows(labels, raw / "lidar")
+            labels = await ireland.fetch(raw / "SMR.geojson")
+            return ireland.build_rows(labels, raw / "lidar")
+
+    try:
+        rows = asyncio.run(acquire())
     except (OSError, ValueError, httpx.HTTPError) as exc:
         unresolved[source] = f"{type(exc).__name__}: {exc}"
         target = root / "data" / "frontier" / "unresolved_sources.json"
@@ -214,14 +220,20 @@ def dataset_he_aim_tiles(
     from earthmark.frontier.sources.he_uk import build_instance_tiles
 
     root = root.resolve()
-    summary = build_instance_tiles(
-        (root / labels).resolve(),
-        (root / dem).resolve(),
-        (root / out).resolve(),
-        layer=layer,
-        limit_projects=limit_projects,
-        fetch_missing=fetch_missing,
-    )
+
+    async def run() -> dict[str, Any]:
+        async with make_client() as client:
+            return await build_instance_tiles(
+                client,
+                (root / labels).resolve(),
+                (root / dem).resolve(),
+                (root / out).resolve(),
+                layer=layer,
+                limit_projects=limit_projects,
+                fetch_missing=fetch_missing,
+            )
+
+    summary = asyncio.run(run())
     console.print(json.dumps(summary, indent=2, sort_keys=True))
 
 
@@ -236,11 +248,13 @@ def dataset_ireland_tiles(
     from earthmark.frontier.tiles import build_ireland_tiles
 
     root = root.resolve()
-    summary = build_ireland_tiles(
-        root=root,
-        labels_path=(root / labels).resolve(),
-        out_dir=(root / out).resolve(),
-        select=select,
+    summary = asyncio.run(
+        build_ireland_tiles(
+            root=root,
+            labels_path=(root / labels).resolve(),
+            out_dir=(root / out).resolve(),
+            select=select,
+        )
     )
     console.print(json.dumps(summary, indent=2, sort_keys=True))
 

@@ -8,17 +8,22 @@ overlay and the extracted polygons before they enter a frozen label file.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import base64
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import cv2
-import httpx
 import numpy as np
 from PIL import Image, ImageDraw
 from shapely.geometry import Polygon, mapping
+
+from earthmark.net import make_client
+
+if TYPE_CHECKING:
+    import httpx
 
 DEFAULT_PROMPT = (
     "This is a 120 m x 120 m aerial image of Arizona desert. Draw a thin solid "
@@ -45,21 +50,22 @@ def _api_key() -> str:
     return key
 
 
-def edit_image(image_path: Path, prompt: str, out_path: Path) -> Path:
+async def edit_image(
+    client: httpx.AsyncClient, image_path: Path, prompt: str, out_path: Path
+) -> Path:
     """Call the image edit endpoint and save the returned PNG."""
-    with image_path.open("rb") as handle:
-        files = {
-            "image": (image_path.name, handle, "image/png"),
+    image = await asyncio.to_thread(image_path.read_bytes)
+    response = await client.post(
+        "https://api.openai.com/v1/images/edits",
+        headers={"Authorization": f"Bearer {_api_key()}"},
+        files={
+            "image": (image_path.name, image, "image/png"),
             "prompt": (None, prompt),
             "model": (None, MODEL),
             "size": (None, IMAGE_SIZE),
-        }
-        response = httpx.post(
-            "https://api.openai.com/v1/images/edits",
-            headers={"Authorization": f"Bearer {_api_key()}"},
-            files=files,
-            timeout=300.0,
-        )
+        },
+        timeout=300.0,
+    )
     if response.status_code != HTTP_OK:
         msg = f"image edit failed {response.status_code}: {response.text[:500]}"
         raise SystemExit(msg)
@@ -72,8 +78,8 @@ def edit_image(image_path: Path, prompt: str, out_path: Path) -> Path:
     if not isinstance(b64, str):
         msg = "image response has no b64_json"
         raise SystemExit(msg)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(base64.b64decode(b64))
+    await asyncio.to_thread(out_path.parent.mkdir, parents=True, exist_ok=True)
+    await asyncio.to_thread(out_path.write_bytes, base64.b64decode(b64))
     return out_path
 
 
@@ -166,23 +172,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 BOUNDS: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
 
 
-def main(argv: list[str] | None = None) -> int:
+async def main(argv: list[str] | None = None) -> int:
     global BOUNDS  # ruff: ignore[global-statement] - tiny CLI
     args = parse_args(argv)
     BOUNDS = (float(args.west), float(args.south), float(args.east), float(args.north))
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    labeled = edit_image(args.image, args.prompt, args.out_dir / "labeled.png")
+    await asyncio.to_thread(args.out_dir.mkdir, parents=True, exist_ok=True)
+    async with make_client() as client:
+        labeled = await edit_image(client, args.image, args.prompt, args.out_dir / "labeled.png")
     mask = red_mask(labeled)
-    Image.fromarray(mask).save(args.out_dir / "red_mask.png")
+    await asyncio.to_thread(Image.fromarray(mask).save, args.out_dir / "red_mask.png")
     features = polygons_from_mask(mask, bounds=BOUNDS)
-    (args.out_dir / "polygons.geojson").write_text(
+    await asyncio.to_thread(
+        (args.out_dir / "polygons.geojson").write_text,
         json.dumps({"type": "FeatureCollection", "features": features}, indent=2) + "\n",
         encoding="utf-8",
     )
-    overlay(args.image, features, args.out_dir / "overlay.png")
+    await asyncio.to_thread(overlay, args.image, features, args.out_dir / "overlay.png")
     print(f"labeled={labeled} polygons={len(features)}")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(asyncio.run(main()))

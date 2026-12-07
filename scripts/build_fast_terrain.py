@@ -11,15 +11,18 @@ from __future__ import annotations
 import argparse
 import asyncio
 import math
-import urllib.parse
-import urllib.request
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import rasterio
 from rasterio.transform import from_bounds
 
 from earthmark.config import AoiConfig, load_region
+from earthmark.net import gather_limited, get_bytes, make_client
 from earthmark.terrain import build_terrain
+
+if TYPE_CHECKING:
+    import httpx
 
 SERVICE = (
     "https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage"
@@ -41,29 +44,34 @@ def _bbox(aoi: AoiConfig) -> tuple[float, float, float, float]:
     return (float(lon) - dlon, float(lat) - dlat, float(lon) + dlon, float(lat) + dlat)
 
 
-def _fetch_dem(bbox: tuple[float, float, float, float], dest: Path) -> Path:
+async def _fetch_dem(
+    client: httpx.AsyncClient, bbox: tuple[float, float, float, float], dest: Path
+) -> Path:
     west, south, east, north = bbox
     width_m = (east - west) * 111_320.0 * max(math.cos(math.radians((south + north) / 2)), 1e-6)
     height_m = (north - south) * 111_320.0
     size = min(MAX_PX, max(64, round(max(width_m, height_m))))
-    query = urllib.parse.urlencode(
-        {
-            "bbox": f"{west},{south},{east},{north}",
-            "bboxSR": "4326",
-            "imageSR": "26912",
-            "size": f"{size},{size}",
-            "format": "tiff",
-            "pixelType": "F32",
-            "f": "image",
-        }
-    )
-    request = urllib.request.Request(  # ruff: ignore[suspicious-url-open-usage] - fixed https host
-        f"{SERVICE}?{query}", headers={"User-Agent": USER_AGENT}
-    )
-    data = urllib.request.urlopen(request, timeout=300).read()  # ruff: ignore[suspicious-url-open-usage]
+    params = {
+        "bbox": f"{west},{south},{east},{north}",
+        "bboxSR": "4326",
+        "imageSR": "26912",
+        "size": f"{size},{size}",
+        "format": "tiff",
+        "pixelType": "F32",
+        "f": "image",
+    }
+    data, _ = await get_bytes(client, SERVICE, params=params, retries=3, read_timeout=300.0)
+    await asyncio.to_thread(_write_bytes, dest, data)
+    return dest
+
+
+def _write_bytes(dest: Path, data: bytes) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(data)
-    return dest
+
+
+def _is_cached(out_dir: Path) -> bool:
+    return (out_dir / "stack.tif").exists() and (out_dir / "terrain_qa.json").exists()
 
 
 def _write_geotiff(source: Path, dest: Path, bbox: tuple[float, float, float, float]) -> Path:
@@ -97,14 +105,16 @@ def _write_geotiff(source: Path, dest: Path, bbox: tuple[float, float, float, fl
     return dest
 
 
-async def build_one(name: str, aoi: AoiConfig, data_root: Path) -> str:
+async def build_one(client: httpx.AsyncClient, name: str, aoi: AoiConfig, data_root: Path) -> str:
     out_dir = data_root / "derived" / name
-    if (out_dir / "stack.tif").exists() and (out_dir / "terrain_qa.json").exists():
+    if await asyncio.to_thread(_is_cached, out_dir):
         return f"{name}: cached"
     bbox = _bbox(aoi)
     raw = data_root / "dem_fast" / f"{name}.tif"
-    _fetch_dem(bbox, raw)
-    source = _write_geotiff(raw, data_root / "dem_fast" / f"{name}_utm.tif", bbox)
+    await _fetch_dem(client, bbox, raw)
+    source = await asyncio.to_thread(
+        _write_geotiff, raw, data_root / "dem_fast" / f"{name}_utm.tif", bbox
+    )
     result = await build_terrain(source, out_dir, name, resolution_m=1.0)
     return f"{name}: {result.stack} valid={result.valid_fraction:.3f}"
 
@@ -125,12 +135,17 @@ async def main() -> int:
     if args.limit:
         names = names[: args.limit]
     root = Path(cfg.data_root)
-    for name in names:
-        try:
-            message = await build_one(name, cfg.aois[name], root)
+
+    async with make_client(headers={"User-Agent": USER_AGENT}) as client:
+
+        async def run(name: str) -> str:
+            try:
+                return await build_one(client, name, cfg.aois[name], root)
+            except Exception as exc:  # ruff: ignore[blind-except] - batch continues
+                return f"{name}: FAIL {exc}"
+
+        for message in await gather_limited(names, run, limit=4):
             print(message, flush=True)
-        except Exception as exc:  # ruff: ignore[blind-except] - batch continues
-            print(f"{name}: FAIL {exc}", flush=True)
     return 0
 
 

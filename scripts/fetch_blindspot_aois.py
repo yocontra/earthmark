@@ -1,5 +1,4 @@
 #!/usr/bin/env python
-# ruff: file-ignore[suspicious-url-open-usage]
 """Fetch public terrain and NAIP for blind-spot Arizona AOIs.
 
 Creates annotation metadata, a clipped 1 m DEM, a 0.3 m NAIP GeoTIFF, and a
@@ -13,11 +12,8 @@ import argparse
 import asyncio
 import json
 import math
-import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import cv2
 import numpy as np
@@ -27,6 +23,13 @@ from rasterio.enums import Resampling
 from rasterio.transform import from_bounds
 from rasterio.warp import reproject, transform_bounds
 from rasterio.windows import from_bounds as window_from_bounds
+
+from earthmark.geo import bbox_intersects
+from earthmark.net import gather_limited, get_bytes, make_client
+from earthmark.regions.us_3dep import US3DEP
+
+if TYPE_CHECKING:
+    import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
 CROP_DIR = ROOT / "data_hires" / "annotation_crops"
@@ -54,14 +57,15 @@ AOIS: tuple[dict[str, Any], ...] = (
 )
 
 
-def _http(url: str, *, timeout: int = 120) -> bytes:
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return bytes(response.read())
-    except urllib.error.HTTPError as exc:
-        msg = f"HTTP {exc.code} for {url}"
-        raise RuntimeError(msg) from exc
+async def _http(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    read_timeout: float = 120.0,
+) -> bytes:
+    body, _ = await get_bytes(client, url, params=params, read_timeout=read_timeout)
+    return body
 
 
 def _wgs_bounds(lat: float, lon: float, half_m: float) -> tuple[float, float, float, float]:
@@ -119,9 +123,13 @@ def _write_crop_meta(
 
 
 async def _fetch_dem(name: str, bounds_4326: tuple[float, float, float, float]) -> dict[str, Any]:
-    from earthmark.geo import bbox_intersects
-    from earthmark.regions.us_3dep import US3DEP
+    tiles = await US3DEP().query_dem(bounds_4326)
+    return await asyncio.to_thread(_compose_dem, name, bounds_4326, tiles)
 
+
+def _compose_dem(
+    name: str, bounds_4326: tuple[float, float, float, float], tiles: list[Any]
+) -> dict[str, Any]:
     west, south, east, north = bounds_4326
     target = _projected_bounds(west, south, east, north)
     width = max(64, math.ceil((target[2] - target[0]) / 1.0))
@@ -129,7 +137,6 @@ async def _fetch_dem(name: str, bounds_4326: tuple[float, float, float, float]) 
     dst_transform = from_bounds(*target, width, height)
     dst = np.full((height, width), np.nan, dtype=np.float32)
     used: list[str] = []
-    tiles = await US3DEP().query_dem(bounds_4326)
     for tile in tiles:
         if not bbox_intersects(tile.bbox, bounds_4326):
             continue
@@ -196,12 +203,16 @@ async def _fetch_dem(name: str, bounds_4326: tuple[float, float, float, float]) 
     }
 
 
-def _fetch_naip(name: str, bounds_4326: tuple[float, float, float, float]) -> dict[str, Any]:
+async def _fetch_naip(
+    client: httpx.AsyncClient,
+    name: str,
+    bounds_4326: tuple[float, float, float, float],
+) -> dict[str, Any]:
     west, south, east, north = _projected_bounds(*bounds_4326)
     params = {
         "bbox": f"{west},{south},{east},{north}",
-        "bboxSR": 32612,
-        "imageSR": 32612,
+        "bboxSR": "32612",
+        "imageSR": "32612",
         "size": f"{math.ceil((east - west) / 0.3)},{math.ceil((north - south) / 0.3)}",
         "format": "tiff",
         "pixelType": "U8",
@@ -213,8 +224,7 @@ def _fetch_naip(name: str, bounds_4326: tuple[float, float, float, float]) -> di
     service = ""
     for candidate in (AZGEO_NAIP, USGS_NAIP):
         try:
-            url = f"{candidate}/exportImage?{urllib.parse.urlencode(params)}"
-            raw = _http(url)
+            raw = await _http(client, f"{candidate}/exportImage", params=params)
             if raw.startswith((b"II*\x00", b"MM\x00*")):
                 service = candidate
                 break
@@ -224,6 +234,10 @@ def _fetch_naip(name: str, bounds_4326: tuple[float, float, float, float]) -> di
     if raw is None or not service:
         msg = f"NAIP export failed: {last_error}"
         raise RuntimeError(msg)
+    return await asyncio.to_thread(_write_naip, name, raw, service)
+
+
+def _write_naip(name: str, raw: bytes, service: str) -> dict[str, Any]:
     out = NAIP_DIR / name / "native_full_utm12.tif"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(raw)
@@ -241,14 +255,16 @@ def _fetch_naip(name: str, bounds_4326: tuple[float, float, float, float]) -> di
     return {"naip": str(out), "naip_source": service, "naip_shape": shape, "bands": count}
 
 
-async def fetch_one(aoi: dict[str, Any], half_m: float, *, force: bool) -> dict[str, Any]:
+async def fetch_one(
+    client: httpx.AsyncClient, aoi: dict[str, Any], half_m: float, *, force: bool
+) -> dict[str, Any]:
     name = str(aoi["name"])
     lat, lon = float(aoi["lat"]), float(aoi["lon"])
     west, south, east, north = _wgs_bounds(lat, lon, half_m)
     meta_path = CROP_DIR / f"{name}.json"
-    if meta_path.exists() and not force:
+    if await asyncio.to_thread(meta_path.is_file) and not force:
         return {"name": name, "skipped": True}
-    _write_crop_meta(name, lat, lon, half_m, west, south, east, north)
+    await asyncio.to_thread(_write_crop_meta, name, lat, lon, half_m, west, south, east, north)
     record: dict[str, Any] = {
         "name": name,
         "lat": lat,
@@ -257,8 +273,10 @@ async def fetch_one(aoi: dict[str, Any], half_m: float, *, force: bool) -> dict[
         "bounds_4326": [west, south, east, north],
         "note": "blind-spot sampling AOI; land status not checked",
     }
-    record.update(await _fetch_dem(name, (west, south, east, north)))
-    record.update(_fetch_naip(name, (west, south, east, north)))
+    bounds = (west, south, east, north)
+    dem, naip = await asyncio.gather(_fetch_dem(name, bounds), _fetch_naip(client, name, bounds))
+    record.update(dem)
+    record.update(naip)
     return record
 
 
@@ -267,20 +285,38 @@ async def main() -> None:
     parser.add_argument("--half-m", type=float, default=150.0)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--only", nargs="*", default=None)
+    parser.add_argument("--aois-file", type=Path, default=None)
+    parser.add_argument("--manifest", type=Path, default=MANIFEST)
     args = parser.parse_args()
-    selected = [aoi for aoi in AOIS if args.only is None or aoi["name"] in args.only]
-    MANIFEST.parent.mkdir(parents=True, exist_ok=True)
-    records: list[dict[str, Any]] = []
-    for aoi in selected:
-        try:
-            record = await fetch_one(aoi, args.half_m, force=args.force)
-            records.append(record)
-            print(f"[ok] {aoi['name']}: {record.get('dem', 'skipped')}")
-        except Exception as exc:  # ruff: ignore[blind-except] - continue other AOIs
-            records.append({"name": aoi["name"], "error": f"{type(exc).__name__}: {exc}"})
-            print(f"[error] {aoi['name']}: {type(exc).__name__}: {exc}")
-    MANIFEST.write_text(json.dumps(records, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    print(f"wrote {MANIFEST}")
+    aoi_list = (
+        json.loads(await asyncio.to_thread(args.aois_file.read_text, encoding="utf-8"))
+        if args.aois_file is not None
+        else list(AOIS)
+    )
+    selected = [aoi for aoi in aoi_list if args.only is None or aoi["name"] in args.only]
+    await asyncio.to_thread(args.manifest.parent.mkdir, parents=True, exist_ok=True)
+    results: dict[str, dict[str, Any]] = {}
+
+    async with make_client(headers={"User-Agent": USER_AGENT}) as client:
+
+        async def run(aoi: dict[str, Any]) -> None:
+            name = str(aoi["name"])
+            try:
+                results[name] = await fetch_one(client, aoi, args.half_m, force=args.force)
+                print(f"[ok] {name}: {results[name].get('dem', 'skipped')}")
+            except Exception as exc:  # ruff: ignore[blind-except] - continue other AOIs
+                results[name] = {"name": name, "error": f"{type(exc).__name__}: {exc}"}
+                print(f"[error] {name}: {type(exc).__name__}: {exc}")
+
+        await gather_limited(selected, run, limit=4)
+
+    records = [results[str(aoi["name"])] for aoi in selected if str(aoi["name"]) in results]
+    await asyncio.to_thread(
+        args.manifest.write_text,
+        json.dumps(records, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    print(f"wrote {args.manifest}")
 
 
 if __name__ == "__main__":

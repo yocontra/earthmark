@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# ruff: file-ignore[unused-function-argument, unnecessary-dict-comprehension-for-iterable, line-too-long, raw-string-in-exception, f-string-in-exception, unused-import, unused-variable, boolean-type-hint-positional-argument, manual-list-comprehension, unnecessary-cast-to-int, unused-unpacked-variable, suspicious-url-open-usage, subprocess-without-shell-equals-true, start-process-with-partial-path, raise-within-try]
+# ruff: file-ignore[unused-function-argument, unnecessary-dict-comprehension-for-iterable, line-too-long, raw-string-in-exception, f-string-in-exception, unused-import, unused-variable, boolean-type-hint-positional-argument, manual-list-comprehension, unnecessary-cast-to-int, unused-unpacked-variable, subprocess-without-shell-equals-true, start-process-with-partial-path]
 """Acquire USGS 3DEP lidar point clouds and build native-resolution terrain.
 
 Unlike ``make_lidar_crops.py`` (which renders a resampled 1 m 3DEP DEM through
@@ -34,32 +34,39 @@ data_hires/lidar_hi/<crop>/                        DEM/hillshade/LRM GeoTIFF + P
 from __future__ import annotations
 
 import argparse
+import asyncio
 import csv
 import hashlib
 import io
 import json
 import math
-import os
 import shutil
 import subprocess  # ruff: ignore[suspicious-subprocess-import] -- PDAL is invoked as an external CLI
 import sys
 import tempfile
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
+import httpx
 import numpy as np
 import rasterio
 from affine import Affine
 from PIL import Image
 from pyproj import Transformer
 from scipy import ndimage
+
+from earthmark.net import (
+    HttpError,
+    download,
+    gather_limited,
+    get_bytes,
+    get_json,
+    make_client,
+    sha256_path,
+    try_get_json,
+)
 
 type JsonDict = dict[str, Any]
 
@@ -80,6 +87,7 @@ PRIORITY_CROPS = (
 )
 
 METRIC_CRS = "EPSG:26912"  # matches data_hires/derived and the existing lidar crops
+INVENTORY_CONCURRENCY = 4
 BUFFER_M = 100.0
 MEASUREMENT_RES_M = 0.5
 PREVIEW_RES_M = 0.25
@@ -129,17 +137,19 @@ def write_json(path: Path, obj: object) -> None:
     tmp.replace(path)
 
 
-def http_json(url: str, retries: int = 4, timeout: int = 90) -> JsonDict:
-    last: Exception | None = None
-    for attempt in range(retries):
-        try:
-            request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                return json.loads(response.read().decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-            last = exc
-            time.sleep(2**attempt)
-    raise RuntimeError(f"request failed after {retries} attempts: {url}: {last}")
+def query_url(base: str, params: dict[str, str]) -> str:
+    """Render a parameterised URL for audit records."""
+    return str(httpx.Request("GET", base, params=params).url)
+
+
+async def http_json(
+    client: httpx.AsyncClient, url: str, *, params: dict[str, str], retries: int = 4
+) -> JsonDict:
+    payload = await get_json(client, url, params=params, retries=retries, read_timeout=90.0)
+    if not isinstance(payload, dict):
+        msg = f"expected a JSON object from {url}"
+        raise HttpError(msg)
+    return payload
 
 
 def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
@@ -233,49 +243,48 @@ def snap_bounds(
 # -------------------------------------------------------------------- inventory
 
 
-def layer8_projects(bounds_deg: tuple[float, float, float, float]) -> tuple[list[JsonDict], str]:
+async def layer8_projects(
+    client: httpx.AsyncClient, bounds_deg: tuple[float, float, float, float]
+) -> tuple[list[JsonDict], str]:
     west, south, east, north = bounds_deg
-    query = urllib.parse.urlencode(
-        {
-            "geometry": json.dumps(
-                {
-                    "xmin": west,
-                    "ymin": south,
-                    "xmax": east,
-                    "ymax": north,
-                    "spatialReference": {"wkid": 4326},
-                }
-            ),
-            "geometryType": "esriGeometryEnvelope",
-            "inSR": "4326",
-            "spatialRel": "esriSpatialRelIntersects",
-            "outFields": LPC_QL_FIELDS,
-            "returnGeometry": "false",
-            "f": "json",
-        }
-    )
-    url = f"{QL_WORKUNIT_INDEX}?{query}"
-    payload = http_json(url)
+    params = {
+        "geometry": json.dumps(
+            {
+                "xmin": west,
+                "ymin": south,
+                "xmax": east,
+                "ymax": north,
+                "spatialReference": {"wkid": 4326},
+            }
+        ),
+        "geometryType": "esriGeometryEnvelope",
+        "inSR": "4326",
+        "spatialRel": "esriSpatialRelIntersects",
+        "outFields": LPC_QL_FIELDS,
+        "returnGeometry": "false",
+        "f": "json",
+    }
+    payload = await http_json(client, QL_WORKUNIT_INDEX, params=params)
     if "error" in payload:
         return [], f"arcgis error: {payload['error']}"
     projects = [feature["attributes"] for feature in payload.get("features", [])]
-    return projects, url
+    return projects, query_url(QL_WORKUNIT_INDEX, params)
 
 
-def tnm_tiles(bounds_deg: tuple[float, float, float, float]) -> tuple[list[JsonDict], str]:
+async def tnm_tiles(
+    client: httpx.AsyncClient, bounds_deg: tuple[float, float, float, float]
+) -> tuple[list[JsonDict], str]:
     bbox = ",".join(f"{value:.7f}" for value in bounds_deg)
-    query = urllib.parse.urlencode(
-        {
-            "datasets": "Lidar Point Cloud (LPC)",
-            "bbox": bbox,
-            "prodFormats": "LAZ",
-            "max": "200",
-            "outputFormat": "JSON",
-        }
-    )
-    url = f"{TNM_PRODUCTS}?{query}"
-    payload = http_json(url)
-    return payload.get("items", []), url
+    params = {
+        "datasets": "Lidar Point Cloud (LPC)",
+        "bbox": bbox,
+        "prodFormats": "LAZ",
+        "max": "200",
+        "outputFormat": "JSON",
+    }
+    payload = await http_json(client, TNM_PRODUCTS, params=params)
+    items = payload.get("items", [])
+    return (items if isinstance(items, list) else []), query_url(TNM_PRODUCTS, params)
 
 
 def item_project(item: JsonDict) -> str:
@@ -326,7 +335,7 @@ def tile_union_covers(
     return (hits / total if total else 0.0), missing
 
 
-def probe_ept(project: JsonDict) -> JsonDict | None:
+async def probe_ept(client: httpx.AsyncClient, project: JsonDict) -> JsonDict | None:
     """Look for the project in the USGS 3DEP AWS Open Data EPT mirror.
 
     ``rockyweb`` rate-limits bulk tile downloads (HTTP 429); the EPT mirror
@@ -337,38 +346,35 @@ def probe_ept(project: JsonDict) -> JsonDict | None:
         if key:
             candidates.append(f"{EPT_BASE}/{key}/ept.json")
     for url in dict.fromkeys(candidates):
-        try:
-            request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(request, timeout=30) as response:
-                if response.status != 200:
-                    continue
-                payload = json.loads(response.read().decode("utf-8"))
-            if "ept" not in payload and "hierarchyType" not in payload:
-                continue
-            return {
-                "ept_url": url,
-                "srs": (payload.get("srs") or {}).get("authority"),
-                "horizontal": (payload.get("srs") or {}).get("horizontal"),
-                "vertical": (payload.get("srs") or {}).get("vertical"),
-                "points": payload.get("points"),
-                "span": payload.get("span"),
-                "bounds": payload.get("bounds"),
-            }
-        except urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError:
+        payload = await try_get_json(client, url, retries=1, read_timeout=30.0)
+        if not isinstance(payload, dict):
             continue
+        if "ept" not in payload and "hierarchyType" not in payload:
+            continue
+        srs = payload.get("srs") or {}
+        return {
+            "ept_url": url,
+            "srs": srs.get("authority"),
+            "horizontal": srs.get("horizontal"),
+            "vertical": srs.get("vertical"),
+            "points": payload.get("points"),
+            "span": payload.get("span"),
+            "bounds": payload.get("bounds"),
+        }
     return None
 
 
-def cmd_inventory(crops: list[Crop], force: bool) -> JsonDict:
+async def cmd_inventory(client: httpx.AsyncClient, crops: list[Crop], force: bool) -> JsonDict:
     path = AUDIT_DIR / "inventory.json"
     inventory: JsonDict = read_json(path, {}) or {}
-    for crop in crops:
+
+    async def inspect(crop: Crop) -> tuple[str, JsonDict] | None:
         if crop.name in inventory and not force:
             print(f"inventory: {crop.name} cached")
-            continue
+            return None
         buffered = crop.buffered_deg
-        projects, ql_url = layer8_projects(buffered)
-        tiles, tnm_url = tnm_tiles(buffered)
+        projects, ql_url = await layer8_projects(client, buffered)
+        tiles, tnm_url = await tnm_tiles(client, buffered)
         for item in tiles:
             item["project"] = item_project(item)
         chosen = selected_project(projects, tiles)
@@ -379,7 +385,7 @@ def cmd_inventory(crops: list[Crop], force: bool) -> JsonDict:
         )
         coverage, missing = tile_union_covers(selected_tiles, buffered)
         bytes_total = sum(int(item.get("sizeInBytes") or 0) for item in selected_tiles)
-        ept = probe_ept(chosen) if chosen is not None else None
+        ept = await probe_ept(client, chosen) if chosen is not None else None
         if not projects and not tiles:
             status = "no_lpc_coverage"
         elif chosen is None:
@@ -390,7 +396,12 @@ def cmd_inventory(crops: list[Crop], force: bool) -> JsonDict:
             status = "ql1"
         if chosen is not None and coverage < 0.999:
             status += "_partial_tile_coverage"
-        inventory[crop.name] = {
+        print(
+            f"inventory: {crop.name} -> {status} "
+            f"{(chosen or {}).get('project', '-')} {(chosen or {}).get('ql', '-')} "
+            f"tiles={len(selected_tiles)} {bytes_total / 1e6:.0f} MB"
+        )
+        return crop.name, {
             "aoi": crop.name,
             "annotation_extent_wgs84": list(crop.extent_deg),
             "buffered_extent_wgs84": list(buffered),
@@ -436,11 +447,11 @@ def cmd_inventory(crops: list[Crop], force: bool) -> JsonDict:
             "queries": {"quality_level_index": ql_url, "tnm_products": tnm_url},
             "queried_at": now(),
         }
-        print(
-            f"inventory: {crop.name} -> {status} "
-            f"{(chosen or {}).get('project', '-')} {(chosen or {}).get('ql', '-')} "
-            f"tiles={len(selected_tiles)} {bytes_total / 1e6:.0f} MB"
-        )
+
+    entries = await gather_limited(crops, inspect, limit=INVENTORY_CONCURRENCY)
+    for entry in entries:
+        if entry is not None:
+            inventory[entry[0]] = entry[1]
     write_json(path, inventory)
     _write_inventory_csv(inventory)
     return inventory
@@ -517,39 +528,11 @@ def _dir_bytes(path: Path) -> int:
     return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
 
 
-def _download(url: str, dest: Path, expected: int | None, retries: int = 6) -> JsonDict:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    part = dest.with_suffix(dest.suffix + ".part")
-    if dest.exists() and (expected is None or dest.stat().st_size == expected):
-        return {"bytes": dest.stat().st_size, "sha256": sha256_file(dest), "resumed": False}
-    for attempt in range(retries):
-        have = part.stat().st_size if part.exists() else 0
-        if expected is not None and have == expected:
-            break
-        headers = {"User-Agent": USER_AGENT}
-        if have:
-            headers["Range"] = f"bytes={have}-"
-        try:
-            request = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(request, timeout=300) as response:
-                status = response.status
-                if have and status != 206:
-                    have = 0
-                    part.unlink(missing_ok=True)
-                mode = "ab" if have else "wb"
-                with part.open(mode) as handle:
-                    while block := response.read(1 << 20):
-                        handle.write(block)
-            size = part.stat().st_size
-            if expected is not None and size != expected:
-                raise RuntimeError(f"size mismatch: got {size} want {expected}")
-            part.replace(dest)
-            return {"bytes": size, "sha256": sha256_file(dest), "resumed": bool(have)}
-        except (urllib.error.URLError, TimeoutError, RuntimeError, OSError) as exc:
-            delay = min(2**attempt, 32)
-            print(f"  retry {attempt + 1}/{retries} after {delay}s: {exc}", flush=True)
-            time.sleep(delay)
-    raise RuntimeError(f"download failed: {url}")
+async def _download(
+    client: httpx.AsyncClient, url: str, dest: Path, expected: int | None, retries: int = 6
+) -> JsonDict:
+    result = await download(client, url, dest, expected_size=expected, retries=retries)
+    return {"bytes": result.size, "sha256": result.sha256, "resumed": result.resumed}
 
 
 def transform_extent(
@@ -565,7 +548,7 @@ def transform_extent(
     return (min(xs), min(ys), max(xs), max(ys))
 
 
-def _fetch_ept_subset(crop: Crop, entry: JsonDict, dest: Path) -> JsonDict:
+async def _fetch_ept_subset(crop: Crop, entry: JsonDict, dest: Path) -> JsonDict:
     """Materialise the AOI+100 m point subset from the 3DEP EPT mirror."""
     ept = entry["ept"]
     x0, y0, x1, y1 = transform_extent(crop.buffered_deg, "EPSG:3857")
@@ -585,20 +568,20 @@ def _fetch_ept_subset(crop: Crop, entry: JsonDict, dest: Path) -> JsonDict:
             "compression": "laszip",
         },
     ]
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(dest.parent.mkdir, parents=True, exist_ok=True)
     metadata_path = dest.with_suffix(".metadata.json")
     try:
-        metadata = _run_pdal(pipeline, metadata_path)
+        await asyncio.to_thread(_run_pdal, pipeline, metadata_path)
     except RuntimeError:
         # Some PDAL builds lack LASzip; fall back to an uncompressed LAS.
         pipeline[-1] = {**pipeline[-1], "filename": dest.with_suffix(".las"), "compression": "none"}
         dest = dest.with_suffix(".las")
-        metadata = _run_pdal(pipeline, metadata_path)
-    counts, points = point_class_counts([dest])
+        await asyncio.to_thread(_run_pdal, pipeline, metadata_path)
+    counts, points = await asyncio.to_thread(point_class_counts, [dest])
     return {
         "dest": dest,
-        "bytes": dest.stat().st_size,
-        "sha256": sha256_file(dest),
+        "bytes": (await asyncio.to_thread(dest.stat)).st_size,
+        "sha256": await sha256_path(dest),
         "points": points,
         "class_counts": counts,
         "source": "AWS Open Data USGS 3DEP EPT subset",
@@ -609,7 +592,13 @@ def _fetch_ept_subset(crop: Crop, entry: JsonDict, dest: Path) -> JsonDict:
     }
 
 
-def cmd_fetch(crops: list[Crop], force: bool, keep_raw: bool, workers: int = 1) -> JsonDict:
+async def cmd_fetch(
+    client: httpx.AsyncClient,
+    crops: list[Crop],
+    force: bool,
+    keep_raw: bool,
+    workers: int = 1,
+) -> JsonDict:
     inventory: JsonDict = read_json(AUDIT_DIR / "inventory.json", {}) or {}
     manifest_path = AUDIT_DIR / "manifest.json"
     manifest: JsonDict = (
@@ -634,14 +623,16 @@ def cmd_fetch(crops: list[Crop], force: bool, keep_raw: bool, workers: int = 1) 
             known = manifest["tiles"].get(tile["filename"])
             if not (known and known.get("status") == "complete"):
                 planned += int(tile.get("size_bytes") or 0)
-    existing = _dir_bytes(RAW_DIR) + _dir_bytes(LIDAR_DIR)
+    existing = await asyncio.to_thread(_dir_bytes, RAW_DIR) + await asyncio.to_thread(
+        _dir_bytes, LIDAR_DIR
+    )
     projected = existing + planned
     print(f"fetch: existing lidar dirs {existing / 1e9:.2f} GB, planned +{planned / 1e9:.2f} GB")
     if projected > MAX_TOTAL_BYTES:
         raise SystemExit(
             f"refusing: projected {projected / 1e9:.2f} GB > cap {MAX_TOTAL_BYTES / 1e9:.1f} GB"
         )
-    if _free_bytes() - planned < 5_000_000_000:
+    if await asyncio.to_thread(_free_bytes) - planned < 5_000_000_000:
         raise SystemExit("refusing: less than 5 GB would remain free after download")
 
     # EPT subsets first: one spatial query per AOI, a few seconds each.
@@ -651,12 +642,13 @@ def cmd_fetch(crops: list[Crop], force: bool, keep_raw: bool, workers: int = 1) 
             continue
         project = (entry.get("selected_project") or {}).get("project") or "unknown"
         known = raw_index.get(crop.name)
-        if known and Path(ROOT / known["files"][0]["path"]).exists() and not force:
+        known_path = ROOT / known["files"][0]["path"] if known else None
+        if known_path is not None and not force and await asyncio.to_thread(known_path.is_file):
             print(f"fetch: {crop.name} EPT subset present")
             continue
         dest = RAW_DIR / project / f"{crop.name}_aoi_ept.laz"
         print(f"fetch: {crop.name} EPT subset from {entry['ept']['ept_url']}")
-        result = _fetch_ept_subset(crop, entry, dest)
+        result = await _fetch_ept_subset(crop, entry, dest)
         raw_index[crop.name] = {
             "access": "ept",
             "project": project,
@@ -722,12 +714,12 @@ def cmd_fetch(crops: list[Crop], force: bool, keep_raw: bool, workers: int = 1) 
                 "expected": expected,
             }
             known = manifest["tiles"].get(key, {})
-            if dest.exists() and not force:
+            if not force and await asyncio.to_thread(dest.is_file):
                 if known.get("status") != "complete" or not known.get("sha256"):
                     known.update(
                         {
-                            "bytes": dest.stat().st_size,
-                            "sha256": sha256_file(dest),
+                            "bytes": (await asyncio.to_thread(dest.stat)).st_size,
+                            "sha256": await sha256_path(dest),
                             "status": "complete",
                             "url": tile["url"],
                             "project": project,
@@ -743,38 +735,45 @@ def cmd_fetch(crops: list[Crop], force: bool, keep_raw: bool, workers: int = 1) 
         tile_specs[crop.name] = specs
 
     if tasks:
-        print(f"fetch: downloading {len(tasks)} tiles, {workers} connection(s)")
+        print(f"fetch: downloading {len(tasks)} tiles, {max(1, workers)} connection(s)")
 
-        def _download_spec(spec: JsonDict) -> tuple[JsonDict, JsonDict]:
-            return spec, _download(spec["tile"]["url"], spec["dest"], spec["expected"])
+        async def download_one(
+            spec: JsonDict,
+        ) -> tuple[JsonDict, JsonDict | None, Exception | None]:
+            try:
+                result = await _download(
+                    client, spec["tile"]["url"], spec["dest"], spec["expected"]
+                )
+            except Exception as exc:  # ruff: ignore[blind-except] - one tile must not kill the run
+                return spec, None, exc
+            return spec, result, None
 
         failures: list[str] = []
-        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-            futures = [pool.submit(_download_spec, spec) for spec in tasks]
-            for future in as_completed(futures):
-                try:
-                    spec, result = future.result()
-                except Exception as exc:  # ruff: ignore[blind-except] - one tile must not kill the run
-                    failures.append(str(exc))
-                    print(f"fetch: tile failed: {exc}")
-                    continue
-                key = spec["tile"]["filename"]
-                manifest["tiles"][key] = {
-                    "url": spec["tile"]["url"],
-                    "project": spec["project"],
-                    "ql": spec["ql"],
-                    "bytes": result["bytes"],
-                    "sha256": result["sha256"],
-                    "status": "complete",
-                    "resumed": result["resumed"],
-                    "downloaded_at": now(),
-                    "used_by": [spec["crop"]],
-                    "provider": PROVIDER,
-                    "license": LICENSE,
-                    "license_url": LICENSE_URL,
-                }
-                write_json(manifest_path, {**manifest, "updated_at": now()})
-                print(f"fetch: {key} done {result['bytes'] / 1e6:.0f} MB")
+        outcomes = await gather_limited(tasks, download_one, limit=max(1, workers))
+        for spec, result, error in outcomes:
+            if error is not None:
+                failures.append(str(error))
+                print(f"fetch: tile failed: {error}")
+                continue
+            if result is None:
+                continue
+            key = spec["tile"]["filename"]
+            manifest["tiles"][key] = {
+                "url": spec["tile"]["url"],
+                "project": spec["project"],
+                "ql": spec["ql"],
+                "bytes": result["bytes"],
+                "sha256": result["sha256"],
+                "status": "complete",
+                "resumed": result["resumed"],
+                "downloaded_at": now(),
+                "used_by": [spec["crop"]],
+                "provider": PROVIDER,
+                "license": LICENSE,
+                "license_url": LICENSE_URL,
+            }
+            write_json(manifest_path, {**manifest, "updated_at": now()})
+            print(f"fetch: {key} done {result['bytes'] / 1e6:.0f} MB")
         if failures:
             print(f"fetch: {len(failures)} tile(s) failed; re-run to resume")
 
@@ -797,7 +796,7 @@ def cmd_fetch(crops: list[Crop], force: bool, keep_raw: bool, workers: int = 1) 
                 {
                     "path": str(spec["dest"].relative_to(ROOT)),
                     "sha256": record["sha256"],
-                    "bytes": spec["dest"].stat().st_size,
+                    "bytes": (await asyncio.to_thread(spec["dest"].stat)).st_size,
                     "source": spec["tile"]["url"],
                 }
             )
@@ -821,6 +820,14 @@ def cmd_fetch(crops: list[Crop], force: bool, keep_raw: bool, workers: int = 1) 
     # Delete raw point clouds for projects whose crops all have terrain QA recorded.
     terrain = read_json(AUDIT_DIR / "terrain.json", {}) or {}
     raw_index = read_json(raw_index_path, {}) or {}
+    removed = await asyncio.to_thread(_prune_raw, terrain, raw_index)
+    if removed:
+        print(f"fetch: removed {removed / 1e9:.2f} GB of raw point clouds after QA")
+    return manifest
+
+
+def _prune_raw(terrain: JsonDict, raw_index: JsonDict) -> int:
+    """Delete raw point clouds for projects whose crops all have terrain QA recorded."""
     project_crops: dict[str, set[str]] = {}
     for name, record in raw_index.items():
         project = record.get("project")
@@ -833,14 +840,13 @@ def cmd_fetch(crops: list[Crop], force: bool, keep_raw: bool, workers: int = 1) 
     }
     removed = 0
     for project_dir in RAW_DIR.glob("*"):
-        if project_dir.name in done_projects:
-            for tile_file in project_dir.glob("*"):
-                removed += tile_file.stat().st_size
-                tile_file.unlink()
-            project_dir.rmdir()
-    if removed:
-        print(f"fetch: removed {removed / 1e9:.2f} GB of raw point clouds after QA")
-    return manifest
+        if project_dir.name not in done_projects:
+            continue
+        for tile_file in project_dir.glob("*"):
+            removed += tile_file.stat().st_size
+            tile_file.unlink()
+        project_dir.rmdir()
+    return removed
 
 
 # ---------------------------------------------------------------------- terrain
@@ -1481,26 +1487,7 @@ def _load_gray(path: Path, size: int = 1024) -> np.ndarray:
         return np.asarray(gray, dtype=np.float32)
 
 
-def _fetch_3dep_1m(crop: Crop, size: int) -> tuple[np.ndarray, str]:
-    """Native 1 m 3DEP DEM for the crop extent (fair A/B baseline)."""
-    west, south, east, north = crop.extent_deg
-    query = urllib.parse.urlencode(
-        {
-            "bbox": f"{west},{south},{east},{north}",
-            "bboxSR": "4326",
-            "imageSR": "26912",
-            "size": f"{size},{size}",
-            "format": "tiff",
-            "pixelType": "F32",
-            "f": "image",
-        }
-    )
-    url = (
-        "https://elevation.nationalmap.gov/arcgis/rest/services/"
-        f"3DEPElevation/ImageServer/exportImage?{query}"
-    )
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    data = urllib.request.urlopen(request, timeout=180).read()
+def _decode_dem(data: bytes) -> tuple[np.ndarray, str]:
     with rasterio.open(io.BytesIO(data)) as ds:
         array = ds.read(1).astype(np.float32)
         crs = str(ds.crs)
@@ -1509,6 +1496,30 @@ def _fetch_3dep_1m(crop: Crop, size: int) -> tuple[np.ndarray, str]:
         array = np.where(array == nodata, np.nan, array)
     array[array <= -9000] = np.nan
     return array, crs
+
+
+async def _fetch_3dep_1m(
+    client: httpx.AsyncClient, crop: Crop, size: int
+) -> tuple[np.ndarray, str]:
+    """Native 1 m 3DEP DEM for the crop extent (fair A/B baseline)."""
+    west, south, east, north = crop.extent_deg
+    params = {
+        "bbox": f"{west},{south},{east},{north}",
+        "bboxSR": "4326",
+        "imageSR": "26912",
+        "size": f"{size},{size}",
+        "format": "tiff",
+        "pixelType": "F32",
+        "f": "image",
+    }
+    data, _ = await get_bytes(
+        client,
+        "https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage",
+        params=params,
+        retries=3,
+        read_timeout=180.0,
+    )
+    return await asyncio.to_thread(_decode_dem, data)
 
 
 def _roughness_band(array: np.ndarray, sigma_px: float) -> float:
@@ -1530,7 +1541,7 @@ def _write_ab_panel(crop: str, panels: list[tuple[str, Path]], out: Path, tile: 
     canvas.save(out)
 
 
-def cmd_compare(crops: list[Crop]) -> JsonDict:
+async def cmd_compare(client: httpx.AsyncClient, crops: list[Crop]) -> JsonDict:
     qa_all: JsonDict = read_json(AUDIT_DIR / "terrain.json", {}) or {}
     results: JsonDict = {}
     for crop in crops:
@@ -1605,8 +1616,8 @@ def cmd_compare(crops: list[Crop]) -> JsonDict:
         # compare elevation and detail bands, not display-noise variance.
         size_1m = max(int(round(2 * crop.half_m)), 16)
         try:
-            ref, ref_crs = _fetch_3dep_1m(crop, size_1m)
-        except (urllib.error.URLError, TimeoutError, RuntimeError, OSError) as exc:
+            ref, ref_crs = await _fetch_3dep_1m(client, crop, size_1m)
+        except (httpx.HTTPError, TimeoutError, RuntimeError, OSError) as exc:
             entry["one_m_reference"] = {"status": "fetch_failed", "error": str(exc)[:200]}
         else:
             ref_filled = _fill_nan(ref)
@@ -1676,7 +1687,7 @@ def parse_crops(value: str | None) -> list[str] | None:
     return parts or None
 
 
-def main() -> int:
+async def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -1701,23 +1712,24 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    AUDIT_DIR.mkdir(parents=True, exist_ok=True)
-    LIDAR_DIR.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(AUDIT_DIR.mkdir, parents=True, exist_ok=True)
+    await asyncio.to_thread(LIDAR_DIR.mkdir, parents=True, exist_ok=True)
     crops = load_crops(parse_crops(args.crops))
     print(f"{args.stage}: {len(crops)} crops: {', '.join(c.name for c in crops)}")
 
-    if args.stage in {"inventory", "all"}:
-        cmd_inventory(crops, args.force)
-    if args.stage in {"fetch", "all"}:
-        cmd_fetch(crops, args.force, args.keep_raw, args.workers)
-    if args.stage in {"terrain", "all"}:
-        cmd_terrain(crops, args.force, args.ground_classes)
-    if args.stage in {"render", "all"}:
-        cmd_render(crops, args.force)
-    if args.stage in {"compare", "all"}:
-        cmd_compare(crops)
+    async with make_client(headers={"User-Agent": USER_AGENT}) as client:
+        if args.stage in {"inventory", "all"}:
+            await cmd_inventory(client, crops, args.force)
+        if args.stage in {"fetch", "all"}:
+            await cmd_fetch(client, crops, args.force, args.keep_raw, args.workers)
+        if args.stage in {"terrain", "all"}:
+            await asyncio.to_thread(cmd_terrain, crops, args.force, args.ground_classes)
+        if args.stage in {"render", "all"}:
+            await asyncio.to_thread(cmd_render, crops, args.force)
+        if args.stage in {"compare", "all"}:
+            await cmd_compare(client, crops)
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(asyncio.run(main()))

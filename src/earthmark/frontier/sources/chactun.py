@@ -12,10 +12,11 @@ import re
 import zipfile
 from typing import TYPE_CHECKING, Any, Final
 
-import httpx
 import rasterio
 
 from earthmark.frontier.sources.base import SourceTile, sha256_file
+from earthmark.net import download as download_file
+from earthmark.net import make_client
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -29,43 +30,18 @@ MASKS_BYTES: Final[int] = 4_708_369
 LIDAR_BYTES: Final[int] = 1_127_853_461
 LICENSE: Final[str] = "CC BY 4.0"
 TILE_RE: Final[re.Pattern[str]] = re.compile(r"tile_(\d+)_mask_(building|platform|aguada)\.tif$")
-CHUNK: Final[int] = 1 << 20
-
-
-def _download(url: str, path: Path, expected: int) -> Path:
-    if path.is_file() and path.stat().st_size == expected:
-        return path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".part")
-    with httpx.stream("GET", url, follow_redirects=True, timeout=300.0) as response:
-        response.raise_for_status()
-        with tmp.open("wb") as handle:
-            for chunk in response.iter_bytes(CHUNK):
-                handle.write(chunk)
-    size = tmp.stat().st_size
-    if size != expected:
-        tmp.unlink(missing_ok=True)
-        msg = f"{url}: expected {expected} bytes, got {size}"
-        raise RuntimeError(msg)
-    tmp.replace(path)
-    return path
 
 
 async def download(root: Path) -> dict[str, Path]:
     """Download both public archives concurrently and return local paths."""
     mask_path = root / "raw" / "chactun" / MASKS_NAME
     lidar_path = root / "raw" / "chactun" / LIDAR_NAME
-
-    def _mask() -> Path:
-        return _download(MASKS_URL, mask_path, MASKS_BYTES)
-
-    def _lidar() -> Path:
-        return _download(LIDAR_URL, lidar_path, LIDAR_BYTES)
-
-    return {
-        "masks": await asyncio.to_thread(_mask),
-        "lidar": await asyncio.to_thread(_lidar),
-    }
+    async with make_client() as client:
+        masks, lidar = await asyncio.gather(
+            download_file(client, MASKS_URL, mask_path, expected_size=MASKS_BYTES),
+            download_file(client, LIDAR_URL, lidar_path, expected_size=LIDAR_BYTES),
+        )
+    return {"masks": masks.path, "lidar": lidar.path}
 
 
 def extract(paths: dict[str, Path], root: Path) -> dict[str, Path]:

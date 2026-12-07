@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 from typing import TYPE_CHECKING, Any, Final, cast
 from xml.etree import ElementTree as ET  # ruff: ignore[suspicious-xml-etree-import] - trusted EA WCS capabilities XML payloads
-
-import httpx
 
 from earthmark.frontier.sources.base import SourceTile
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    import httpx
     from shapely.geometry.base import BaseGeometry
 
 FEATURESERVER: Final[str] = (
@@ -29,7 +29,8 @@ WINDOW_HALF_M: Final[float] = 500.0
 HEADERS: Final[dict[str, str]] = {"User-Agent": "earthmark-frontier/0.1 (research)"}
 
 
-def fetch_labels(
+async def fetch_labels(
+    client: httpx.AsyncClient,
     out: Path,
     *,
     limit: int | None = None,
@@ -43,7 +44,7 @@ def fetch_labels(
     features: list[dict[str, Any]] = []
     offset = 0
     while limit is None or offset < limit:
-        response = httpx.get(
+        response = await client.get(
             FEATURESERVER,
             params={
                 "where": where,
@@ -68,17 +69,15 @@ def fetch_labels(
         if len(page) < PAGE or exceeded is False:
             break
         offset += len(page)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(
-        json.dumps({"type": "FeatureCollection", "features": features}, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    body = json.dumps({"type": "FeatureCollection", "features": features}, indent=2) + "\n"
+    await asyncio.to_thread(out.parent.mkdir, parents=True, exist_ok=True)
+    await asyncio.to_thread(out.write_text, body, encoding="utf-8")
     return out
 
 
-def wcs_coverage_id() -> str:
+async def wcs_coverage_id(client: httpx.AsyncClient) -> str:
     """Resolve the DTM coverage identifier from GetCapabilities."""
-    response = httpx.get(WCS_CAPS, headers=HEADERS, timeout=60.0)
+    response = await client.get(WCS_CAPS, headers=HEADERS, timeout=60.0)
     response.raise_for_status()
     root = ET.fromstring(response.content)  # ruff: ignore[suspicious-xml-element-tree-usage] - trusted EA WCS endpoint
     for element in root.iter():
@@ -104,7 +103,9 @@ def _write_atomic(path: Path, content: bytes) -> None:
         partial.unlink(missing_ok=True)
 
 
-def fetch_wcs(bbox: tuple[float, float, float, float], out: Path) -> Path:
+async def fetch_wcs(
+    client: httpx.AsyncClient, bbox: tuple[float, float, float, float], out: Path
+) -> Path:
     """Fetch a small EPSG:4326 bbox as GeoTIFF from the EA 1 m DTM WCS.
 
     The EA coverage exposes EPSG:27700 E/N axes; Long/Lat subsets return 404.
@@ -113,7 +114,7 @@ def fetch_wcs(bbox: tuple[float, float, float, float], out: Path) -> Path:
     """
     from pyproj import Transformer
 
-    coverage = wcs_coverage_id()
+    coverage = await wcs_coverage_id(client)
     west, south, east, north = bbox
     transformer = Transformer.from_crs("EPSG:4326", "EPSG:27700", always_xy=True)
     corners = [
@@ -132,7 +133,7 @@ def fetch_wcs(bbox: tuple[float, float, float, float], out: Path) -> Path:
     if half <= 0.0:
         msg = f"WCS window has zero extent: {bbox!r}"
         raise ValueError(msg)
-    response = httpx.get(
+    response = await client.get(
         WCS_CAPS.split("?")[0],
         params={
             "service": "WCS",
@@ -153,25 +154,19 @@ def fetch_wcs(bbox: tuple[float, float, float, float], out: Path) -> Path:
     if not _is_geotiff(content):
         msg = f"EA WCS returned a non-TIFF response for {coverage!r}"
         raise RuntimeError(msg)
-    _write_atomic(out, content)
+    await asyncio.to_thread(_write_atomic, out, content)
     return out
 
 
-def _fetch_survey_tile(bbox: tuple[float, float, float, float], out: Path) -> Path:
+async def _fetch_survey_tile(
+    client: httpx.AsyncClient, bbox: tuple[float, float, float, float], out: Path
+) -> Path:
     """Fallback raw 1 m DTM download from the Defra survey collection.
 
     The WCS endpoint returns HTTP 429 after a few requests; the survey service
     serves the same 5 km GeoTIFF tiles. We crop the tile to a 1 km window around
     the requested centre and write the normal ``uk_<slug>.tif`` path.
     """
-    import io
-    import zipfile
-
-    import numpy as np
-    from pyproj import Transformer
-    from rasterio.io import MemoryFile
-    from rasterio.windows import from_bounds
-
     west, south, east, north = bbox
     center_lon = (west + east) / 2.0
     center_lat = (south + north) / 2.0
@@ -189,7 +184,7 @@ def _fetch_survey_tile(bbox: tuple[float, float, float, float], out: Path) -> Pa
             ]
         ],
     }
-    response = httpx.post(
+    response = await client.post(
         SURVEY_SEARCH,
         content=json.dumps(polygon),
         headers={**HEADERS, "content-type": "application/geo+json"},
@@ -209,9 +204,26 @@ def _fetch_survey_tile(bbox: tuple[float, float, float, float], out: Path) -> Pa
     if chosen is None:
         msg = "survey service returned no 1 m lidar_composite_dtm tile"
         raise RuntimeError(msg)
-    download = httpx.get(chosen["uri"], headers=HEADERS, timeout=300.0)
+    download = await client.get(chosen["uri"], headers=HEADERS, timeout=300.0)
     download.raise_for_status()
-    with zipfile.ZipFile(io.BytesIO(download.content)) as archive:
+    await asyncio.to_thread(_crop_survey_tile, download.content, bbox, out)
+    return out
+
+
+def _crop_survey_tile(content: bytes, bbox: tuple[float, float, float, float], out: Path) -> None:
+    """Crop a survey-collection zip to the 1 km window and write a GeoTIFF."""
+    import io
+    import zipfile
+
+    import numpy as np
+    from pyproj import Transformer
+    from rasterio.io import MemoryFile
+    from rasterio.windows import from_bounds
+
+    west, south, east, north = bbox
+    center_lon = (west + east) / 2.0
+    center_lat = (south + north) / 2.0
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
         names = [name for name in archive.namelist() if name.lower().endswith(".tif")]
         if not names:
             msg = "survey tile zip contains no GeoTIFF"
@@ -249,7 +261,6 @@ def _fetch_survey_tile(bbox: tuple[float, float, float, float], out: Path) -> Pa
             with target_memory.open(**profile) as target:
                 target.write(data, 1)
             _write_atomic(out, target_memory.read())
-    return out
 
 
 def _slug(value: str) -> str:
@@ -297,46 +308,62 @@ def _project_window(features: list[dict[str, Any]]) -> tuple[float, float, float
     return None
 
 
-def _fetch_project_dem(project: str, features: list[dict[str, Any]], dem_dir: Path) -> Path | None:
+async def _fetch_project_dem(
+    client: httpx.AsyncClient,
+    project: str,
+    features: list[dict[str, Any]],
+    dem_dir: Path,
+) -> Path | None:
     out = dem_dir / f"uk_{_slug(project)}.tif"
-    if out.is_file() and out.stat().st_size > 0:
+    if await asyncio.to_thread(_is_nonempty, out):
         return out
     bbox = _project_window(features)
     if bbox is None:
         return None
     try:
-        return fetch_wcs(bbox, out)
+        return await fetch_wcs(client, bbox, out)
     except Exception as wcs_exc:  # ruff: ignore[blind-except]
         try:
-            return _fetch_survey_tile(bbox, out)
+            return await _fetch_survey_tile(client, bbox, out)
         except Exception as survey_exc:  # ruff: ignore[blind-except]
-            dem_dir.mkdir(parents=True, exist_ok=True)
-            with (dem_dir / "fetch_errors.log").open("a", encoding="utf-8") as log:
-                log.write(
-                    f"{project}: wcs={type(wcs_exc).__name__}: {wcs_exc}; "
-                    f"survey={type(survey_exc).__name__}: {survey_exc}\n"
-                )
+            await asyncio.to_thread(dem_dir.mkdir, parents=True, exist_ok=True)
+            line = (
+                f"{project}: wcs={type(wcs_exc).__name__}: {wcs_exc}; "
+                f"survey={type(survey_exc).__name__}: {survey_exc}\n"
+            )
+            await asyncio.to_thread(_append_log, dem_dir / "fetch_errors.log", line)
             return None
 
 
-def fetch_tiles(labels_path: Path, dem_dir: Path, *, max_tiles: int = 2500) -> list[Path]:
+def _is_nonempty(path: Path) -> bool:
+    return path.is_file() and path.stat().st_size > 0
+
+
+def _append_log(path: Path, line: str) -> None:
+    with path.open("a", encoding="utf-8") as log:
+        log.write(line)
+
+
+async def fetch_tiles(
+    client: httpx.AsyncClient, labels_path: Path, dem_dir: Path, *, max_tiles: int = 2500
+) -> list[Path]:
     """Fetch one 1 km WCS tile per selected Project_Area.
 
     The selection is deterministic: areas with the most mapped features first,
     capped at ``max_tiles``. This is intentionally serial to respect the public
     endpoint; callers can lower ``max_tiles`` for smoke runs.
     """
-    payload = json.loads(labels_path.read_text(encoding="utf-8"))
+    payload = json.loads(await asyncio.to_thread(labels_path.read_text, encoding="utf-8"))
     groups: dict[str, list[dict[str, Any]]] = {}
     for feature in payload.get("features", []):
         properties = feature.get("properties", {})
         project = str(properties.get("Project_Area") or properties.get("project") or "unknown")
         groups.setdefault(project, []).append(feature)
     selected = sorted(groups.items(), key=lambda item: (-len(item[1]), item[0]))[:max_tiles]
-    dem_dir.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(dem_dir.mkdir, parents=True, exist_ok=True)
     written: list[Path] = []
     for project, features in selected:
-        path = _fetch_project_dem(project, features, dem_dir)
+        path = await _fetch_project_dem(client, project, features, dem_dir)
         if path is not None:
             written.append(path)
     return written
@@ -387,7 +414,8 @@ def _instance_stats(labels_path: Path, out_dir: Path) -> tuple[Path, dict[str, A
     raise FileNotFoundError(msg)
 
 
-def build_instance_tiles(
+async def build_instance_tiles(
+    client: httpx.AsyncClient,
     labels_path: Path,
     dem_dir: Path,
     out_dir: Path,
@@ -412,7 +440,7 @@ def build_instance_tiles(
     from earthmark.frontier.instance_data import _targets, apply_instance_stats
     from earthmark.frontier.views import derive_views
 
-    payload = json.loads(labels_path.read_text(encoding="utf-8"))
+    payload = json.loads(await asyncio.to_thread(labels_path.read_text, encoding="utf-8"))
     features = [
         feature
         for feature in payload.get("features", [])
@@ -430,12 +458,12 @@ def build_instance_tiles(
     stats_path, stats = _instance_stats(labels_path, out_dir)
     if fetch_missing:
         for project, project_features in selected:
-            _fetch_project_dem(project, project_features, dem_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+            await _fetch_project_dem(client, project, project_features, dem_dir)
+    await asyncio.to_thread(out_dir.mkdir, parents=True, exist_ok=True)
     records: list[dict[str, Any]] = []
     for project_index, (project, project_features) in enumerate(selected):
         dem_path = dem_dir / f"uk_{_slug(project)}.tif"
-        if not dem_path.is_file():
+        if not await asyncio.to_thread(dem_path.is_file):
             continue
         with rasterio.open(dem_path) as dataset:
             height = dataset.height
@@ -516,7 +544,9 @@ def build_instance_tiles(
         "stats": str(stats_path),
         "tiles": records,
     }
-    (out_dir.parent / "aim_manifest.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    await asyncio.to_thread(
+        (out_dir.parent / "aim_manifest.json").write_text,
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
     )
     return manifest

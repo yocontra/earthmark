@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# ruff: file-ignore[missing-type-function-argument, missing-return-type-private-function, unused-function-argument, line-too-long, ambiguous-variable-name, f-string-in-exception, unused-variable, manual-list-comprehension, unnecessary-cast-to-int, suspicious-url-open-usage]
+# ruff: file-ignore[missing-type-function-argument, missing-return-type-private-function, line-too-long, ambiguous-variable-name, f-string-in-exception, manual-list-comprehension, unnecessary-cast-to-int]
 """Acquire the sharpest public Arizona orthoimagery for the hi-res AOIs.
 
 Primary source is the Arizona Geographic Information Council (AZGeo) 2023 NAIP
@@ -23,26 +23,26 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hashlib
 import io
 import json
 import math
 import operator
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
+import httpx
 import numpy as np
 import rasterio
 from PIL import Image
 from pyproj import Transformer
 from rasterio.enums import Resampling
 from rasterio.warp import reproject, transform_bounds
+
+from earthmark.net import gather_limited, get_bytes, get_json, make_client
 
 if TYPE_CHECKING:
     from affine import Affine
@@ -145,27 +145,35 @@ SOURCES: dict[str, Source] = {
 # HTTP helpers
 
 
-def _http(url: str, *, timeout: int = 240, retries: int = 4) -> tuple[bytes, str]:
-    last: Exception | None = None
-    for attempt in range(retries):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return bytes(resp.read()), str(resp.headers.get("Content-Type", ""))
-        except urllib.error.HTTPError as exc:  # retry 5xx only
-            last = exc
-            if exc.code < 500 or attempt == retries - 1:
-                raise
-        except (urllib.error.URLError, TimeoutError) as exc:
-            last = exc
-            if attempt == retries - 1:
-                raise
-        time.sleep(2 * (attempt + 1))
-    raise RuntimeError(f"request failed: {url}") from last
+async def _http(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    read_timeout: float = 240.0,
+    retries: int = 4,
+) -> tuple[bytes, str]:
+    return await get_bytes(client, url, params=params, retries=retries, read_timeout=read_timeout)
 
 
-def _json(url: str) -> JsonDict:
-    return json.loads(_http(url)[0].decode("utf-8"))
+async def _json(
+    client: httpx.AsyncClient, url: str, *, params: dict[str, Any] | None = None
+) -> JsonDict:
+    payload = await get_json(client, url, params=params, read_timeout=240.0)
+    if not isinstance(payload, dict):
+        msg = f"expected a JSON object from {url}"
+        raise TypeError(msg)
+    return payload
+
+
+async def _read_json(path: Path) -> JsonDict:
+    text = await asyncio.to_thread(path.read_text, encoding="utf-8")
+    return cast("JsonDict", json.loads(text))
+
+
+async def _write_json(path: Path, payload: object) -> None:
+    await asyncio.to_thread(path.parent.mkdir, parents=True, exist_ok=True)
+    await asyncio.to_thread(path.write_text, json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
 # --------------------------------------------------------------------------- #
@@ -211,7 +219,7 @@ CRS_32612 = "EPSG:32612"
 # Source adapters
 
 
-def azgeo_catalog(aoi_meta: CropMeta) -> JsonDict:
+async def azgeo_catalog(client: httpx.AsyncClient, aoi_meta: CropMeta) -> JsonDict:
     """Return the 0.3 m NAIP catalog item covering the AOI centre."""
     lon, lat = aoi_meta["center_lon"], aoi_meta["center_lat"]
     d = 0.0004
@@ -224,18 +232,19 @@ def azgeo_catalog(aoi_meta: CropMeta) -> JsonDict:
             "spatialReference": {"wkid": 4326},
         }
     )
-    query = urllib.parse.urlencode(
-        {
+    payload = await _json(
+        client,
+        f"{SOURCES['azgeo_naip2023'].service}/query",
+        params={
             "geometry": geom,
             "geometryType": "esriGeometryEnvelope",
-            "inSR": 4326,
+            "inSR": "4326",
             "spatialRel": "esriSpatialRelIntersects",
             "outFields": "Name,LowPS,HighPS,OBJECTID",
             "returnGeometry": "false",
             "f": "json",
-        }
+        },
     )
-    payload = _json(f"{SOURCES['azgeo_naip2023'].service}/query?{query}")
     items = [f["attributes"] for f in payload.get("features", [])]
     native = [it for it in items if it.get("LowPS", 9) < 1.0]
     if not native:
@@ -253,7 +262,9 @@ def azgeo_catalog(aoi_meta: CropMeta) -> JsonDict:
     }
 
 
-def export_geotiff(source: Source, meta: CropMeta, native: JsonDict) -> tuple[bytes, JsonDict]:
+async def export_geotiff(
+    client: httpx.AsyncClient, source: Source, meta: CropMeta
+) -> tuple[bytes, JsonDict]:
     """Export a native-resolution GeoTIFF in EPSG:32612 and return (bytes, request info)."""
     west, south, east, north = _metric_bbox(meta)
     gsd = source.native_gsd_m
@@ -261,18 +272,18 @@ def export_geotiff(source: Source, meta: CropMeta, native: JsonDict) -> tuple[by
     height = max(2, int(round((north - south) / gsd)))
     params = {
         "bbox": f"{west},{south},{east},{north}",
-        "bboxSR": 32612,
-        "imageSR": 32612,
+        "bboxSR": "32612",
+        "imageSR": "32612",
         "size": f"{width},{height}",
         "format": "tiff",
         "pixelType": "U8",
         "interpolation": "RSP_Nearest",
         "f": "image",
     }
-    url = f"{source.service}/exportImage?{urllib.parse.urlencode(params)}"
-    raw, ctype = _http(url)
+    url = f"{source.service}/exportImage"
+    raw, ctype = await _http(client, url, params=params)
     request = {
-        "url": url,
+        "url": str(httpx.Request("GET", url, params=params).url),
         "requested_size_px": [width, height],
         "requested_gsd_m": gsd,
         "bbox_32612": [west, south, east, north],
@@ -356,19 +367,25 @@ def _display_png(native_path: Path, out_path: Path, max_side: int) -> JsonDict:
     }
 
 
-def fetch_aoi(aoi: str, source_key: str = "azgeo_naip2023", *, force: bool = False) -> JsonDict:
+async def fetch_aoi(
+    client: httpx.AsyncClient,
+    aoi: str,
+    source_key: str = "azgeo_naip2023",
+    *,
+    force: bool = False,
+) -> JsonDict:
     source = SOURCES[source_key]
     meta = load_crop(aoi)
     out = OUT_DIR / aoi
     meta_path = out / "meta.json"
-    if meta_path.exists() and not force:
+    if await asyncio.to_thread(meta_path.is_file) and not force:
         print(f"[skip] {aoi}: {meta_path} exists (use --force)")
-        return json.loads(meta_path.read_text(encoding="utf-8"))
+        return await _read_json(meta_path)
 
-    cat = azgeo_catalog(meta)
-    raw, request = export_geotiff(source, meta, cat)
+    cat = await azgeo_catalog(client, meta)
+    raw, request = await export_geotiff(client, source, meta)
     native_path = out / "native.tif"
-    native = _write_native(raw, native_path)
+    native = await asyncio.to_thread(_write_native, raw, native_path)
 
     native_bounds_4326 = transform_bounds(
         native["crs"], CRS_4326, *native["bounds"], densify_pts=21
@@ -387,8 +404,8 @@ def fetch_aoi(aoi: str, source_key: str = "azgeo_naip2023", *, force: bool = Fal
     )
 
     displays = [
-        _display_png(native_path, out / "display_2048.png", 2048),
-        _display_png(native_path, out / "display_1024.png", 1024),
+        await asyncio.to_thread(_display_png, native_path, out / "display_2048.png", 2048),
+        await asyncio.to_thread(_display_png, native_path, out / "display_1024.png", 1024),
     ]
 
     half_m = meta.get("half_m") or 0.0
@@ -431,8 +448,7 @@ def fetch_aoi(aoi: str, source_key: str = "azgeo_naip2023", *, force: bool = Fal
         "retrieved_at": _now(),
         "source_key": source_key,
     }
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "meta.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    await _write_json(meta_path, record)
 
     crop = {
         "center_lat": meta["center_lat"],
@@ -450,7 +466,7 @@ def fetch_aoi(aoi: str, source_key: str = "azgeo_naip2023", *, force: bool = Fal
         "display_1024": "display_1024.png",
         "resampled": resampled,
     }
-    (out / "crop.json").write_text(json.dumps(crop, indent=2) + "\n", encoding="utf-8")
+    await _write_json(out / "crop.json", crop)
     print(
         f"[fetch] {aoi}: {native['width']}x{native['height']} @ "
         f"{native['gsd_x_m']:.3f} m, {native['file_bytes'] / 1e6:.2f} MB, "
@@ -471,7 +487,7 @@ def _gray_from_native(path: Path) -> tuple[np.ndarray, Affine, str]:
     return gray, transform, str(crs)
 
 
-def _old_export_extent(aoi: str) -> JsonDict:
+async def _old_export_extent(client: httpx.AsyncClient, aoi: str) -> JsonDict:
     """Ask the legacy source what extent it actually rendered into the 1024 PNG.
 
     ``make_crops.py`` passes a lon/lat bbox whose degree sides differ (a 120 m
@@ -489,8 +505,8 @@ def _old_export_extent(aoi: str) -> JsonDict:
         "format": "png32",
         "f": "json",
     }
-    url = f"{SOURCES['usgs_naip'].service}/exportImage?{urllib.parse.urlencode(params)}"
-    payload = _json(url)
+    url = f"{SOURCES['usgs_naip'].service}/exportImage"
+    payload = await _json(client, url, params=params)
     ext = payload["extent"]
     return {
         "bbox": [ext["xmin"], ext["ymin"], ext["xmax"], ext["ymax"]],
@@ -499,14 +515,12 @@ def _old_export_extent(aoi: str) -> JsonDict:
     }
 
 
-def _current_raster(aoi: str) -> tuple[np.ndarray, Affine, str, JsonDict]:
-    meta = load_crop(aoi)
+def _current_raster(aoi: str, actual: JsonDict) -> tuple[np.ndarray, Affine, str]:
     im = Image.open(CROP_DIR / f"{aoi}.png").convert("L")
     arr = np.asarray(im, dtype=np.float32)
-    actual = _old_export_extent(aoi)
     west, south, east, north = actual["bbox"]
     transform = rasterio.transform.from_bounds(west, south, east, north, arr.shape[1], arr.shape[0])
-    return arr, transform, CRS_4326, actual
+    return arr, transform, CRS_4326
 
 
 def _reproject(
@@ -547,7 +561,7 @@ def _lap_var(arr: np.ndarray, border: float = 0.1) -> float:
     return float(np.nanvar(lap))
 
 
-def _oversample_probe(source: Source, meta: CropMeta) -> JsonDict:
+async def _oversample_probe(client: httpx.AsyncClient, source: Source, meta: CropMeta) -> JsonDict:
     """Measure whether 0.15 m / 0.075 m exports contain real detail or interpolation."""
     west, south, east, north = _metric_bbox(meta)
     span_w = east - west
@@ -557,15 +571,16 @@ def _oversample_probe(source: Source, meta: CropMeta) -> JsonDict:
         size = (max(8, int(round(span_w / gsd))), max(8, int(round(span_h / gsd))))
         params = {
             "bbox": f"{west},{south},{east},{north}",
-            "bboxSR": 32612,
-            "imageSR": 32612,
+            "bboxSR": "32612",
+            "imageSR": "32612",
             "size": f"{size[0]},{size[1]}",
             "format": "png32",
             "f": "image",
         }
-        url = f"{source.service}/exportImage?{urllib.parse.urlencode(params)}"
         try:
-            raw, _ = _http(url, timeout=180)
+            raw, _ = await _http(
+                client, f"{source.service}/exportImage", params=params, read_timeout=180.0
+            )
             im = Image.open(io.BytesIO(raw)).convert("RGB")
             arr = np.asarray(im.convert("L"))
             unique = len(np.unique(arr)) / arr.size
@@ -580,14 +595,32 @@ def _oversample_probe(source: Source, meta: CropMeta) -> JsonDict:
     return out
 
 
-def compare_aoi(aoi: str) -> JsonDict:
+async def compare_aoi(client: httpx.AsyncClient, aoi: str) -> JsonDict:
     out = OUT_DIR / aoi
     meta_path = out / "meta.json"
-    if not meta_path.exists():
+    if not await asyncio.to_thread(meta_path.is_file):
         raise SystemExit(f"fetch {aoi} first ({meta_path} missing)")
-    rec = json.loads(meta_path.read_text(encoding="utf-8"))
+    rec = await _read_json(meta_path)
+    probe = await _oversample_probe(client, SOURCES["azgeo_naip2023"], load_crop(aoi))
+    actual = await _old_export_extent(client, aoi)
+    result = await asyncio.to_thread(_compare_aoi_sync, aoi, rec, probe, actual)
+    comp_path = AUDIT_DIR / "comparison.json"
+    existing: JsonDict = (
+        await _read_json(comp_path) if await asyncio.to_thread(comp_path.is_file) else {}
+    )
+    existing[aoi] = result
+    await _write_json(comp_path, existing)
+    print(
+        f"[compare] {aoi}: corr@0.3={result['corr_common_0p3']:.4f} lap0.6 cur/naip="
+        f"{result['lap_var_common_0p6_current']:.1f}/{result['lap_var_common_0p6_native']:.1f}"
+    )
+    return result
+
+
+def _compare_aoi_sync(aoi: str, rec: JsonDict, probe: JsonDict, old_extent: JsonDict) -> JsonDict:
+    out = OUT_DIR / aoi
     native, ntransform, ncrs = _gray_from_native(out / "native.tif")
-    current, ctransform, ccrs, old_extent = _current_raster(aoi)
+    current, ctransform, ccrs = _current_raster(aoi, old_extent)
     h, w = native.shape
     n_30 = _reproject(current, ctransform, ccrs, (h, w), ntransform)
 
@@ -612,8 +645,7 @@ def compare_aoi(aoi: str) -> JsonDict:
     valid = np.isfinite(native) & np.isfinite(n_30)
     corr = float(np.corrcoef(native[valid], n_30[valid])[0, 1]) if valid.any() else float("nan")
 
-    probe = _oversample_probe(SOURCES["azgeo_naip2023"], load_crop(aoi))
-    result = {
+    return {
         "aoi": aoi,
         "acquisition_date": rec["acquisition_date"],
         "image_id": rec["image_id"],
@@ -658,16 +690,6 @@ def compare_aoi(aoi: str) -> JsonDict:
             "JSON bounds with square metric pixels; it adds no new ground detail."
         ),
     }
-    comp_path = AUDIT_DIR / "comparison.json"
-    comp_path.parent.mkdir(parents=True, exist_ok=True)
-    existing = json.loads(comp_path.read_text(encoding="utf-8")) if comp_path.exists() else {}
-    existing[aoi] = result
-    comp_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
-    print(
-        f"[compare] {aoi}: corr@0.3={corr:.4f} lap0.6 cur/naip="
-        f"{result['lap_var_common_0p6_current']:.1f}/{result['lap_var_common_0p6_native']:.1f}"
-    )
-    return result
 
 
 # --------------------------------------------------------------------------- #
@@ -764,12 +786,12 @@ PROBES = (
 )
 
 
-def _probe_service(probe: Probe, aoi: str) -> JsonDict:
+async def _probe_service(client: httpx.AsyncClient, probe: Probe, aoi: str) -> JsonDict:
     meta = load_crop(aoi)
     row: JsonDict = {"probe": probe.key, "aoi": aoi, "url": probe.url, "kind": probe.kind}
     try:
         if probe.kind in {"image_server", "public_6inch", "public_6cm_local"}:
-            info = _json(f"{probe.url}?f=json")
+            info = await _json(client, f"{probe.url}?f=json")
             row["http"] = 200
             row["native_gsd_m"] = info.get("pixelSizeX")
             row["bands"] = info.get("bandCount")
@@ -777,7 +799,7 @@ def _probe_service(probe: Probe, aoi: str) -> JsonDict:
             row["capabilities"] = info.get("capabilities")
             row["extent"] = info.get("extent")
         elif probe.kind == "map_server":
-            info = _json(f"{probe.url}?f=json")
+            info = await _json(client, f"{probe.url}?f=json")
             row["http"] = 200
             lods = (info.get("tileInfo") or {}).get("lods") or []
             row["max_cache_res_m"] = min((l["resolution"] for l in lods), default=None)
@@ -792,13 +814,13 @@ def _probe_service(probe: Probe, aoi: str) -> JsonDict:
             size = (512, 512)
             params = {
                 "bbox": f"{west},{south},{east},{north}",
-                "bboxSR": 4326,
-                "imageSR": 4326,
+                "bboxSR": "4326",
+                "imageSR": "4326",
                 "size": f"{size[0]},{size[1]}",
                 "format": "png32",
                 "f": "image",
             }
-            raw, _ = _http(f"{probe.url}/export?{urllib.parse.urlencode(params)}", timeout=120)
+            raw, _ = await _http(client, f"{probe.url}/export", params=params, read_timeout=120.0)
             im = Image.open(io.BytesIO(raw)).convert("RGB")
             arr = np.asarray(im.convert("L"))
             fine = bool((arr < 250).mean() > 0.05 and arr.std() > 2)
@@ -809,44 +831,51 @@ def _probe_service(probe: Probe, aoi: str) -> JsonDict:
             # a low-LOD tile exists here, i.e. no better than ~0.3 m.
             cparams = dict(params)
             cparams["size"] = "64,64"
-            rawc, _ = _http(f"{probe.url}/export?{urllib.parse.urlencode(cparams)}", timeout=120)
+            rawc, _ = await _http(client, f"{probe.url}/export", params=cparams, read_timeout=120.0)
             ac = np.asarray(Image.open(io.BytesIO(rawc)).convert("L"))
             row["covered_coarse"] = bool((ac < 250).mean() > 0.05 and ac.std() > 2)
             # oversampled request -> interpolation signature
             params["size"] = f"{size[0] * 4},{size[1] * 4}"
-            raw4, _ = _http(f"{probe.url}/export?{urllib.parse.urlencode(params)}", timeout=180)
+            raw4, _ = await _http(client, f"{probe.url}/export", params=params, read_timeout=180.0)
             a4 = np.asarray(Image.open(io.BytesIO(raw4)).convert("L"))
             row["unique_fraction_at_4x"] = round(len(np.unique(a4)) / a4.size, 8)
         elif probe.kind == "token":
-            info = _json(f"{probe.url}?f=json")
+            info = await _json(client, f"{probe.url}?f=json")
             row["http"] = 200
             row["error"] = info.get("error", {}).get("message", "")
             row["http_status_detail"] = 200
         elif probe.kind == "blocked":
             try:
-                _http(probe.url, timeout=45)
+                await _http(client, probe.url, read_timeout=45.0)
                 row["http"] = 200
-            except urllib.error.HTTPError as exc:
-                row["http"] = exc.code
-                row["error"] = "Cloudflare challenge" if exc.code == 403 else exc.reason
+            except httpx.HTTPStatusError as exc:
+                row["http"] = exc.response.status_code
+                row["error"] = (
+                    "Cloudflare challenge"
+                    if exc.response.status_code == 403
+                    else exc.response.reason_phrase
+                )
         elif probe.kind == "hub_no_imagery":
             row["http"] = 200
-            payload = _json(
+            payload = await _json(
+                client,
                 "https://pinal-county-gis-open-data-portal-pinal.hub.arcgis.com/"
-                "api/search/v1/collections/dataset/items?q=ortho&limit=10"
+                "api/search/v1/collections/dataset/items",
+                params={"q": "ortho", "limit": "10"},
             )
             row["matched"] = payload.get("numberMatched")
         elif probe.kind == "no_products":
             west, south, east, north = _extent_4326(meta)
-            q = urllib.parse.urlencode(
-                {
+            payload = await _json(
+                client,
+                "https://tnmaccess.nationalmap.gov/api/v1/products",
+                params={
                     "bbox": f"{west},{south},{east},{north}",
                     "datasets": "Orthoimagery",
                     "max": "40",
                     "outputFormat": "JSON",
-                }
+                },
             )
-            payload = _json(f"https://tnmaccess.nationalmap.gov/api/v1/products?{q}")
             row["http"] = 200
             row["matched"] = payload.get("total")
         elif probe.kind == "rejected":
@@ -854,28 +883,32 @@ def _probe_service(probe: Probe, aoi: str) -> JsonDict:
             row["decision"] = "rejected"
         else:
             row["error"] = "unknown probe kind"
-    except urllib.error.HTTPError as exc:
-        row["http"] = exc.code
-        row["error"] = str(exc.reason)
+    except httpx.HTTPStatusError as exc:
+        row["http"] = exc.response.status_code
+        row["error"] = exc.response.reason_phrase
     except Exception as exc:  # ruff: ignore[blind-except]
         row["error"] = f"{type(exc).__name__}: {exc}"
     return row
 
 
-def audit_sources(aois: tuple[str, ...]) -> None:
-    AUDIT_DIR.mkdir(parents=True, exist_ok=True)
-    rows = []
-    for probe in PROBES:
+async def audit_sources(client: httpx.AsyncClient, aois: tuple[str, ...]) -> None:
+    await asyncio.to_thread(AUDIT_DIR.mkdir, parents=True, exist_ok=True)
+    pairs = [
+        (probe, aoi)
+        for probe in PROBES
         for aoi in (
             aois if probe.key in {"maricopa_2023", "maricopa_2024", "maricopa_2025"} else (aois[0],)
-        ):
-            rows.append(_probe_service(probe, aoi))
-    (AUDIT_DIR / "source_probe.json").write_text(
-        json.dumps(rows, indent=2) + "\n", encoding="utf-8"
+        )
+    ]
+    rows = await gather_limited(
+        pairs, lambda pair: _probe_service(client, pair[0], pair[1]), limit=8
     )
+    await _write_json(AUDIT_DIR / "source_probe.json", rows)
     comp_path = AUDIT_DIR / "comparison.json"
-    comp = json.loads(comp_path.read_text(encoding="utf-8")) if comp_path.exists() else {}
-    _write_report(rows, comp)
+    comp: JsonDict = (
+        await _read_json(comp_path) if await asyncio.to_thread(comp_path.is_file) else {}
+    )
+    await asyncio.to_thread(_write_report, rows, comp)
     print(f"[audit] wrote {AUDIT_DIR / 'REPORT.md'}")
 
 
@@ -1174,7 +1207,7 @@ def _disk_guard() -> None:
         )
 
 
-def main() -> int:
+async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("fetch", "compare", "audit", "all"))
     parser.add_argument("--aoi", action="append", help="AOI name (repeatable)")
@@ -1190,21 +1223,28 @@ def main() -> int:
     args = parser.parse_args()
     aois = _selected(args)
 
-    if args.command in {"fetch", "all"}:
-        _disk_guard()
-        for aoi in aois:
-            fetch_aoi(aoi, args.source, force=args.force)
-        _disk_guard()
-    if args.command in {"compare", "all"}:
-        for aoi in aois:
-            if (OUT_DIR / aoi / "meta.json").exists():
-                compare_aoi(aoi)
-            else:
-                print(f"[compare] skip {aoi}: not fetched")
-    if args.command in {"audit", "all"}:
-        audit_sources(aois)
+    async with make_client(headers={"User-Agent": USER_AGENT}) as client:
+        if args.command in {"fetch", "all"}:
+            await asyncio.to_thread(_disk_guard)
+            await gather_limited(
+                aois,
+                lambda aoi: fetch_aoi(client, aoi, args.source, force=args.force),
+                limit=4,
+            )
+            await asyncio.to_thread(_disk_guard)
+        if args.command in {"compare", "all"}:
+
+            async def compare_if_present(aoi: str) -> None:
+                if await asyncio.to_thread((OUT_DIR / aoi / "meta.json").is_file):
+                    await compare_aoi(client, aoi)
+                else:
+                    print(f"[compare] skip {aoi}: not fetched")
+
+            await gather_limited(aois, compare_if_present, limit=1)
+        if args.command in {"audit", "all"}:
+            await audit_sources(client, aois)
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(asyncio.run(main()))

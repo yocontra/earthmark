@@ -155,16 +155,13 @@ def _ireland_points(labels_path: Path) -> list[dict[str, Any]]:
     return points
 
 
-def _scan_points(points: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    async def run() -> list[dict[str, Any]]:
-        semaphore = asyncio.Semaphore(32)
-        async with httpx.AsyncClient() as client:
-            results = await asyncio.gather(
-                *[_identify_one(client, semaphore, point) for point in points]
-            )
-        return [point for point in results if point is not None]
-
-    return asyncio.run(run())
+async def _scan_points(points: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    semaphore = asyncio.Semaphore(32)
+    async with httpx.AsyncClient() as client:
+        results = await asyncio.gather(
+            *[_identify_one(client, semaphore, point) for point in points]
+        )
+    return [point for point in results if point is not None]
 
 
 def _group_ireland(points: list[dict[str, Any]]) -> dict[tuple[int, int], list[dict[str, Any]]]:
@@ -181,11 +178,11 @@ def _tile_bbox(key: tuple[int, int]) -> tuple[float, float, float, float]:
     return (west, south, west + IRELAND_TILE_M, south + IRELAND_TILE_M)
 
 
-def _fetch_ireland_tile(
-    client: httpx.Client,
+async def _fetch_ireland_tile(
+    client: httpx.AsyncClient,
     bbox: tuple[float, float, float, float],
 ) -> tuple[np.ndarray, float]:
-    response = client.get(
+    response = await client.get(
         IRELAND_EXPORT,
         params={
             "bbox": ",".join(str(value) for value in bbox),
@@ -226,7 +223,7 @@ def _ireland_mask(
     )
 
 
-def build_ireland_tiles(
+async def build_ireland_tiles(
     *,
     root: Path,
     labels_path: Path,
@@ -234,27 +231,27 @@ def build_ireland_tiles(
     select: int = IRELAND_SELECT,
 ) -> dict[str, Any]:
     """Fetch public 1 m GSI DTM around valid SMR points and write weak tiles."""
-    if not labels_path.is_file():
+    if not await asyncio.to_thread(labels_path.is_file):
         msg = f"Ireland SMR labels missing: {labels_path}"
         raise FileNotFoundError(msg)
     points = _ireland_points(labels_path)
     if not points:
         msg = "no SMR points with ITM coordinates in the service extent"
         raise ValueError(msg)
-    valid = _scan_points(points)
+    valid = await _scan_points(points)
     if len(valid) < MIN_TILES:
         msg = f"only {len(valid)} SMR points have GSI LiDAR coverage"
         raise RuntimeError(msg)
     groups = _group_ireland(valid)
     ordered = sorted(groups.items(), key=lambda item: (-len(item[1]), item[0]))
-    out_dir.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(out_dir.mkdir, parents=True, exist_ok=True)
     written: list[dict[str, Any]] = []
-    with httpx.Client() as client:
+    async with httpx.AsyncClient() as client:
         for key, group in ordered:
             if len(written) >= select:
                 break
             bbox = _tile_bbox(key)
-            data, resolution = _fetch_ireland_tile(client, bbox)
+            data, resolution = await _fetch_ireland_tile(client, bbox)
             valid_fraction = float((data > 0).mean())
             if valid_fraction < MIN_VALID_FRACTION:
                 continue
@@ -270,7 +267,12 @@ def build_ireland_tiles(
             index = len(written)
             tile_id = f"ie_{index:02d}"
             out = out_dir / f"{tile_id}.npz"
-            np.savez_compressed(out, views=views.astype(np.float32), mask=mask.astype(np.float32))
+            await asyncio.to_thread(
+                np.savez_compressed,
+                out,
+                views=views.astype(np.float32),
+                mask=mask.astype(np.float32),
+            )
             written.append(
                 {
                     "tile_id": tile_id,
@@ -284,7 +286,8 @@ def build_ireland_tiles(
             )
     if len(written) < MIN_TILES:
         unresolved = root / "data" / "frontier" / "raw" / "ireland" / "unresolved_sources.json"
-        unresolved.write_text(
+        await asyncio.to_thread(
+            unresolved.write_text,
             json.dumps(
                 {
                     "ireland": f"only {len(written)} valid 1 m LiDAR tiles",
@@ -309,7 +312,8 @@ def build_ireland_tiles(
         "holdout": [row["tile_id"] for row in written[-holdout_count:]],
         "note": "GSI 1 m DTM plus buffered SMR points; weak public labels only.",
     }
-    (out_dir.parent / "split.json").write_text(
+    await asyncio.to_thread(
+        (out_dir.parent / "split.json").write_text,
         json.dumps(split, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )

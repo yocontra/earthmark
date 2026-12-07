@@ -9,17 +9,22 @@ each NAIP annotation crop.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import io
 import json
 import math
-import urllib.parse
-import urllib.request
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import rasterio
 from PIL import Image
 from scipy import ndimage
+
+from earthmark.net import gather_limited, get_bytes, make_client
+
+if TYPE_CHECKING:
+    import httpx
 
 SERVICE = (
     "https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage"
@@ -30,23 +35,7 @@ LRM_CLIP_M = 0.6
 PERCENTILES = (2.0, 98.0)
 
 
-def _dem(meta: dict[str, object], size: int) -> tuple[np.ndarray, str]:
-    bbox = f"{meta['west']},{meta['south']},{meta['east']},{meta['north']}"
-    query = urllib.parse.urlencode(
-        {
-            "bbox": bbox,
-            "bboxSR": "4326",
-            "imageSR": "26912",
-            "size": f"{size},{size}",
-            "format": "tiff",
-            "pixelType": "F32",
-            "f": "image",
-        }
-    )
-    request = urllib.request.Request(  # ruff: ignore[suspicious-url-open-usage]
-        f"{SERVICE}?{query}", headers={"User-Agent": USER_AGENT}
-    )
-    data = urllib.request.urlopen(request, timeout=180).read()  # ruff: ignore[suspicious-url-open-usage]
+def _decode_dem(data: bytes) -> tuple[np.ndarray, str]:
     with rasterio.open(io.BytesIO(data)) as ds:
         array = ds.read(1).astype(np.float32)
         crs = ds.crs.to_string() if ds.crs is not None else ""
@@ -56,15 +45,31 @@ def _dem(meta: dict[str, object], size: int) -> tuple[np.ndarray, str]:
     return array, crs
 
 
-def _meters_per_pixel(meta: dict[str, object], size: int) -> float:
+async def _dem(
+    client: httpx.AsyncClient, meta: dict[str, Any], size: int
+) -> tuple[np.ndarray, str]:
+    bbox = f"{meta['west']},{meta['south']},{meta['east']},{meta['north']}"
+    params = {
+        "bbox": bbox,
+        "bboxSR": "4326",
+        "imageSR": "26912",
+        "size": f"{size},{size}",
+        "format": "tiff",
+        "pixelType": "F32",
+        "f": "image",
+    }
+    data, _ = await get_bytes(client, SERVICE, params=params, retries=3, read_timeout=180.0)
+    return await asyncio.to_thread(_decode_dem, data)
+
+
+def _meters_per_pixel(meta: dict[str, Any], size: int) -> float:
     west, south, east, north = (float(str(meta[key])) for key in ("west", "south", "east", "north"))
     mid_lat = math.radians((south + north) / 2.0)
     width_m = (east - west) * 111_320.0 * math.cos(mid_lat)
     return width_m / size
 
 
-def render(meta: dict[str, object], size: int, out: Path) -> None:
-    dem, crs = _dem(meta, size)
+def _render(dem: np.ndarray, crs: str, meta: dict[str, Any], size: int, out: Path) -> None:
     filled = np.where(np.isfinite(dem), dem, np.nanmedian(dem))
     mpp = _meters_per_pixel(meta, size)
     sigma_px = LRM_SIGMA_M / mpp
@@ -74,7 +79,7 @@ def render(meta: dict[str, object], size: int, out: Path) -> None:
     Image.fromarray((normalized * 255).astype(np.uint8)).resize(
         (1024, 1024), Image.Resampling.BILINEAR
     ).save(out)
-    (out.with_suffix(".json")).write_text(
+    out.with_suffix(".json").write_text(
         json.dumps(
             {
                 **meta,
@@ -90,25 +95,39 @@ def render(meta: dict[str, object], size: int, out: Path) -> None:
     )
 
 
-def main() -> int:
+async def render(client: httpx.AsyncClient, meta: dict[str, Any], size: int, out: Path) -> None:
+    dem, crs = await _dem(client, meta, size)
+    await asyncio.to_thread(_render, dem, crs, meta, size, out)
+
+
+async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--crops", type=Path, default=Path("data_hires/annotation_crops"))
     parser.add_argument("--out", type=Path, default=Path("data_hires/lidar_crops"))
     parser.add_argument("--size", type=int, default=1024)
     args = parser.parse_args()
-    args.out.mkdir(parents=True, exist_ok=True)
-    for meta_path in sorted(args.crops.glob("*.json")):
-        out = args.out / f"{meta_path.stem}.png"
-        if out.exists():
-            continue
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        try:
-            render(meta, args.size, out)
-            print(f"ok {out.name}", flush=True)
-        except Exception as exc:  # ruff: ignore[blind-except] - batch continues on bad tiles
-            print(f"fail {meta_path.stem}: {exc}", flush=True)
+    await asyncio.to_thread(args.out.mkdir, parents=True, exist_ok=True)
+    meta_paths = sorted(args.crops.glob("*.json"))
+
+    async with make_client(headers={"User-Agent": USER_AGENT}) as client:
+
+        async def build(meta_path: Path) -> str | None:
+            out = args.out / f"{meta_path.stem}.png"
+            if await asyncio.to_thread(out.exists):
+                return None
+            text = await asyncio.to_thread(meta_path.read_text, encoding="utf-8")
+            meta = json.loads(text)
+            try:
+                await render(client, meta, args.size, out)
+            except Exception as exc:  # ruff: ignore[blind-except] - batch continues on bad tiles
+                return f"fail {meta_path.stem}: {exc}"
+            return f"ok {out.name}"
+
+        for message in await gather_limited(meta_paths, build, limit=4):
+            if message is not None:
+                print(message, flush=True)
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(asyncio.run(main()))

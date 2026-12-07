@@ -7,14 +7,19 @@ and rewrites human labels into the new frame. Existing files are backed up.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 from shapely.geometry import MultiPoint, Point
+
+from earthmark.net import gather_limited, make_client
+
+if TYPE_CHECKING:
+    import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -98,11 +103,11 @@ def _remap(points: list[list[float]], old: CropMeta, new: CropMeta) -> list[list
     return out
 
 
-def recenter_one(meta_path: Path) -> str | None:
+async def recenter_one(client: httpx.AsyncClient, meta_path: Path) -> str | None:
     crop_name = meta_path.stem
-    if (RECENTERED / f"{crop_name}.json").exists():
+    if await asyncio.to_thread((RECENTERED / f"{crop_name}.json").is_file):
         return None
-    old = json.loads(meta_path.read_text(encoding="utf-8"))
+    old = json.loads(await asyncio.to_thread(meta_path.read_text, encoding="utf-8"))
     points = _ai_points(crop_name, old)
     if len(points) < MIN_POINTS:
         return None
@@ -114,20 +119,18 @@ def recenter_one(meta_path: Path) -> str | None:
     new_lon = old_lon * (1 - BLEND) + centroid.x * BLEND
     half = float(old["half_m"])
     size = int(old["size"][0])
-    crop(new_lat, new_lon, half_m=half, size=size, out=CROPS / f"{crop_name}.png")
-    render(
-        json.loads((CROPS / f"{crop_name}.json").read_text()),
-        size,
-        LIDAR / f"{crop_name}.png",
+    await crop(client, new_lat, new_lon, half_m=half, size=size, out=CROPS / f"{crop_name}.png")
+    new = json.loads(
+        await asyncio.to_thread((CROPS / f"{crop_name}.json").read_text, encoding="utf-8")
     )
-    new = json.loads((CROPS / f"{crop_name}.json").read_text())
+    await render(client, new, size, LIDAR / f"{crop_name}.png")
     ai_polys = []
     for directory in AI_DIRS:
         base = directory / crop_name
         for path in (base / "structures.geojson", base / "proposal.json"):
-            if not path.exists():
+            if not await asyncio.to_thread(path.is_file):
                 continue
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload = json.loads(await asyncio.to_thread(path.read_text, encoding="utf-8"))
             for feature in payload.get("features", []):
                 geom = feature.get("geometry")
                 if not isinstance(geom, dict):
@@ -139,35 +142,44 @@ def recenter_one(meta_path: Path) -> str | None:
                 elif geom.get("type") == "MultiPolygon" and coords:
                     polygons = [poly[0] for poly in coords if poly]
                 ai_polys.extend({"points": _remap(ring, old, new)} for ring in polygons)
-    (RECENTERED / f"{crop_name}.json").write_text(
-        json.dumps({"polygons": ai_polys}, indent=2) + "\n", encoding="utf-8"
+    await asyncio.to_thread(
+        (RECENTERED / f"{crop_name}.json").write_text,
+        json.dumps({"polygons": ai_polys}, indent=2) + "\n",
+        encoding="utf-8",
     )
     human_path = HUMAN / f"{crop_name}.json"
-    if human_path.exists():
-        human = json.loads(human_path.read_text(encoding="utf-8"))
+    if await asyncio.to_thread(human_path.is_file):
+        human = json.loads(await asyncio.to_thread(human_path.read_text, encoding="utf-8"))
         if human.get("polygons"):
             human["polygons"] = [
                 _remap(poly, old, new) for poly in human["polygons"] if len(poly) >= MIN_POINTS
             ]
-            human_path.write_text(json.dumps(human, indent=2) + "\n", encoding="utf-8")
+            await asyncio.to_thread(
+                human_path.write_text, json.dumps(human, indent=2) + "\n", encoding="utf-8"
+            )
     return crop_name
 
 
-def main() -> int:
-    if not BACKUP.exists():
-        BACKUP.mkdir(parents=True)
-        shutil.copytree(CROPS, BACKUP / "annotation_crops")
-        shutil.copytree(LIDAR, BACKUP / "lidar_crops")
-        if HUMAN.exists():
-            shutil.copytree(HUMAN, BACKUP / "human_labels")
-    RECENTERED.mkdir(parents=True, exist_ok=True)
-    paths = sorted(CROPS.glob("*.json"))
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        for name in pool.map(recenter_one, paths):
-            if name is not None:
-                print(f"recentered {name}", flush=True)
+def _crop_paths() -> list[Path]:
+    return sorted(CROPS.glob("*.json"))
+
+
+async def main() -> int:
+    if not await asyncio.to_thread(BACKUP.exists):
+        await asyncio.to_thread(BACKUP.mkdir, parents=True)
+        await asyncio.to_thread(shutil.copytree, CROPS, BACKUP / "annotation_crops")
+        await asyncio.to_thread(shutil.copytree, LIDAR, BACKUP / "lidar_crops")
+        if await asyncio.to_thread(HUMAN.exists):
+            await asyncio.to_thread(shutil.copytree, HUMAN, BACKUP / "human_labels")
+    await asyncio.to_thread(RECENTERED.mkdir, parents=True, exist_ok=True)
+    paths = await asyncio.to_thread(_crop_paths)
+    async with make_client() as client:
+        names = await gather_limited(paths, lambda path: recenter_one(client, path), limit=4)
+    for name in names:
+        if name is not None:
+            print(f"recentered {name}", flush=True)
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(asyncio.run(main()))

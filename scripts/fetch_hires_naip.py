@@ -21,25 +21,25 @@ All deliverables land in ``data_hires/sat_hi/naip/<aoi>/``.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hashlib
 import io
 import json
 import math
 import sys
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
+import httpx
 import numpy as np
 import rasterio
 from PIL import Image
 from rasterio.transform import from_bounds
 from rasterio.warp import transform_bounds
+
+from earthmark.net import gather_limited, make_client
 
 USER_AGENT = "earthmark/0.1 (+https://github.com/yocontra/earthmark)"
 
@@ -109,26 +109,39 @@ def _log(msg: str) -> None:
     print(msg, flush=True)
 
 
-def _http(url: str, timeout: int = 240) -> tuple[int, bytes]:
-    request = urllib.request.Request(  # ruff: ignore[suspicious-url-open-usage] - fixed https host
-        url, headers={"User-Agent": USER_AGENT}
-    )
+async def _http(
+    client: httpx.AsyncClient,
+    url: str,
+    read_timeout: float = 240.0,
+    *,
+    params: dict[str, Any] | None = None,
+) -> tuple[int, bytes]:
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as resp:  # ruff: ignore[suspicious-url-open-usage]
-            return int(resp.status), bytes(resp.read())
-    except urllib.error.HTTPError as exc:  # pragma: no cover - network path
-        return exc.code, exc.read()
-    except Exception as exc:  # connection reset etc.
+        response = await client.get(url, params=params, timeout=read_timeout)
+    except httpx.HTTPError as exc:  # connection reset etc.
         msg = f"HTTP failure for {url}: {exc}"
         raise RuntimeError(msg) from exc
+    return response.status_code, response.content
 
 
-def _get_json(url: str) -> tuple[int, dict[str, Any]]:
-    status, body = _http(url, timeout=120)
+async def _http_json(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    read_timeout: float = 240.0,
+) -> tuple[int, dict[str, Any]]:
     try:
-        return status, json.loads(body)
-    except json.JSONDecodeError:
-        return status, {"raw": body[:500].decode("utf-8", "replace")}
+        response = await client.get(url, params=params, timeout=read_timeout)
+    except httpx.HTTPError as exc:
+        msg = f"HTTP failure for {url}: {exc}"
+        raise RuntimeError(msg) from exc
+    try:
+        payload = response.json()
+    except ValueError:
+        text = response.content[:500].decode("utf-8", "replace")
+        return response.status_code, {"raw": text}
+    return response.status_code, payload if isinstance(payload, dict) else {"raw": payload}
 
 
 def load_crop(name: str) -> Crop:
@@ -145,7 +158,9 @@ def load_crop(name: str) -> Crop:
     )
 
 
-def catalog_item(service: str, crop: Crop) -> tuple[int, dict[str, Any]]:
+async def catalog_item(
+    client: httpx.AsyncClient, service: str, crop: Crop
+) -> tuple[int, dict[str, Any]]:
     """Primary (non-overview) catalogue item covering the AOI centre."""
     params = {
         "where": "Category=1",
@@ -161,7 +176,7 @@ def catalog_item(service: str, crop: Crop) -> tuple[int, dict[str, Any]]:
         "returnGeometry": "false",
         "f": "json",
     }
-    status, data = _get_json(f"{SERVICES[service]}/query?" + urllib.parse.urlencode(params))
+    status, data = await _http_json(client, f"{SERVICES[service]}/query", params=params)
     features = data.get("features", [])
     if not features:
         return status, {}
@@ -181,7 +196,8 @@ def _size_for(crop: Crop, gsd: float) -> tuple[int, int]:
     return max(1, round(crop.width_m / gsd)), max(1, round(crop.height_m / gsd))
 
 
-def export_image(
+async def export_image(
+    client: httpx.AsyncClient,
     service: str,
     crop: Crop,
     size: tuple[int, int],
@@ -201,13 +217,13 @@ def export_image(
         "adjustAspectRatio": "false",
         "f": "image",
     }
-    url = f"{SERVICES[service]}/exportImage?" + urllib.parse.urlencode(params)
+    url = f"{SERVICES[service]}/exportImage"
     last_status = 0
     body = b""
     for attempt, backoff in enumerate((0, 2, 4, 8, 16), start=1):
         if backoff:
-            time.sleep(backoff)
-        last_status, body = _http(url)
+            await asyncio.sleep(backoff)
+        last_status, body = await _http(client, url, params=params)
         if last_status == HTTP_OK and body[:1] not in {b"<", b"{"}:
             break
         _log(f"  export retry {attempt} for {crop.name}: HTTP {last_status}")
@@ -221,7 +237,9 @@ def export_image(
     return status, body
 
 
-def legacy_extent(service: str, crop: Crop, size: tuple[int, int]) -> tuple[int, dict[str, Any]]:
+async def legacy_extent(
+    client: httpx.AsyncClient, service: str, crop: Crop, size: tuple[int, int]
+) -> tuple[int, dict[str, Any]]:
     """Extent the server used for make_crops-style requests (aspect adjusted)."""
     params = {
         "bbox": f"{crop.west},{crop.south},{crop.east},{crop.north}",
@@ -231,10 +249,14 @@ def legacy_extent(service: str, crop: Crop, size: tuple[int, int]) -> tuple[int,
         "format": "png32",
         "f": "json",
     }
-    return _get_json(f"{SERVICES[service]}/exportImage?" + urllib.parse.urlencode(params))
+    return await _http_json(
+        client, f"{SERVICES[service]}/exportImage", params=params, read_timeout=120.0
+    )
 
 
-def exact_extent(service: str, crop: Crop, size: tuple[int, int]) -> tuple[int, dict[str, Any]]:
+async def exact_extent(
+    client: httpx.AsyncClient, service: str, crop: Crop, size: tuple[int, int]
+) -> tuple[int, dict[str, Any]]:
     """Extent the server reports for the exact-extent request shape (no image)."""
     params = {
         "bbox": f"{crop.west},{crop.south},{crop.east},{crop.north}",
@@ -247,7 +269,9 @@ def exact_extent(service: str, crop: Crop, size: tuple[int, int]) -> tuple[int, 
         "adjustAspectRatio": "false",
         "f": "json",
     }
-    return _get_json(f"{SERVICES[service]}/exportImage?" + urllib.parse.urlencode(params))
+    return await _http_json(
+        client, f"{SERVICES[service]}/exportImage", params=params, read_timeout=120.0
+    )
 
 
 def write_geotiff(
@@ -348,8 +372,37 @@ def spectral_cutoff(rgb: np.ndarray, px_m: float) -> dict[str, Any]:
     }
 
 
-def ab_against_current(
-    service: str, crop: Crop, native_rgb: np.ndarray, native_px_m: float
+def _image_size(path: Path) -> tuple[int, int] | None:
+    if not path.exists():
+        return None
+    with Image.open(path) as im:
+        return im.size
+
+
+async def ab_against_current(
+    client: httpx.AsyncClient,
+    service: str,
+    crop: Crop,
+    native_rgb: np.ndarray,
+    native_px_m: float,
+) -> dict[str, Any]:
+    size = await asyncio.to_thread(_image_size, CROP_ROOT / f"{crop.name}.png")
+    if size is None:
+        return await asyncio.to_thread(
+            _ab_against_current_sync, crop, native_rgb, native_px_m, 0, {}
+        )
+    status, meta_req = await legacy_extent(client, service, crop, size)
+    return await asyncio.to_thread(
+        _ab_against_current_sync, crop, native_rgb, native_px_m, status, meta_req
+    )
+
+
+def _ab_against_current_sync(
+    crop: Crop,
+    native_rgb: np.ndarray,
+    native_px_m: float,
+    status: int,
+    meta_req: dict[str, Any],
 ) -> dict[str, Any]:
     current_path = CROP_ROOT / f"{crop.name}.png"
     meta_path = CROP_ROOT / f"{crop.name}.json"
@@ -383,7 +436,6 @@ def ab_against_current(
     # The current crops were fetched without adjustAspectRatio=false, so the
     # server expanded the extent (square degrees). Ask the service what extent
     # it actually used, then map a fixed 60 m ground window into that image.
-    status, meta_req = legacy_extent(service, crop, (cw, ch))
     if status == HTTP_OK and "extent" in meta_req:
         ext = meta_req["extent"]
         span_x_m = (
@@ -419,14 +471,16 @@ def ab_against_current(
     return out
 
 
-def probe_scales(service: str, crop: Crop, native_rgb: np.ndarray) -> dict[str, Any]:
+async def probe_scales(
+    client: httpx.AsyncClient, service: str, crop: Crop, native_rgb: np.ndarray
+) -> dict[str, Any]:
     """Export at 0.6 m and 0.15 m over the exact extent to test native detail."""
     out: dict[str, Any] = {}
     native_size = (native_rgb.shape[1], native_rgb.shape[0])
     for label, probe_gsd in (("coarse_0.6m", 0.6), ("fine_0.15m", 0.15)):
         try:
             size = _size_for(crop, probe_gsd)
-            status, body = export_image(service, crop, size)
+            status, body = await export_image(client, service, crop, size)
             with rasterio.open(io.BytesIO(body)) as src:
                 arr = src.read()
             rgb = np.moveaxis(arr[:3], 0, -1)
@@ -449,15 +503,18 @@ def probe_scales(service: str, crop: Crop, native_rgb: np.ndarray) -> dict[str, 
     return out
 
 
-def process(name: str, service: str, *, probes: bool, force: bool) -> dict[str, Any]:
+async def process(
+    client: httpx.AsyncClient, name: str, service: str, *, probes: bool, force: bool
+) -> dict[str, Any]:
     crop = load_crop(name)
     out_dir = OUT_ROOT / name
     meta_path = out_dir / "meta.json"
-    if meta_path.exists() and not force:
+    if await asyncio.to_thread(meta_path.is_file) and not force:
         _log(f"{name}: cached, skipping (use --force to refetch)")
-        return json.loads(meta_path.read_text(encoding="utf-8"))
+        text = await asyncio.to_thread(meta_path.read_text, encoding="utf-8")
+        return cast("dict[str, Any]", json.loads(text))
 
-    status_cat, item = catalog_item(service, crop)
+    status_cat, item = await catalog_item(client, service, crop)
     if not item:
         msg = f"{name}: no primary catalogue item (http {status_cat})"
         raise RuntimeError(msg)
@@ -467,7 +524,7 @@ def process(name: str, service: str, *, probes: bool, force: bool) -> dict[str, 
         raise RuntimeError(msg)
     size = _size_for(crop, source_gsd)
 
-    status, body = export_image(service, crop, size)
+    status, body = await export_image(client, service, crop, size)
     with rasterio.open(io.BytesIO(body)) as src:
         if (src.width, src.height) != size:
             msg = (
@@ -477,7 +534,7 @@ def process(name: str, service: str, *, probes: bool, force: bool) -> dict[str, 
             raise RuntimeError(msg)
     # Independently confirm the server honoured the requested extent for the
     # same request shape (the image body itself carries no georeferencing).
-    ext_status, ext_meta = exact_extent(service, crop, size)
+    ext_status, ext_meta = await exact_extent(client, service, crop, size)
     if ext_status != HTTP_OK or "extent" not in ext_meta:
         msg = f"{name}: extent verification failed (HTTP {ext_status})"
         raise RuntimeError(msg)
@@ -496,9 +553,10 @@ def process(name: str, service: str, *, probes: bool, force: bool) -> dict[str, 
         msg = f"{name}: effective GSD {gsd_x:.3f},{gsd_y:.3f} coarser than source {source_gsd}"
         raise RuntimeError(msg)
 
-    out_dir.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(out_dir.mkdir, parents=True, exist_ok=True)
     native_path = out_dir / "native.tif"
-    count, data = write_geotiff(
+    count, data = await asyncio.to_thread(
+        write_geotiff,
         native_path,
         body,
         (crop.west, crop.south, crop.east, crop.north),
@@ -508,7 +566,7 @@ def process(name: str, service: str, *, probes: bool, force: bool) -> dict[str, 
     black_fraction = float(((data[:3] == 0).all(axis=0)).mean())
 
     # Direct UTM copy: no server-side reprojection of the source mosaic.
-    utm_status, utm_body = export_image(service, crop, size, image_sr=str(UTM_EPSG))
+    utm_status, utm_body = await export_image(client, service, crop, size, image_sr=str(UTM_EPSG))
     utm_path = out_dir / "native_utm12.tif"
     utm_box = transform_bounds(
         "EPSG:4326", f"EPSG:{UTM_EPSG}", crop.west, crop.south, crop.east, crop.north
@@ -519,14 +577,20 @@ def process(name: str, service: str, *, probes: bool, force: bool) -> dict[str, 
         "east": utm_box[2],
         "north": utm_box[3],
     }
-    _utm_count, utm_data = write_geotiff(utm_path, utm_body, utm_box, f"EPSG:{UTM_EPSG}")
+    _utm_count, utm_data = await asyncio.to_thread(
+        write_geotiff, utm_path, utm_body, utm_box, f"EPSG:{UTM_EPSG}"
+    )
     utm_gsd = (
         (utm_box[2] - utm_box[0]) / size[0],
         (utm_box[3] - utm_box[1]) / size[1],
     )
     utm_rgb = np.moveaxis(utm_data[:3], 0, -1)
 
-    displays = {str(s): write_displays(rgb, out_dir, s) for s in (1024, 2048)}
+    displays: dict[str, Any] = {}
+    for display_size in (1024, 2048):
+        displays[str(display_size)] = await asyncio.to_thread(
+            write_displays, rgb, out_dir, display_size
+        )
 
     acquired = item.get("acquisition_date")
     date = (
@@ -534,9 +598,9 @@ def process(name: str, service: str, *, probes: bool, force: bool) -> dict[str, 
         if acquired
         else ""
     )
-    ab = ab_against_current(service, crop, rgb, gsd_x)
+    ab = await ab_against_current(client, service, crop, rgb, gsd_x)
     utm_spectrum = spectral_cutoff(central_window(utm_rgb, utm_gsd[0], AB_WINDOW_M), utm_gsd[0])
-    probes_out = probe_scales(service, crop, rgb) if probes else {}
+    probes_out = await probe_scales(client, service, crop, rgb) if probes else {}
     known_gsd = float(item.get("resolution_value") or 0.0)
     measured_gsd = None
     fine_probe = probes_out.get("fine_0.15m") if probes else None
@@ -548,6 +612,10 @@ def process(name: str, service: str, *, probes: bool, force: bool) -> dict[str, 
         # A 2x finer request reproduces the native image with no new detail.
         measured_gsd = known_gsd
 
+    native_sha = await asyncio.to_thread(sha256_file, native_path)
+    native_bytes = (await asyncio.to_thread(native_path.stat)).st_size
+    utm_sha = await asyncio.to_thread(sha256_file, utm_path)
+    utm_bytes = (await asyncio.to_thread(utm_path.stat)).st_size
     meta = {
         "aoi": name,
         "source": service,
@@ -622,16 +690,18 @@ def process(name: str, service: str, *, probes: bool, force: bool) -> dict[str, 
         "display_scale_factors": {k: v["scale_factor"] for k, v in displays.items()},
         "license": LICENSE,
         "license_url": LICENSE_URL,
-        "sha256": sha256_file(native_path),
-        "file_bytes": native_path.stat().st_size,
-        "utm_sha256": sha256_file(utm_path),
-        "utm_file_bytes": utm_path.stat().st_size,
+        "sha256": native_sha,
+        "file_bytes": native_bytes,
+        "utm_sha256": utm_sha,
+        "utm_file_bytes": utm_bytes,
         "displays": displays,
         "ab_vs_current": ab,
         "probes": probes_out,
         "fetched_at": datetime.now(UTC).isoformat(timespec="seconds"),
     }
-    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    await asyncio.to_thread(
+        meta_path.write_text, json.dumps(meta, indent=2) + "\n", encoding="utf-8"
+    )
 
     crop_meta = {
         "center_lat": crop.center_lat,
@@ -649,7 +719,11 @@ def process(name: str, service: str, *, probes: bool, force: bool) -> dict[str, 
         "license": LICENSE,
         "date": date,
     }
-    (out_dir / "crop.json").write_text(json.dumps(crop_meta, indent=2) + "\n", encoding="utf-8")
+    await asyncio.to_thread(
+        (out_dir / "crop.json").write_text,
+        json.dumps(crop_meta, indent=2) + "\n",
+        encoding="utf-8",
+    )
     _log(
         f"{name}: {size[0]}x{size[1]} native @ {gsd_x:.3f} m "
         f"(measured effective {measured_gsd} m), acq {date}"
@@ -657,7 +731,7 @@ def process(name: str, service: str, *, probes: bool, force: bool) -> dict[str, 
     return meta
 
 
-def main() -> int:
+async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aoi", action="append", dest="aois", default=None)
     parser.add_argument("--service", default="USGSNAIPImagery", choices=sorted(SERVICES))
@@ -671,20 +745,28 @@ def main() -> int:
     args = parser.parse_args()
 
     names = args.aois or list(PRIORITY_AOIS)
-    AUDIT_ROOT.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(AUDIT_ROOT.mkdir, parents=True, exist_ok=True)
     results: dict[str, Any] = {}
     failures: dict[str, str] = {}
-    for name in names:
-        if args.only_missing and (OUT_ROOT / name / "meta.json").exists():
-            continue
-        try:
-            results[name] = process(name, args.service, probes=not args.no_probes, force=args.force)
-        except Exception as exc:  # ruff: ignore[blind-except] - report and continue
-            failures[name] = str(exc)
-            _log(f"{name}: FAILED {exc}")
-        time.sleep(0.5)
 
-    (AUDIT_ROOT / "metrics.json").write_text(
+    async with make_client(headers={"User-Agent": USER_AGENT}) as client:
+
+        async def run(name: str) -> None:
+            meta_path = OUT_ROOT / name / "meta.json"
+            if args.only_missing and await asyncio.to_thread(meta_path.is_file):
+                return
+            try:
+                results[name] = await process(
+                    client, name, args.service, probes=not args.no_probes, force=args.force
+                )
+            except Exception as exc:  # ruff: ignore[blind-except] - report and continue
+                failures[name] = str(exc)
+                _log(f"{name}: FAILED {exc}")
+
+        await gather_limited(names, run, limit=2)
+
+    await asyncio.to_thread(
+        (AUDIT_ROOT / "metrics.json").write_text,
         json.dumps(
             {
                 "generated": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -704,4 +786,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(asyncio.run(main()))

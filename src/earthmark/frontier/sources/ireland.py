@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import TYPE_CHECKING, Any, Final
 
-import httpx
-
 from earthmark.frontier.sources.base import SourceTile
+from earthmark.net import make_client
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -19,14 +19,13 @@ LICENSE: Final[str] = "CC BY 4.0"
 PAGE: Final[int] = 2000
 
 
-def fetch(out: Path, *, limit: int | None = None) -> Path:
+async def fetch(out: Path, *, limit: int | None = None) -> Path:
     """Download SMR features as GeoJSON; zones remain approximate."""
     features: list[dict[str, Any]] = []
     offset = 0
-    while limit is None or offset < limit:
-        response = httpx.get(
-            FEATURESERVER,
-            params={
+    async with make_client() as client:
+        while limit is None or offset < limit:
+            params = {
                 "where": "1=1",
                 "outFields": "*",
                 "returnGeometry": "true",
@@ -34,20 +33,17 @@ def fetch(out: Path, *, limit: int | None = None) -> Path:
                 "f": "geojson",
                 "resultOffset": offset,
                 "resultRecordCount": PAGE,
-            },
-            timeout=120.0,
-        )
-        response.raise_for_status()
-        page = response.json().get("features", [])
-        features.extend(page)
-        if len(page) < PAGE:
-            break
-        offset += PAGE
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(
-        json.dumps({"type": "FeatureCollection", "features": features}, indent=2) + "\n",
-        encoding="utf-8",
-    )
+            }
+            response = await client.get(FEATURESERVER, params=params, timeout=120.0)
+            response.raise_for_status()
+            page = response.json().get("features", [])
+            features.extend(page)
+            if len(page) < PAGE:
+                break
+            offset += PAGE
+    payload = json.dumps({"type": "FeatureCollection", "features": features}, indent=2) + "\n"
+    await asyncio.to_thread(out.parent.mkdir, parents=True, exist_ok=True)
+    await asyncio.to_thread(out.write_text, payload, encoding="utf-8")
     return out
 
 
