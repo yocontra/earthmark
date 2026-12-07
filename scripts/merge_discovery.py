@@ -119,6 +119,8 @@ def main() -> None:
     parser.add_argument(
         "--out-geojson", type=Path, default=ROOT / "runs/discovery/az_candidates.geojson"
     )
+    parser.add_argument("--features", type=Path, default=None)
+    parser.add_argument("--min-plausibility", type=float, default=0.0)
     parser.add_argument("--known-radius-m", type=float, default=250.0)
     parser.add_argument("--dedupe-m", type=float, default=120.0)
     parser.add_argument("--top", type=int, default=100)
@@ -133,6 +135,14 @@ def main() -> None:
             else:
                 candidates.append(row)
     known = _read_json(args.known) if args.known.is_file() else []
+    feature_records = (
+        _read_json(args.features) if args.features is not None and args.features.is_file() else []
+    )
+    plausibility = {
+        str(row["crop"]): float(row.get("plausibility", 0.0))
+        for row in feature_records
+        if isinstance(row, dict) and "crop" in row
+    }
     for row in candidates:
         match = _nearest(
             float(row["center_lat"]),
@@ -154,6 +164,7 @@ def main() -> None:
         row["input_quality"] = (
             "annotation_png_fallback" if "annotation_crops" in source else "terrain_dem"
         )
+        row["plausibility"] = plausibility.get(str(row.get("crop", "")), 0.0)
         known_source = str(row.get("known_source", ""))
         if not row["known_name"]:
             row["novelty"] = "unmatched_known_index"
@@ -178,6 +189,7 @@ def main() -> None:
         key=lambda row: (
             novelty_order.get(str(row["novelty"]), 9),
             1 if row.get("input_quality") == "annotation_png_fallback" else 0,
+            -float(row.get("plausibility", 0.0)),
             -float(row.get("score", 0.0)),
         )
     )
@@ -234,12 +246,17 @@ def main() -> None:
         ),
         "",
         (
-            "| rank | crop | center lat, lon | bbox deg | score | mean fg | area px | "
+            "| rank | crop | center lat, lon | bbox deg | plaus | score | mean fg | area px | "
             "components | input | image |"
         ),
-        "|---:|---|---|---|---:|---:|---:|---:|---|---|",
+        "|---:|---|---|---|---:|---:|---:|---:|---:|---|---|",
     ]
-    table_rows = [row for row in top if row["novelty"] == "unmatched_known_index"]
+    table_rows = [
+        row
+        for row in top
+        if row["novelty"] == "unmatched_known_index"
+        and float(row.get("plausibility", 0.0)) >= args.min_plausibility
+    ]
     if not table_rows:
         lines.append("| - | - | no unmatched candidates | - | - | - | - | - | - | - |")
     for row in table_rows:
@@ -249,7 +266,8 @@ def main() -> None:
         lines.append(
             f"| {row['rank']} | {', '.join(row.get('crops', [row['crop']]))} | "
             f"{row['center_lat']:.5f}, {row['center_lon']:.5f} | {bbox} | "
-            f"{row['score']:.2f} | {row['mean_fg']:.3f} | {row['area_px']} | "
+            f"{float(row.get('plausibility', 0.0)):.3f} | {row['score']:.2f} | "
+            f"{row['mean_fg']:.3f} | {row['area_px']} | "
             f"{row['components']} | {row['input_quality']} | {image_link} |"
         )
     lines += [
@@ -262,8 +280,8 @@ def main() -> None:
             "sites."
         ),
         "",
-        "| rank | crop | center lat, lon | score | known match | kind | input | image |",
-        "|---:|---|---|---:|---|---|---|---|",
+        "| rank | crop | center lat, lon | plaus | score | known match | kind | input | image |",
+        "|---:|---|---|---:|---:|---|---|---|---|",
     ]
     for row in top:
         if row["novelty"] == "unmatched_known_index":
@@ -278,8 +296,8 @@ def main() -> None:
         lines.append(
             f"| {row['rank']} | {', '.join(row.get('crops', [row['crop']]))} | "
             f"{row['center_lat']:.5f}, {row['center_lon']:.5f} | "
-            f"{row['score']:.2f} | {known_text} | {row['known_kind']} | "
-            f"{row['input_quality']} | {image_link} |"
+            f"{float(row.get('plausibility', 0.0)):.3f} | {row['score']:.2f} | "
+            f"{known_text} | {row['known_kind']} | {row['input_quality']} | {image_link} |"
         )
     lines += [
         "",
