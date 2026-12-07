@@ -18,7 +18,9 @@ import time
 from pathlib import Path
 from typing import Any, Final, override
 
+import geopandas as gpd
 import numpy as np
+import pandas as pd
 import torch
 from torch.utils.data import DataLoader
 
@@ -422,6 +424,58 @@ def _negative_foreground(
     return total / max(pixels, 1)
 
 
+def _site_iou(
+    model: torch.nn.Module,
+    tile_paths: list[Path],
+    *,
+    root: Path,
+    device: torch.device,
+    threshold: float = 0.20,
+) -> float:
+    """Mean site-bbox IoU on labeled inner-validation tiles."""
+    from earthmark.frontier.crops import crop_meta, geometry_mask
+    from earthmark.frontier.evaluate_instance import box_iou
+    from earthmark.frontier.instance_eval import load_instance_tile, predict_site_bbox
+
+    labels_paths = (
+        root / "data_hires/labels/human.gpkg",
+        root / "data_hires/labels/reviewed_labels.gpkg",
+    )
+    frames = [
+        gpd.read_file(path, layer="features", engine="pyogrio")
+        for path in labels_paths
+        if path.is_file()
+    ]
+    if not frames:
+        return 0.0
+    labels = gpd.GeoDataFrame(pd.concat(frames, ignore_index=True), crs=frames[0].crs)
+    labels = labels.loc[labels.to_crs(26912).area >= 5.0].copy()
+    labels = labels.drop_duplicates(subset=["feature_id"])
+    model.eval()
+    scores: list[float] = []
+    with torch.no_grad():
+        for path in tile_paths:
+            crop = path.stem
+            group = gpd.GeoDataFrame(labels[labels["crop"].astype(str) == crop])
+            if group.empty:
+                continue
+            tile = load_instance_tile(path)
+            views = np.asarray(tile["views"], dtype=np.float32)
+            meta = crop_meta(root, crop)
+            size = views.shape[-1]
+            union = np.zeros((size, size), dtype=bool)
+            for _, row in group.iterrows():
+                union |= geometry_mask(row.geometry, meta, size=size) > 0
+            ys, xs = np.where(union)
+            if len(xs) == 0:
+                continue
+            reference = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+            predicted = predict_site_bbox(model, views, device=str(device), threshold=threshold)
+            scores.append(box_iou(predicted, reference) if predicted is not None else 0.0)
+    model.train()
+    return float(np.mean(scores)) if scores else 0.0
+
+
 def train_small_structure_fold0(
     *,
     tile_dir: Path,
@@ -453,6 +507,7 @@ def train_small_structure_fold0(
     negative_val_dir: Path | None = None,
     negative_repeat: int = 1,
     negative_weight: float = 2.0,
+    site_select: bool = False,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed)
@@ -642,6 +697,7 @@ def train_small_structure_fold0(
         "negative_val_tiles": sorted({path.stem for path in negative_val_paths}),
         "negative_repeat": max(1, int(negative_repeat)),
         "negative_weight": float(negative_weight),
+        "site_select": bool(site_select),
         "real_repeat": max(int(real_repeat), 1),
         "freeze_stages": int(freeze_stages),
         "instance_stats": str(stats_path),
@@ -702,11 +758,24 @@ def train_small_structure_fold0(
                 if negative_val_loader is not None
                 else 0.0
             )
-            selection_score = score + float(negative_weight) * negative_fg
+            site_iou = (
+                _site_iou(
+                    model,
+                    val_paths,
+                    root=tile_dir.resolve().parents[4],
+                    device=dev,
+                )
+                if site_select
+                else None
+            )
+            selection_score = ((1.0 - float(site_iou)) if site_iou is not None else score) + float(
+                negative_weight
+            ) * negative_fg
             print(  # ruff: ignore[print]
                 f"validation step={step} loss={val_loss:.4f} dice={dice:.4f} "
-                f"score={score:.4f} neg_fg={negative_fg:.4f} "
-                f"selection={selection_score:.4f} best={best_score:.4f}",
+                f"score={score:.4f} site_iou={site_iou if site_iou is not None else -1:.4f} "
+                f"neg_fg={negative_fg:.4f} selection={selection_score:.4f} "
+                f"best={best_score:.4f}",
                 flush=True,
             )
             if selection_score < best_score:
@@ -727,6 +796,7 @@ def train_small_structure_fold0(
                             "loss": val_loss,
                             "dice": dice,
                             "negative_fg": negative_fg,
+                            "site_iou": site_iou,
                             "selection_score": selection_score,
                             "sites": list(inner_val_sites),
                             "negative_sites": [path.stem for path in negative_val_paths],
@@ -785,6 +855,7 @@ def train_small_structure_fold0(
         "negative_val_tiles": sorted({path.stem for path in negative_val_paths}),
         "negative_repeat": max(1, int(negative_repeat)),
         "negative_weight": float(negative_weight),
+        "site_select": bool(site_select),
         "real_repeat": max(int(real_repeat), 1),
         "freeze_stages": int(freeze_stages),
         "inner_val_sites": list(inner_val_sites),

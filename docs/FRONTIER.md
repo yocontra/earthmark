@@ -451,3 +451,45 @@ diagnostic; the strict instance-mask gates and the frontier release status are
 unchanged. A building-level diagnostic with all candidate boxes reaches
 `17/26` references at bbox IoU >= 0.30, but compact building selection is not
 part of this result.
+
+### Site-aware negative training and model soup (2026-12-07)
+
+The positive-only localizer was tested against all-zero control tiles built
+from the audited negative crops (`neg_*`, `flag_urban`, `mesa_urban`). A
+fine-tune with six training negatives and four held-out negatives improved the
+inner-validation Dice from `0.458` to `0.609`, but regressed the all-labeled
+site-bbox mean from `0.448` to `0.400` (IoU50 `7/15` to `6/15`) and broke
+`perry_mesa_s3`; that checkpoint was rejected.
+
+Selecting checkpoints on held-out site-bbox IoU plus negative fg (instead of
+Dice) produced a second checkpoint (`ss8`) with all-labeled mean `0.457` and
+Perry `3/4`. A weight-space soup of `0.75 * clean_all + 0.25 * ss8` is a
+Pareto improvement over the baseline:
+
+| Suite | clean_all | soup 0.75 |
+|---|---:|---:|
+| all-labeled site bbox mean IoU | 0.448 | **0.468** |
+| all-labeled IoU >= 0.30 | 10/15 | 10/15 |
+| all-labeled IoU >= 0.50 | 7/15 | 7/15 |
+| Perry Mesa site bbox | 4/4, 0.692 | **4/4, 0.711** |
+
+Per-site gains include `homolovi` `0.000 -> 0.182`, `tuzigoot`
+`0.374 -> 0.459`, and `perry_mesa_s3` `0.707 -> 0.747`; `besh_ba_gowah`
+regressed `0.738 -> 0.696`. The soup is a diagnostic improvement, not a gate
+pass.
+
+For candidate triage, a 20-feature plausibility model (bbox fill, component
+count, NAIP texture, edge/line density, orthogonality) separates known-site
+candidates from blind-spot/modern negatives on the final fit. Leave-one-out
+accuracy is `0.741`; at threshold `0.5` it retains `9/13` known positives and
+misses `3/8` blind negatives. The candidate packet therefore treats
+plausibility as a triage score, never as confirmation.
+
+Reproduce:
+
+```bash
+python scripts/build_negative_tiles.py
+python scripts/train_small_structure_fold0.py --run-id ss8 ... --site-select
+python scripts/model_soup.py --a runs/omni/clean_all/... --b runs/omni/ss8/... --alpha 0.75 ...
+python scripts/eval_all_site_boxes.py --checkpoint runs/omni/soup_0.75/.../best.pt
+```
