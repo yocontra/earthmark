@@ -96,6 +96,11 @@ def main() -> None:
     parser.add_argument("--negative-repeat", type=int, default=1)
     parser.add_argument("--negative-weight", type=float, default=2.0)
     parser.add_argument(
+        "--exclude",
+        default="",
+        help="comma-separated site stems to remove from training/pseudo/synthetic",
+    )
+    parser.add_argument(
         "--site-select",
         action="store_true",
         help="select checkpoints by inner-validation site bbox IoU plus negative fg",
@@ -114,6 +119,8 @@ def main() -> None:
             parser.error("--diagnostic-perry-bootstrap requires --acknowledge-diagnostic-leak")
 
     root = args.root.resolve()
+    extra_exclude = {item.strip() for item in args.exclude.split(",") if item.strip()}
+    exclude = set(FOLD0_HOLDOUT) | extra_exclude
     tile_dir = root / "data" / "frontier" / "raw" / "arizona" / "instance_tiles"
     pseudo_dir = (
         args.pseudo_dir.resolve()
@@ -138,7 +145,7 @@ def main() -> None:
         seed=args.seed,
         device=args.device,
         pretrained=not args.no_pretrained,
-        exclude=set(FOLD0_HOLDOUT),
+        exclude=exclude,
         include_bootstrap=args.bootstrap or args.bootstrap_all,
         bootstrap_all=args.bootstrap_all,
         extra_bootstrap=(

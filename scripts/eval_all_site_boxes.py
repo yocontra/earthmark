@@ -84,6 +84,7 @@ def run(
     checkpoint: Path,
     device: str | None,
     threshold: float,
+    crops: set[str] | None = None,
 ) -> dict[str, Any]:
     labels = _labels(root)
     model = _load_model(checkpoint, device)
@@ -91,6 +92,8 @@ def run(
     records: list[dict[str, Any]] = []
     for tile_path in sorted((root / TILES).glob("*.npz")):
         crop = tile_path.stem
+        if crops is not None and crop not in crops:
+            continue
         group = gpd.GeoDataFrame(labels[labels["crop"].astype(str) == crop])
         tile = load_instance_tile(tile_path)
         views = np.asarray(tile["views"], dtype=np.float32)
@@ -136,12 +139,15 @@ def main() -> None:
     parser.add_argument("--run-id", default="site_all")
     parser.add_argument("--device", default=None)
     parser.add_argument("--threshold", type=float, default=0.20)
+    parser.add_argument("--crops", default="", help="comma-separated crop stems")
     args = parser.parse_args()
+    crops = {item.strip() for item in args.crops.split(",") if item.strip()}
     report = run(
         root=args.root.resolve(),
         checkpoint=args.checkpoint.resolve(),
         device=args.device,
         threshold=args.threshold,
+        crops=crops or None,
     )
     out = args.root.resolve() / "runs" / "omni" / args.run_id / "site_boxes_all.json"
     out.parent.mkdir(parents=True, exist_ok=True)
