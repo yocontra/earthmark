@@ -532,3 +532,22 @@ score alone: blind-spot natural terrain reached `0.445`, above Circlestone
 review of all five found roads, canyon rims, and a reservoir shoreline, not a
 ruin complex. The detector is retained as a proposal tool; the new-site claim
 still requires field-verified positives or a stronger geometric classifier.
+
+### OSM label expansion and LiDAR acquisition (2026-12-07)
+
+Acquired the Geofabrik Arizona OSM extract and extracted 677 archaeological /
+ruin features (548 polygons, 129 points). Filtering to 50–10,000 m² polygons,
+excluding the existing crop footprints and a 100 m dedupe gave 80 site labels;
+73 had 1 m DEM/NAIP coverage and were built into fixed-GSD tiles.
+
+Fine-tuning the localizer from `clean_all` for 400 steps on 58 OSM tiles plus
+negative controls produced an OSM spatial-holdout site-bbox mean IoU of `0.086`
+with `4/15` overlap hits. This is not an improvement over the learned holdout
+and the mask semantics are inconsistent (building ruins, site outlines, and
+monuments). The OSM labels are retained as a new dataset and training option,
+but they do not unlock a credible new-site claim. The 65-AOI geometric/LiDAR
+review remains negative.
+
+The hard limit is now measured: 15 hand-labeled sites plus 73 coarse OSM
+polygons are insufficient for wall/complex generalization; a wall-scale,
+polygon-level labeled set or survey-grade LiDAR over candidate AOIs is required.
