@@ -1,10 +1,11 @@
-.PHONY: setup lint fmt type check codex-refine coverage fetch terrain sites annotate labels patches chips eval train infer screen findings web release-check test reference-freeze reference-verify reference-guard
+.PHONY: setup lint fmt type check codex-refine hooks-install hooks-run hooks-update coverage fetch terrain sites annotate labels patches chips eval train infer screen findings web release-check test reference-freeze reference-verify reference-guard
 
 codex-refine:
 	uv run --extra frontier python scripts/refine_codex_multimodal.py all
 
 setup:
 	uv sync --all-extras
+	uv run prek install --prepare-hooks
 	uv run --extra frontier python -m pytest -q
 
 lint:
@@ -15,6 +16,15 @@ fmt:
 
 type:
 	uv run --extra frontier ty check
+
+hooks-install:
+	uv run prek install --prepare-hooks
+
+hooks-run:
+	uv run prek run --all-files
+
+hooks-update:
+	uv run prek update
 
 check: lint type
 	uv run --extra frontier ruff format --check .

@@ -204,7 +204,8 @@ archived with the results above and do not represent the current state.
 
 The toolchain targets Python 3.15: `ruff` 0.17 (all rules, preview) for lint and
 format, `ty` 1.2 with every rule at error severity, pytest/coverage, and
-pre-commit. `py.typed` is shipped, so the package is type-checkable downstream.
+[prek](https://prek.j178.dev) for Git hooks. `py.typed` is shipped, so the
+package is type-checkable downstream.
 
 ```bash
 make lint   # ruff check
@@ -212,7 +213,16 @@ make fmt    # ruff format
 make type   # ty check
 make check  # lint + type + format check
 make test
-uv run pre-commit install
+```
+
+Hooks are configured in `.pre-commit-config.yaml`: fast checks before each
+commit, and the full pytest suite before push. `prek` is a drop-in,
+pre-commit-compatible runner.
+
+```bash
+make hooks-install  # install the pre-commit and pre-push shims
+make hooks-run      # run every hook against all tracked files
+make hooks-update   # update pinned hook revisions
 ```
 
 ## Model and data

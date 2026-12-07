@@ -22,8 +22,5 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync --frozen --all-extras
-      - run: uv run --extra frontier ruff check .
-      - run: uv run --extra frontier ruff format --check .
-      - run: uv run --extra frontier ty check
-      - run: if grep -rnE '^[[:space:]]*lazy[[:space:]]+(import|from)[[:space:]]' --include='*.py' src tests scripts web; then echo 'lazy imports are banned'; exit 1; fi
+      - run: uv run prek run --all-files
       - run: uv run --extra frontier pytest
