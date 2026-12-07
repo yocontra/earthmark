@@ -520,3 +520,15 @@ This is the current hard blocker: the model can localize some unseen sites
 (`besh` 0.726, `casa` 0.601 union-IoU) but does not produce a credible new-site
 candidate at scale. More field-verified positives or a separate geometric
 LiDAR detector is required before a discovery claim is defensible.
+
+### Geometric ring detector (2026-12-07)
+
+`scripts/geometric_site_detector.py` uses Hough-circle proposals on LRM and
+hillshade, scored by radial-gradient support and signed coherence, with a 8–30 m
+radius prior. It recovers the known Circlestone radius (`17.7 m` vs `17.5 m`
+truth) and Queen Valley/Cane Spring at `12.9–13.9 m`. It is not separable on
+score alone: blind-spot natural terrain reached `0.445`, above Circlestone
+`0.389`. On 65 cluster AOIs, the radius filter left five candidates; visual
+review of all five found roads, canyon rims, and a reservoir shoreline, not a
+ruin complex. The detector is retained as a proposal tool; the new-site claim
+still requires field-verified positives or a stronger geometric classifier.
