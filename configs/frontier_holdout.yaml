@@ -1,0 +1,35 @@
+# Site-disjoint holdout for the small-structure localizer.
+# The model must never train on these crops, their pseudo tiles, or synthetic
+# tiles whose background DEM comes from them.
+name: frontier_holdout_a
+holdout_sites:
+  - besh_ba_gowah
+  - casa_grande
+  - citadel
+  - elden_pueblo
+  - homolovi
+inner_validation_sites:
+  - tuzigoot
+  - sears_kay
+excluded_training_sites:
+  - perry_mesa_s1
+  - perry_mesa_s2
+  - perry_mesa_s3
+  - perry_mesa_s4
+  - circlestone
+  - cane_spring
+  - queen_valley
+negative_train:
+  - neg_ag_east
+  - neg_grassland
+  - neg_military
+  - neg_modern_earthworks
+  - flag_urban
+  - mesa_urban
+negative_validation:
+  - neg_forest_east
+  - neg_golf_reservoir
+  - neg_lava_east
+  - neg_mining
+synthetic_count: 128
+selection: inner_site_iou_plus_negative_fg

@@ -106,12 +106,21 @@ def run(
             if predicted is not None and reference is not None
             else 0.0
         )
+        overlap_hit = False
+        if predicted is not None and reference is not None:
+            overlap_hit = not (
+                predicted[2] <= reference[0]
+                or reference[2] <= predicted[0]
+                or predicted[3] <= reference[1]
+                or reference[3] <= predicted[1]
+            )
         records.append(
             {
                 "crop": crop,
                 "predicted_bbox": list(predicted) if predicted is not None else None,
                 "reference_bbox": list(reference) if reference is not None else None,
                 "iou": float(iou),
+                "overlap_hit": overlap_hit,
                 "labels": len(group),
                 "tile_px": int(size),
                 "has_reference": reference is not None,
@@ -128,6 +137,7 @@ def run(
         "iou_median": float(np.median([row["iou"] for row in scored])) if scored else 0.0,
         "matched_iou30": int(sum(row["iou"] >= 0.30 for row in scored)),
         "matched_iou50": int(sum(row["iou"] >= 0.50 for row in scored)),
+        "overlap_hits": int(sum(row["overlap_hit"] for row in scored)),
         "records": records,
     }
 
@@ -155,7 +165,8 @@ def main() -> None:
     print(
         f"site bbox all: mean IoU {report['iou_mean']:.3f}, "
         f"IoU30 {report['matched_iou30']}/{report['crops_labeled']}, "
-        f"IoU50 {report['matched_iou50']}/{report['crops_labeled']}"
+        f"IoU50 {report['matched_iou50']}/{report['crops_labeled']}, "
+        f"overlap {report['overlap_hits']}/{report['crops_labeled']}"
     )
     for row in report["records"]:
         if row["has_reference"]:

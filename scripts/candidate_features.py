@@ -94,8 +94,28 @@ def _patch_features(image: np.ndarray, bbox: np.ndarray) -> dict[str, float]:
     }
 
 
+def _terrain_for_crop(crop: str, size: int, cache: dict[str, np.ndarray]) -> np.ndarray | None:
+    if crop in cache:
+        return cache[crop]
+    try:
+        import sys
+
+        sys.path.insert(0, str(ROOT / "src"))
+        from earthmark.frontier.crops import build_crop_views
+
+        terrain, _ = build_crop_views(ROOT, crop, out_px=size, fast=True)
+        cache[crop] = np.asarray(terrain, dtype=np.float32)
+        return cache[crop]
+    except FileNotFoundError, ValueError, ImportError:
+        return None
+
+
 def _candidate_features(
-    row: dict[str, Any], image_cache: dict[str, np.ndarray]
+    row: dict[str, Any],
+    image_cache: dict[str, np.ndarray],
+    terrain_cache: dict[str, np.ndarray],
+    *,
+    terrain_features: bool,
 ) -> dict[str, float]:
     crop = str(row["crop"])
     image = image_cache.get(crop)
@@ -110,6 +130,22 @@ def _candidate_features(
     bbox = np.asarray(row["bbox_px"], dtype=np.float64) * scale
     features = _patch_features(image, bbox)
     x0, y0, x1, y1 = [float(value) for value in row["bbox_px"]]
+    terrain = _terrain_for_crop(crop, int(image_size), terrain_cache) if terrain_features else None
+    if terrain is not None and terrain.shape[-1] == int(image_size):
+        sx0, sy0, sx1, sy1 = [round(value) for value in row["bbox_px"]]
+        sx0, sy0 = max(0, sx0), max(0, sy0)
+        sx1, sy1 = min(terrain.shape[-1], sx1), min(terrain.shape[-2], sy1)
+        if sx1 > sx0 and sy1 > sy0:
+            for label, index in (("slope", 4), ("lrm", 1), ("svf", 2), ("openness", 3)):
+                patch = terrain[index, sy0:sy1, sx0:sx1]
+                finite = patch[np.isfinite(patch)]
+                features[f"{label}_mean"] = float(finite.mean()) if finite.size else 0.0
+                features[f"{label}_std"] = float(finite.std()) if finite.size else 0.0
+    features["border_distance_fraction"] = float(
+        min(x0, y0, image_size - x1, image_size - y1) / image_size
+    )
+    features["bbox_side_min_px"] = float(min(x1 - x0, y1 - y0))
+    features["bbox_side_max_px"] = float(max(x1 - x0, y1 - y0))
     bbox_area = max(1.0, (x1 - x0) * (y1 - y0))
     features.update(
         {
@@ -143,6 +179,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidates", nargs="+", required=True)
     parser.add_argument("--out", type=Path, default=ROOT / "runs/discovery/candidate_features.json")
+    parser.add_argument(
+        "--terrain-features",
+        action="store_true",
+        help="add slope/LRM/openness features (rejected in LOO; off by default)",
+    )
     args = parser.parse_args()
     rows: list[dict[str, Any]] = []
     for path in args.candidates:
@@ -150,9 +191,15 @@ def main() -> None:
         entries = payload.get("candidates", []) if isinstance(payload, dict) else payload
         rows.extend(row for row in entries if isinstance(row, dict) and "error" not in row)
     image_cache: dict[str, np.ndarray] = {}
+    terrain_cache: dict[str, np.ndarray] = {}
     records = []
     for row in rows:
-        features = _candidate_features(row, image_cache)
+        features = _candidate_features(
+            row,
+            image_cache,
+            terrain_cache,
+            terrain_features=args.terrain_features,
+        )
         if not features:
             continue
         record = {

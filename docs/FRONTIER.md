@@ -493,3 +493,30 @@ python scripts/train_small_structure_fold0.py --run-id ss8 ... --site-select
 python scripts/model_soup.py --a runs/omni/clean_all/... --b runs/omni/ss8/... --alpha 0.75 ...
 python scripts/eval_all_site_boxes.py --checkpoint runs/omni/soup_0.75/.../best.pt
 ```
+
+### Expanded site-disjoint holdout (2026-12-07)
+
+Holdout A is defined in `configs/frontier_holdout.yaml`: five unseen sites
+(`besh_ba_gowah`, `casa_grande`, `citadel`, `elden_pueblo`, `homolovi`) plus
+`tuzigoot`/`sears_kay` as inner validation. Training excludes the holdout, its
+pseudo tiles and synthetic backgrounds. Results on the holdout:
+
+| Model | Holdout union-IoU mean | IoU >= 0.50 | Overlap hit |
+|---|---:|---:|---:|
+| positive-only, 800 steps | 0.277 | 2/5 | 4/5 |
+| positive-only, 3-site B, pseudo/bootstrap | 0.159 | 0/3 | 2/3 |
+| negative + 128 synthetic, B | 0.065 | 0/3 | 3/3 |
+
+The overlap-hit metric asks only whether the predicted box touches the labeled
+complex. The negative/synthetic model hits all three unseen B sites but its
+boxes are small; union-IoU is not usable. On a 30-AOI and then 65-AOI
+cluster-offset sweep, visual review of every high-plausibility unmatched
+candidate found roads, washes, cliffs, urban grids, and natural relief; none
+was a credible new ruin complex. A terrain/slope extension to the plausibility
+verifier lowered leave-one-out accuracy `0.741 -> 0.667` and was left off by
+default.
+
+This is the current hard blocker: the model can localize some unseen sites
+(`besh` 0.726, `casa` 0.601 union-IoU) but does not produce a credible new-site
+candidate at scale. More field-verified positives or a separate geometric
+LiDAR detector is required before a discovery claim is defensible.
