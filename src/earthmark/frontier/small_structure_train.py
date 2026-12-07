@@ -402,6 +402,26 @@ def select_ensemble_thresholds(
     return best[2] if best is not None else dict(DEFAULT_THRESHOLDS)
 
 
+def _negative_foreground(
+    model: torch.nn.Module,
+    loader: DataLoader[dict[str, torch.Tensor]],
+    device: torch.device,
+) -> float:
+    """Mean foreground probability on all-zero control patches."""
+    model.eval()
+    total = 0.0
+    pixels = 0
+    with torch.no_grad():
+        for batch_data in loader:
+            image = batch_data["image"].to(device, dtype=torch.float32)
+            output = model(image)
+            probability = torch.sigmoid(output["fg"])
+            total += float(probability.sum())
+            pixels += int(probability.numel())
+    model.train()
+    return total / max(pixels, 1)
+
+
 def train_small_structure_fold0(
     *,
     tile_dir: Path,
@@ -429,6 +449,10 @@ def train_small_structure_fold0(
     eval_every: int = 100,
     resume: Path | None = None,
     separate_fg: bool = False,
+    negative_dir: Path | None = None,
+    negative_val_dir: Path | None = None,
+    negative_repeat: int = 1,
+    negative_weight: float = 2.0,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed)
@@ -505,6 +529,31 @@ def train_small_structure_fold0(
             )
             raise ValueError(msg)
         fit_paths += diagnostic_paths
+    negative_paths: list[Path] = []
+    if negative_dir is not None:
+        if not negative_dir.is_dir():
+            msg = f"negative tile directory missing: {negative_dir}"
+            raise FileNotFoundError(msg)
+        negative_paths = sorted(negative_dir.glob("*.npz"))
+        if not negative_paths:
+            msg = f"no negative tiles in {negative_dir}"
+            raise FileNotFoundError(msg)
+        negative_forbidden = [path for path in negative_paths if _forbidden(path.stem, blocked)]
+        if negative_forbidden:
+            msg = f"negative tiles collide with forbidden crops: {negative_forbidden}"
+            raise ValueError(msg)
+        fit_paths += negative_paths * max(1, int(negative_repeat))
+
+    negative_val_paths: list[Path] = []
+    if negative_val_dir is not None:
+        if not negative_val_dir.is_dir():
+            msg = f"negative validation directory missing: {negative_val_dir}"
+            raise FileNotFoundError(msg)
+        negative_val_paths = sorted(negative_val_dir.glob("*.npz"))
+        if not negative_val_paths:
+            msg = f"no negative validation tiles in {negative_val_dir}"
+            raise FileNotFoundError(msg)
+
     synthetic: list[Path] = []
     if include_synthetic:
         synthetic_dir = tile_dir.parent / "instance_synthetic"
@@ -525,6 +574,16 @@ def train_small_structure_fold0(
     train_loader = DataLoader(fit_dataset, batch_size=batch, shuffle=True, num_workers=0)
     val_dataset = _DeterministicEvalDataset(val_paths, patch=patch, length=160, seed=seed + 1)
     val_loader = DataLoader(val_dataset, batch_size=batch, shuffle=False, num_workers=0)
+    negative_val_loader = (
+        DataLoader(
+            _DeterministicEvalDataset(negative_val_paths, patch=patch, length=64, seed=seed + 2),
+            batch_size=batch,
+            shuffle=False,
+            num_workers=0,
+        )
+        if negative_val_paths
+        else None
+    )
 
     model = build_small_structure_localizer(pretrained=pretrained).to(dev)
     if freeze_stages > 0:
@@ -579,6 +638,10 @@ def train_small_structure_fold0(
         "diagnostic_leak_tiles": leak_tiles,
         "synthetic_tiles": len(synthetic),
         "synthetic_tile_names": [path.stem for path in synthetic],
+        "negative_tiles": sorted({path.stem for path in negative_paths}),
+        "negative_val_tiles": sorted({path.stem for path in negative_val_paths}),
+        "negative_repeat": max(1, int(negative_repeat)),
+        "negative_weight": float(negative_weight),
         "real_repeat": max(int(real_repeat), 1),
         "freeze_stages": int(freeze_stages),
         "instance_stats": str(stats_path),
@@ -634,13 +697,20 @@ def train_small_structure_fold0(
 
         if step % eval_every == 0:
             score, val_loss, dice = _validation(model, val_loader, dev)
+            negative_fg = (
+                _negative_foreground(model, negative_val_loader, dev)
+                if negative_val_loader is not None
+                else 0.0
+            )
+            selection_score = score + float(negative_weight) * negative_fg
             print(  # ruff: ignore[print]
                 f"validation step={step} loss={val_loss:.4f} dice={dice:.4f} "
-                f"score={score:.4f} best={best_score:.4f}",
+                f"score={score:.4f} neg_fg={negative_fg:.4f} "
+                f"selection={selection_score:.4f} best={best_score:.4f}",
                 flush=True,
             )
-            if score < best_score:
-                best_score = score
+            if selection_score < best_score:
+                best_score = selection_score
                 best_step = step
                 best_loss = val_loss
                 best_dice = dice
@@ -651,12 +721,15 @@ def train_small_structure_fold0(
                         "config": config,
                         "step": step,
                         "history": history,
-                        "selection": "inner_site_validation",
+                        "selection": "inner_site_validation_plus_negative_fg",
                         "validation": {
                             "score": score,
                             "loss": val_loss,
                             "dice": dice,
+                            "negative_fg": negative_fg,
+                            "selection_score": selection_score,
                             "sites": list(inner_val_sites),
+                            "negative_sites": [path.stem for path in negative_val_paths],
                         },
                     },
                     out_dir / "best.pt",
@@ -708,6 +781,10 @@ def train_small_structure_fold0(
         "diagnostic_leak_tiles": leak_tiles,
         "synthetic_tiles": len(synthetic),
         "synthetic_tile_names": [path.stem for path in synthetic],
+        "negative_tiles": sorted({path.stem for path in negative_paths}),
+        "negative_val_tiles": sorted({path.stem for path in negative_val_paths}),
+        "negative_repeat": max(1, int(negative_repeat)),
+        "negative_weight": float(negative_weight),
         "real_repeat": max(int(real_repeat), 1),
         "freeze_stages": int(freeze_stages),
         "inner_val_sites": list(inner_val_sites),

@@ -82,6 +82,20 @@ def main() -> None:
     parser.add_argument("--out-name", default="localizer_arizona_instance_fold0")
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument(
+        "--negative-dir",
+        type=Path,
+        default=None,
+        help="all-zero control tiles for training",
+    )
+    parser.add_argument(
+        "--negative-val-dir",
+        type=Path,
+        default=None,
+        help="held-out all-zero control tiles for checkpoint selection",
+    )
+    parser.add_argument("--negative-repeat", type=int, default=1)
+    parser.add_argument("--negative-weight", type=float, default=2.0)
+    parser.add_argument(
         "--separate-fg",
         action="store_true",
         help="erode each room's foreground target so touching rooms keep a gap",
@@ -137,6 +151,10 @@ def main() -> None:
         eval_every=args.eval_every,
         resume=args.resume,
         separate_fg=args.separate_fg,
+        negative_dir=args.negative_dir.resolve() if args.negative_dir else None,
+        negative_val_dir=args.negative_val_dir.resolve() if args.negative_val_dir else None,
+        negative_repeat=args.negative_repeat,
+        negative_weight=args.negative_weight,
     )
     print(json.dumps({key: value for key, value in metrics.items() if key != "history"}, indent=2))
 
