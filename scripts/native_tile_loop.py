@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / "runs/statewide"
 TILES = STATE / "lidar_dem_tiles_unique.json"
-CACHE = Path("/Volumes/AI/earthmark/tiles")
+CACHE = ROOT / "runs/statewide/cache"
 THRESHOLD = "0.5"
 
 
@@ -63,6 +63,8 @@ def main() -> None:
         )
         raw = CACHE / f"{name}.tif"
         raw.unlink(missing_ok=True)
+        naip = CACHE / f"{name}_naip.tif"
+        naip.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
