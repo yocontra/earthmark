@@ -124,26 +124,38 @@ def main() -> None:
         if curl is None:
             msg = "curl is required"
             raise RuntimeError(msg)
-        result = subprocess.run(
-            [
-                curl,
-                "-L",
-                "--fail",
-                "--retry",
-                "60",
-                "--retry-all-errors",
-                "--retry-delay",
-                "5",
-                "--connect-timeout",
-                "30",
-                "-o",
-                str(naip_path),
-                naip_url,
-            ],
-            check=False,
-        )
-        if result.returncode != 0:
-            msg = f"NAIP download failed with curl exit {result.returncode}"
+
+        def _naip_curl(extra: list[str]) -> int:
+            return subprocess.run(
+                [
+                    curl,
+                    "-L",
+                    "--fail",
+                    "--retry",
+                    "20",
+                    "--retry-all-errors",
+                    "--retry-delay",
+                    "4",
+                    "--connect-timeout",
+                    "30",
+                    *extra,
+                    "-o",
+                    str(naip_path),
+                    naip_url,
+                ],
+                check=False,
+            ).returncode
+
+        code = _naip_curl([])
+        if code != 0:
+            naip_path.unlink(missing_ok=True)
+            code = _naip_curl(["--resolve", "imagery.nationalmap.gov:443:52.85.132.113"])
+        if (
+            code != 0
+            or not naip_path.is_file()
+            or not naip_path.read_bytes()[:4].startswith((b"II*\x00", b"MM\x00*"))
+        ):
+            msg = f"NAIP download failed with curl exit {code}"
             raise RuntimeError(msg)
     stats = json.loads(STATS.read_text(encoding="utf-8"))
     device = torch.device(args.device or ("mps" if torch.backends.mps.is_available() else "cpu"))
