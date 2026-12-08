@@ -32,7 +32,7 @@ CACHE = Path("/Volumes/AI/earthmark/tiles")
 NAIP_SERVICE = (
     "https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPImagery/ImageServer/exportImage"
 )
-NAIP_SIZE = 2048
+NAIP_SIZE = 1024
 
 
 def _crop_geo(dataset: rasterio.DatasetReader, window: Window) -> tuple[float, float, float, float]:

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import sys
@@ -17,8 +18,14 @@ THRESHOLD = "0.5"
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--shard", type=int, default=0)
+    parser.add_argument("--shards", type=int, default=1)
+    args = parser.parse_args()
     tiles = json.loads(TILES.read_text(encoding="utf-8"))
     for index, tile in enumerate(tiles):
+        if index % args.shards != args.shard:
+            continue
         name = f"az_tile_{index:05d}"
         out = STATE / "tiles" / f"{name}.json"
         if out.is_file():
