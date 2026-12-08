@@ -583,3 +583,20 @@ were dominated by canyon rims, washes, and modern urban grids; the output is a
 field-verification queue, not confirmed sites. No candidate was promoted to a
 discovery claim. The joint 384 px detector reached AUC 0.903 but its full-tile
 box head collapsed (IoU <0.02), so it is retained only as a presence model.
+
+### Native 1 m DEM tile loop (2026-12-07)
+
+The 10 km grid screen was retired; it cannot resolve a room block. The active
+scanner streams **every Arizona 1 m 3DEP DEM tile** at native resolution, one
+tile at a time, with raw TIFFs on `/Volumes/AI` and deleted after inference.
+The filtered inventory is **4,438 tiles (0.845 TB)**; measured throughput on the
+Flagstaff test tile is **20–40 windows/s, 29–57 s per 10 km tile**. The full
+sequential pass is roughly **35–45 hours**.
+
+Each tile is scanned in 300 m windows at 1 m with the 384 px joint
+presence/box detector; candidate boxes are written per tile under
+`runs/statewide/`. The scanner is DEM-only (NAIP channels are zero), so its
+candidate precision is a domain-shift unknown and is **not** a discovery list
+until the per-tile queue is triaged against imagery. The tile loop is
+`scripts/native_tile_loop.py`; the per-tile worker is
+`scripts/native_tile_scan.py`.

@@ -1,0 +1,148 @@
+#!/usr/bin/env python
+# ruff: file-ignore[suspicious-subprocess-import, subprocess-without-shell-equals-true]
+"""Native-resolution scan of a 1 m DEM tile, one window at a time."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import numpy as np  # ruff: ignore[module-import-not-at-top-of-file]
+import rasterio  # ruff: ignore[module-import-not-at-top-of-file]
+import torch  # ruff: ignore[module-import-not-at-top-of-file]
+from pyproj import Transformer  # ruff: ignore[module-import-not-at-top-of-file]
+from rasterio.windows import Window  # ruff: ignore[module-import-not-at-top-of-file]
+
+from earthmark.frontier.instance_data import apply_instance_stats  # ruff: ignore[module-import-not-at-top-of-file]
+from earthmark.frontier.views import derive_views, resize_views  # ruff: ignore[module-import-not-at-top-of-file]
+from train_site_detector import _model  # ruff: ignore[module-import-not-at-top-of-file, import-private-name]
+
+MODEL = ROOT / "runs/osm_sites/site_detector.pt"
+STATS = ROOT / "data/frontier/raw/arizona/instance_stats.json"
+CACHE = Path("/Volumes/AI/earthmark/tiles")
+
+
+def _crop_geo(dataset: rasterio.DatasetReader, window: Window) -> tuple[float, float, float, float]:
+    transform = dataset.window_transform(window)
+    left, top = transform * (0, 0)
+    right, bottom = transform * (window.width, window.height)
+    transformer = Transformer.from_crs(dataset.crs, "EPSG:4326", always_xy=True)
+    lon0, lat1 = transformer.transform(left, top)
+    lon1, lat0 = transformer.transform(right, bottom)
+    return float(lon0), float(lat0), float(lon1), float(lat1)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", required=True)
+    parser.add_argument("--name", required=True)
+    parser.add_argument("--stride", type=int, default=300)
+    parser.add_argument("--window", type=int, default=300)
+    parser.add_argument("--threshold", type=float, default=0.5)
+    parser.add_argument("--device", default=None)
+    args = parser.parse_args()
+    CACHE.mkdir(parents=True, exist_ok=True)
+    path = CACHE / f"{args.name}.tif"
+    if not path.is_file():
+        import shutil
+        import subprocess
+
+        curl = shutil.which("curl")
+        if curl is None:
+            msg = "curl is required"
+            raise RuntimeError(msg)
+        print(f"downloading {args.url}")
+        path.unlink(missing_ok=True)
+        result = subprocess.run(
+            [
+                curl,
+                "-L",
+                "--fail",
+                "--retry",
+                "12",
+                "--retry-all-errors",
+                "--retry-delay",
+                "2",
+                "-o",
+                str(path),
+                args.url,
+            ],
+            check=False,
+        )
+        if result.returncode != 0:
+            msg = f"download failed with curl exit {result.returncode}"
+            raise RuntimeError(msg)
+    print("opened", path, path.stat().st_size / 1e6, "MB")
+    stats = json.loads(STATS.read_text(encoding="utf-8"))
+    device = torch.device(args.device or ("mps" if torch.backends.mps.is_available() else "cpu"))
+    model = _model().to(device)
+    checkpoint = torch.load(MODEL, map_location=device, weights_only=False)
+    model.load_state_dict(checkpoint["model"])
+    model.eval()
+    records = []
+    started = time.time()
+    count = 0
+    with rasterio.open(path) as dataset:
+        for y in range(0, dataset.height - args.window + 1, args.stride):
+            for x in range(0, dataset.width - args.window + 1, args.stride):
+                dem = dataset.read(
+                    1,
+                    window=Window(x, y, args.window, args.window),  # ty: ignore[too-many-positional-arguments]
+                ).astype(np.float32)
+                if not np.isfinite(dem).any():
+                    continue
+                nan_mask = ~np.isfinite(dem)
+                dem[nan_mask] = float(np.nanmedian(dem))
+                terrain = derive_views(dem, 1.0, fast=False)
+                views = np.concatenate(
+                    [resize_views(terrain[:6], 384), np.zeros((4, 384, 384), dtype=np.float32)],
+                    axis=0,
+                )
+                views = apply_instance_stats(views, stats)
+                tensor = torch.from_numpy(views[None].astype(np.float32)).to(device)
+                with torch.no_grad():
+                    logits = model(tensor)
+                    probability = float(torch.softmax(logits[:, :2], dim=1)[0, 1].cpu())
+                count += 1
+                if probability >= args.threshold:
+                    bbox = torch.sigmoid(logits[0, 2:]).cpu().numpy()
+                    lon0, lat0, lon1, lat1 = _crop_geo(
+                        dataset,
+                        Window(x, y, args.window, args.window),  # ty: ignore[too-many-positional-arguments]
+                    )
+                    bx0, by0, bx1, by1 = [float(v) for v in bbox]
+                    records.append(
+                        {
+                            "name": args.name,
+                            "probability": probability,
+                            "window": [x, y],
+                            "bbox_lonlat": [
+                                lon0 + bx0 * (lon1 - lon0),
+                                lat1 - by1 * (lat1 - lat0),
+                                lon0 + bx1 * (lon1 - lon0),
+                                lat1 - by0 * (lat1 - lat0),
+                            ],
+                        }
+                    )
+                if count % 100 == 0:
+                    elapsed = time.time() - started
+                    print(
+                        f"{count} windows {elapsed:.1f}s {count / max(elapsed, 1e-6):.2f}/s "
+                        f"hits={len(records)}",
+                        flush=True,
+                    )
+    out = ROOT / "runs/statewide" / f"{args.name}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
+    print(f"done {count} windows {time.time() - started:.1f}s hits={len(records)} -> {out}")
+
+
+if __name__ == "__main__":
+    main()
