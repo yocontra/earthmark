@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import override
@@ -25,7 +26,7 @@ from build_osm_presence_dataset import (  # ruff: ignore[module-import-not-at-to
 )
 from earthmark.frontier.crops import crop_meta  # ruff: ignore[module-import-not-at-top-of-file]
 
-PRESENCE = ROOT / "runs/osm_sites/presence"
+PRESENCE = Path(os.environ.get("PRESENCE_DIR", ROOT / "runs/osm_sites/presence"))
 LABELS = ROOT / "runs/osm_sites/labels_arch.geojson"
 CLUSTER_FETCH = ROOT / "runs/discovery/cluster_fetch_100.json"
 STATS = ROOT / "data/frontier/raw/arizona/instance_stats.json"

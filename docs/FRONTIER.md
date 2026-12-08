@@ -569,3 +569,17 @@ is the failure point. No actual new site resulted.
 
 Artifacts: `scripts/build_osm_presence_dataset.py`,
 `scripts/train_presence_classifier.py`, `runs/osm_sites/presence_scan.json`.
+
+### Presence + bbox regressor and sliding scan (2026-12-07)
+
+A 128 m site-centered bbox regressor trained on the OSM archaeological polygons
+reached **0.451 site-bbox IoU** on the spatial holdout, versus 0.086 for the
+generic site segmenter. The 512 px presence classifier reached **0.880–0.896
+AUC**. A 3×3 sliding scan combines them: presence selects a 128 m window and the
+regressor supplies its box.
+
+The scan produced a private ranked candidate list. The high-probability boxes
+were dominated by canyon rims, washes, and modern urban grids; the output is a
+field-verification queue, not confirmed sites. No candidate was promoted to a
+discovery claim. The joint 384 px detector reached AUC 0.903 but its full-tile
+box head collapsed (IoU <0.02), so it is retained only as a presence model.

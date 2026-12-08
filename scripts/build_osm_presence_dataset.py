@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -12,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 import numpy as np  # ruff: ignore[module-import-not-at-top-of-file]
+from shapely.geometry import shape  # ruff: ignore[module-import-not-at-top-of-file]
 
 from earthmark.frontier.crops import (  # ruff: ignore[module-import-not-at-top-of-file]
     build_bounds_views,
@@ -27,7 +29,7 @@ CLUSTER_FETCH = ROOT / "runs/discovery/cluster_fetch_100.json"
 BLIND_FETCH = ROOT / "runs/discovery/blindspot_fetch.json"
 STATS = ROOT / "data/frontier/raw/arizona/instance_stats.json"
 OUT = ROOT / "runs/osm_sites/presence"
-SIZE = 512
+SIZE = 256
 HALF_M = 64.0
 
 
@@ -53,12 +55,39 @@ def _negatives() -> list[str]:
     return names
 
 
+def _bbox(crop: str, geometry: Any) -> np.ndarray:
+    from pyproj import Transformer
+    from shapely.ops import transform
+
+    meta = crop_meta(ROOT, crop)
+    west, south, east, north = projected_bounds(meta)
+    cx, cy = (west + east) / 2, (south + north) / 2
+    left, top = cx - HALF_M, cy + HALF_M
+    projected = transform(
+        Transformer.from_crs("EPSG:4326", "EPSG:32612", always_xy=True).transform,
+        shape(geometry),
+    )
+    minx, miny, maxx, maxy = projected.bounds
+    x0 = (minx - left) / (2 * HALF_M) * SIZE
+    x1 = (maxx - left) / (2 * HALF_M) * SIZE
+    y0 = (top - maxy) / (2 * HALF_M) * SIZE
+    y1 = (top - miny) / (2 * HALF_M) * SIZE
+    return np.clip(np.array([x0, y0, x1, y1], dtype=np.float32) / SIZE, 0.0, 1.0)
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--size", type=int, default=256)
+    parser.add_argument("--out", type=Path, default=OUT)
+    args = parser.parse_args()
+    global SIZE  # ruff: ignore[global-statement]
+    SIZE = args.size
+    out_root = args.out
     stats = json.loads(STATS.read_text(encoding="utf-8"))
     fetch = {row["name"] for row in json.loads(FETCH.read_text(encoding="utf-8")) if row.get("dem")}
     labels = json.loads(LABELS.read_text(encoding="utf-8"))["features"]
     records: list[dict[str, Any]] = []
-    OUT.mkdir(parents=True, exist_ok=True)
+    out_root.mkdir(parents=True, exist_ok=True)
     for feature in labels:
         crop = str(feature["properties"]["crop"])
         if crop not in fetch:
@@ -68,10 +97,14 @@ def main() -> None:
         except (FileNotFoundError, ValueError) as exc:
             records.append({"crop": crop, "error": str(exc)})
             continue
-        out = OUT / "positive" / f"{crop}.npz"
+        out = out_root / "positive" / f"{crop}.npz"
         out.parent.mkdir(parents=True, exist_ok=True)
+        bbox = _bbox(crop, feature["geometry"])
         np.savez_compressed(
-            out, views=views.astype(np.float32), label=np.array([1], dtype=np.int64)
+            out,
+            views=views.astype(np.float32),
+            label=np.array([1], dtype=np.int64),
+            bbox=bbox,
         )
         records.append({"crop": crop, "label": 1, "path": str(out)})
         print(f"[pos] {crop}")
@@ -81,14 +114,17 @@ def main() -> None:
         except (FileNotFoundError, ValueError) as exc:
             records.append({"crop": crop, "error": str(exc)})
             continue
-        out = OUT / "negative" / f"{crop}.npz"
+        out = out_root / "negative" / f"{crop}.npz"
         out.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(
-            out, views=views.astype(np.float32), label=np.array([0], dtype=np.int64)
+            out,
+            views=views.astype(np.float32),
+            label=np.array([0], dtype=np.int64),
+            bbox=np.zeros((4,), dtype=np.float32),
         )
         records.append({"crop": crop, "label": 0, "path": str(out)})
         print(f"[neg] {crop}")
-    (OUT.parent / "presence_manifest.json").write_text(
+    (out_root.parent / "presence_manifest.json").write_text(
         json.dumps(records, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     print("wrote", len(records))
