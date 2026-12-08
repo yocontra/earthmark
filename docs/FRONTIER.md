@@ -551,3 +551,21 @@ review remains negative.
 The hard limit is now measured: 15 hand-labeled sites plus 73 coarse OSM
 polygons are insufficient for wall/complex generalization; a wall-scale,
 polygon-level labeled set or survey-grade LiDAR over candidate AOIs is required.
+
+### Archaeological-only OSM presence classifier (2026-12-07)
+
+Corrected the 548-polygon experiment: the previous run used only 80 polygons
+and 1 m DEM. The archaeological-only set (`historic=archaeological_site` or
+`ruins`, area 10–50,000 m²) contains 353 polygons; 186 had 3DEP/NAIP coverage.
+A 10-channel ResNet-18 site-presence classifier was trained on 151 site
+crops + 4× repeated negatives, with a spatial 5 km-grid holdout of 35 sites.
+Best holdout AUC was `0.896` (epoch 11); this is a real site-context signal.
+
+The classifier was scanned over the 65 AOIs. Its top ten probabilities
+(`0.91–0.998`) were all false on review: canyon rims, washes, roads, and
+cliff benches. The classifier learned site-context (canyons, benches), not a
+wall/complex bounding box; the localization model still supplies the bbox and
+is the failure point. No actual new site resulted.
+
+Artifacts: `scripts/build_osm_presence_dataset.py`,
+`scripts/train_presence_classifier.py`, `runs/osm_sites/presence_scan.json`.
