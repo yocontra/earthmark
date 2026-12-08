@@ -600,3 +600,19 @@ candidate precision is a domain-shift unknown and is **not** a discovery list
 until the per-tile queue is triaged against imagery. The tile loop is
 `scripts/native_tile_loop.py`; the per-tile worker is
 `scripts/native_tile_scan.py`.
+
+### Hard-negative retraining and native v2 (2026-12-07)
+
+The original OSM site detector scored a farmstead and a desert wash at
+`1.0000` with real NAIP. I rebuilt the 186 OSM positive crops, rebuilt the
+384 px detector set, and added 15 native-scan candidates as hard negatives
+(farm fields, washes, and rural compounds). Twenty epochs on CPU/MPS produced
+a lower validation AUC (`0.873`) but suppressed those false candidates from
+`1.0000` to **0.0000–0.1927** with real NAIP. The bbox head remained weak.
+
+The native scanner now runs with the retrained checkpoint at threshold `0.5`
+and CPU inference (the MPS compiler became unreliable after training). First
+tile throughput is ~60 s/tile; the 4,438-tile pass is roughly 74 hours. A fresh
+triage queue is in `runs/statewide/triage.json`; v1 candidate artifacts were
+left in `runs/statewide/legacy_v1/` for comparison. No candidate is promoted
+until it survives NAIP review.

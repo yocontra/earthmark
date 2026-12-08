@@ -60,24 +60,34 @@ def main() -> None:
             raise RuntimeError(msg)
         print(f"downloading {args.url}")
         path.unlink(missing_ok=True)
-        result = subprocess.run(
-            [
-                curl,
-                "-L",
-                "--fail",
-                "--retry",
-                "12",
-                "--retry-all-errors",
-                "--retry-delay",
-                "2",
-                "-o",
-                str(path),
-                args.url,
-            ],
-            check=False,
-        )
-        if result.returncode != 0:
-            msg = f"download failed with curl exit {result.returncode}"
+
+        def _curl(extra: list[str]) -> int:
+            return subprocess.run(
+                [
+                    curl,
+                    "-L",
+                    "--fail",
+                    "--retry",
+                    "20",
+                    "--retry-all-errors",
+                    "--retry-delay",
+                    "3",
+                    *extra,
+                    "-o",
+                    str(path),
+                    args.url,
+                ],
+                check=False,
+            ).returncode
+
+        code = _curl([])
+        if code != 0:
+            # The local resolver intermittently drops the S3 host after a burst.
+            # A pinned S3 edge keeps the sequential loop moving.
+            path.unlink(missing_ok=True)
+            code = _curl(["--resolve", "prd-tnm.s3.amazonaws.com:443:52.92.206.193"])
+        if code != 0:
+            msg = f"download failed with curl exit {code}"
             raise RuntimeError(msg)
     print("opened", path, path.stat().st_size / 1e6, "MB")
     stats = json.loads(STATS.read_text(encoding="utf-8"))

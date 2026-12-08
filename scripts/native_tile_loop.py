@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / "runs/statewide"
 TILES = STATE / "lidar_dem_tiles.json"
 CACHE = Path("/Volumes/AI/earthmark/tiles")
-THRESHOLD = "0.9999"
+THRESHOLD = "0.5"
 
 
 def main() -> None:
@@ -34,12 +34,18 @@ def main() -> None:
                 name,
                 "--threshold",
                 THRESHOLD,
+                "--device",
+                "cpu",
             ],
             check=False,
             capture_output=True,
             text=True,
             timeout=1800,
         )
+        native_out = STATE / f"{name}.json"
+        if not native_out.is_file():
+            print(f"failed {name}: {result.stderr[-300:]}", flush=True)
+            continue
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(
             json.dumps(
