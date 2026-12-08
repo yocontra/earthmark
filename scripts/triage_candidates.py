@@ -79,19 +79,46 @@ def _bbox_around(lon: float, lat: float, half_m: float) -> tuple[float, float, f
     return lon - dlon, lat - dlat, lon + dlon, lat + dlat
 
 
+def _field_metrics(naip: np.ndarray) -> tuple[float, float]:
+    """Return (row-periodicity contrast, mean NDVI) from a NAIP patch."""
+    gray = naip[:3].astype(np.float32).mean(axis=0)
+    gray -= gray.mean()
+    gray /= float(gray.std() + 1e-6)
+    window = np.outer(np.hanning(gray.shape[0]), np.hanning(gray.shape[1]))
+    power = np.fft.fftshift(np.abs(np.fft.fft2(gray * window)))
+    height, width = power.shape
+    cy, cx = height // 2, width // 2
+    yy, xx = np.indices(power.shape)
+    freq_y = (yy - cy) / height
+    freq_x = (xx - cx) / width
+    radius = np.sqrt(freq_x**2 + freq_y**2)
+    angle = np.degrees(np.arctan2(freq_y, freq_x)) % 180.0
+    band = (radius >= 0.03) & (radius <= 0.35)
+    bins = []
+    for index in range(18):
+        mask = band & (angle >= index * 10) & (angle < (index + 1) * 10)
+        bins.append(float(power[mask].mean()))
+    values = np.asarray(bins)
+    contrast = float(values.max() / (values.mean() + 1e-9))
+    red, nir = naip[0].astype(np.float32), naip[3].astype(np.float32)
+    ndvi = float(((nir - red) / (nir + red + 1e-6)).mean())
+    return contrast, ndvi
+
+
 def _view(
     bbox: tuple[float, float, float, float],
     *,
     device: torch.device,
     model: torch.nn.Module,
     stats: dict[str, object],
-) -> tuple[float, list[float]]:
+) -> tuple[float, list[float], float, float]:
     dem = _fetch_tiff(DEM, bbox, pixel="F32")[0]
     dem[~np.isfinite(dem)] = float(np.nanmedian(dem))
     terrain = derive_views(dem, 300.0 / 512.0, fast=False)
     naip = _fetch_tiff(NAIP, bbox, pixel="U8")
     if naip.shape[0] == 3:
         naip = np.concatenate([naip, naip.mean(axis=0, keepdims=True)], axis=0)
+    orientation, ndvi = _field_metrics(naip[:4])
     naip = naip[:4] / 255.0
     views = np.concatenate([resize_views(terrain[:6], 384), resize_views(naip, 384)], axis=0)
     views = apply_instance_stats(views, stats)
@@ -100,13 +127,15 @@ def _view(
         logits = model(tensor)
         probability = float(torch.softmax(logits[:, :2], dim=1)[0, 1].cpu())
         bbox_out = torch.sigmoid(logits[0, 2:]).cpu().numpy().tolist()
-    return probability, [float(v) for v in bbox_out]
+    return probability, [float(v) for v in bbox_out], orientation, ndvi
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--top", type=int, default=5)
     parser.add_argument("--out", type=Path, default=ROOT / "runs/statewide/triage.json")
+    parser.add_argument("--min-probability", type=float, default=0.9)
+    parser.add_argument("--max-orientation", type=float, default=1.8)
     args = parser.parse_args()
     stats = json.loads(STATS.read_text(encoding="utf-8"))
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
@@ -128,7 +157,9 @@ def main() -> None:
             seen.add(key)
             bbox = _bbox_around(lon, lat, 150.0)
             try:
-                probability, box = _view(bbox, device=device, model=model, stats=stats)
+                probability, box, orientation, ndvi = _view(
+                    bbox, device=device, model=model, stats=stats
+                )
             except Exception as exc:  # ruff: ignore[blind-except]
                 print(f"{path.stem} fetch failed: {type(exc).__name__}: {exc}")
                 continue
@@ -138,6 +169,11 @@ def main() -> None:
                     "tile": path.stem,
                     "naip_probability": round(probability, 6),
                     "naip_bbox": box,
+                    "orientation_contrast": round(orientation, 4),
+                    "ndvi": round(ndvi, 4),
+                    "field_rejected": bool(
+                        probability < args.min_probability or orientation > args.max_orientation
+                    ),
                     "center_lon": lon,
                     "center_lat": lat,
                 }
