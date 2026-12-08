@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / "runs/statewide"
-TILES = STATE / "lidar_dem_tiles.json"
+TILES = STATE / "lidar_dem_tiles_unique.json"
 CACHE = Path("/Volumes/AI/earthmark/tiles")
 THRESHOLD = "0.5"
 
