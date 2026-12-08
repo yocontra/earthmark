@@ -616,3 +616,15 @@ tile throughput is ~60 s/tile; the 4,438-tile pass is roughly 74 hours. A fresh
 triage queue is in `runs/statewide/triage.json`; v1 candidate artifacts were
 left in `runs/statewide/legacy_v1/` for comparison. No candidate is promoted
 until it survives NAIP review.
+
+### Native-domain hard negatives (2026-12-08)
+
+The NAIP-backed scanner still saturated at 894/1,089 windows. I harvested 30
+windows from the scanner's own output and retrained the same detector as
+native-domain hard negatives. On the held-out Lower Colorado tile the native
+candidate count fell from **894 to 1**, while the triage classifier continued
+to reject the remaining modern-field/urban boxes. This is the first native
+domain-adapted detector; it is conservative, not proven to find new sites.
+
+The 4,438-tile pass is running with this checkpoint, NAIP at 2,048 px per
+10 km tile, one tile at a time. Raw DEM/NAIP are deleted after each tile.

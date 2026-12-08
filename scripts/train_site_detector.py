@@ -29,9 +29,12 @@ INPUT = 384
 
 
 class SiteDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]):
-    def __init__(self, paths: list[Path], *, train: bool, seed: int = 0) -> None:
+    def __init__(
+        self, paths: list[Path], *, train: bool, seed: int = 0, drop_naip: bool = False
+    ) -> None:
         self.paths = paths
         self.train = train
+        self.drop_naip = drop_naip
         self.rng = np.random.default_rng(seed)
 
     def __len__(self) -> int:
@@ -53,6 +56,8 @@ class SiteDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]):
                 x0, y0, x1, y1 = bbox
                 bbox = np.array([x0, 1 - y1, x1, 1 - y0], dtype=np.float32)
             views += self.rng.normal(0, 0.01, size=views.shape).astype(np.float32)
+        if self.drop_naip:
+            views[6:] = 0.0
         return (
             torch.from_numpy(np.ascontiguousarray(views)),
             torch.tensor(label, dtype=torch.long),
@@ -88,7 +93,7 @@ def _split() -> tuple[list[Path], list[Path], list[Path], list[Path]]:
     hold = set(unique[::5])
     pos_train = [p for p in pos if key.get(p.stem) not in hold]
     pos_val = [p for p in pos if key.get(p.stem) in hold]
-    hard = [p for p in neg if p.stem.startswith("scan_neg")]
+    hard = [p for p in neg if p.stem.startswith(("scan_neg", "native_neg"))]
     regular = [p for p in neg if p not in hard]
     neg_train = regular[::5] + hard * 8
     neg_val = [p for p in regular if p not in neg_train] + hard
@@ -141,16 +146,24 @@ def main() -> None:
     parser.add_argument("--batch", type=int, default=8)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--device", default=None)
+    parser.add_argument("--dem-only", action="store_true")
+    parser.add_argument("--out", type=Path, default=OUT)
     args = parser.parse_args()
     device = torch.device(args.device or ("mps" if torch.backends.mps.is_available() else "cpu"))
     pos_train, pos_val, neg_train, neg_val = _split()
     train_paths = pos_train + neg_train * 4
     val_paths = pos_val + neg_val
     train_loader = DataLoader(
-        SiteDataset(train_paths, train=True), batch_size=args.batch, shuffle=True, num_workers=0
+        SiteDataset(train_paths, train=True, drop_naip=args.dem_only),
+        batch_size=args.batch,
+        shuffle=True,
+        num_workers=0,
     )
     val_loader = DataLoader(
-        SiteDataset(val_paths, train=False), batch_size=args.batch, shuffle=False, num_workers=0
+        SiteDataset(val_paths, train=False, drop_naip=args.dem_only),
+        batch_size=args.batch,
+        shuffle=False,
+        num_workers=0,
     )
     print(f"train {len(train_paths)} pos={len(pos_train)} val {len(val_paths)} pos={len(pos_val)}")
     model = _model().to(device)
@@ -186,7 +199,10 @@ def main() -> None:
         )
         if score > best:
             best = score
-            torch.save({"model": model.state_dict(), "auc": auc, "iou": iou, "input": INPUT}, OUT)
+            torch.save(
+                {"model": model.state_dict(), "auc": auc, "iou": iou, "input": INPUT},
+                args.out,
+            )
     print("best", best)
 
 

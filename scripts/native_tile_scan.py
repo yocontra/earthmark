@@ -18,6 +18,8 @@ import numpy as np  # ruff: ignore[module-import-not-at-top-of-file]
 import rasterio  # ruff: ignore[module-import-not-at-top-of-file]
 import torch  # ruff: ignore[module-import-not-at-top-of-file]
 from pyproj import Transformer  # ruff: ignore[module-import-not-at-top-of-file]
+from rasterio.enums import Resampling  # ruff: ignore[module-import-not-at-top-of-file]
+from rasterio.warp import transform_bounds  # ruff: ignore[module-import-not-at-top-of-file]
 from rasterio.windows import Window  # ruff: ignore[module-import-not-at-top-of-file]
 
 from earthmark.frontier.instance_data import apply_instance_stats  # ruff: ignore[module-import-not-at-top-of-file]
@@ -27,6 +29,10 @@ from train_site_detector import _model  # ruff: ignore[module-import-not-at-top-
 MODEL = ROOT / "runs/osm_sites/site_detector.pt"
 STATS = ROOT / "data/frontier/raw/arizona/instance_stats.json"
 CACHE = Path("/Volumes/AI/earthmark/tiles")
+NAIP_SERVICE = (
+    "https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPImagery/ImageServer/exportImage"
+)
+NAIP_SIZE = 2048
 
 
 def _crop_geo(dataset: rasterio.DatasetReader, window: Window) -> tuple[float, float, float, float]:
@@ -47,6 +53,8 @@ def main() -> None:
     parser.add_argument("--window", type=int, default=300)
     parser.add_argument("--threshold", type=float, default=0.5)
     parser.add_argument("--device", default=None)
+    parser.add_argument("--model", default=str(MODEL))
+    parser.add_argument("--skip-naip", action="store_true")
     args = parser.parse_args()
     CACHE.mkdir(parents=True, exist_ok=True)
     path = CACHE / f"{args.name}.tif"
@@ -62,7 +70,7 @@ def main() -> None:
         path.unlink(missing_ok=True)
 
         def _curl(extra: list[str]) -> int:
-            return subprocess.run(
+            return subprocess.run(  # ty: ignore[no-matching-overload, unsound-return]
                 [
                     curl,
                     "-L",
@@ -90,16 +98,64 @@ def main() -> None:
             msg = f"download failed with curl exit {code}"
             raise RuntimeError(msg)
     print("opened", path, path.stat().st_size / 1e6, "MB")
+    naip_path = CACHE / f"{args.name}_naip.tif"
+    if not args.skip_naip and not naip_path.is_file():
+        import urllib.parse
+
+        with rasterio.open(path) as dataset:
+            west, south, east, north = transform_bounds(dataset.crs, "EPSG:4326", *dataset.bounds)
+        params = {
+            "bbox": f"{west},{south},{east},{north}",
+            "bboxSR": "4326",
+            "imageSR": "32612",
+            "size": f"{NAIP_SIZE},{NAIP_SIZE}",
+            "format": "tiff",
+            "pixelType": "U8",
+            "interpolation": "RSP_Bilinear",
+            "adjustAspectRatio": "false",
+            "f": "image",
+        }
+        naip_url = f"{NAIP_SERVICE}?{urllib.parse.urlencode(params)}"
+        print("fetching NAIP", flush=True)
+        import shutil
+        import subprocess
+
+        curl = shutil.which("curl")
+        if curl is None:
+            msg = "curl is required"
+            raise RuntimeError(msg)
+        result = subprocess.run(
+            [
+                curl,
+                "-L",
+                "--fail",
+                "--retry",
+                "60",
+                "--retry-all-errors",
+                "--retry-delay",
+                "5",
+                "--connect-timeout",
+                "30",
+                "-o",
+                str(naip_path),
+                naip_url,
+            ],
+            check=False,
+        )
+        if result.returncode != 0:
+            msg = f"NAIP download failed with curl exit {result.returncode}"
+            raise RuntimeError(msg)
     stats = json.loads(STATS.read_text(encoding="utf-8"))
     device = torch.device(args.device or ("mps" if torch.backends.mps.is_available() else "cpu"))
     model = _model().to(device)
-    checkpoint = torch.load(MODEL, map_location=device, weights_only=False)
+    checkpoint = torch.load(args.model, map_location=device, weights_only=False)
     model.load_state_dict(checkpoint["model"])
     model.eval()
     records = []
     started = time.time()
     count = 0
     with rasterio.open(path) as dataset:
+        naip_ds = None if args.skip_naip else rasterio.open(naip_path)
         for y in range(0, dataset.height - args.window + 1, args.stride):
             for x in range(0, dataset.width - args.window + 1, args.stride):
                 dem = dataset.read(
@@ -111,10 +167,21 @@ def main() -> None:
                 nan_mask = ~np.isfinite(dem)
                 dem[nan_mask] = float(np.nanmedian(dem))
                 terrain = derive_views(dem, 1.0, fast=False)
-                views = np.concatenate(
-                    [resize_views(terrain[:6], 384), np.zeros((4, 384, 384), dtype=np.float32)],
-                    axis=0,
-                )
+                if naip_ds is None:
+                    naip = np.zeros((4, 384, 384), dtype=np.float32)
+                else:
+                    nx = round(x / dataset.width * naip_ds.width)
+                    ny = round(y / dataset.height * naip_ds.height)
+                    nw = max(2, round(args.window / dataset.width * naip_ds.width))
+                    naip = naip_ds.read(
+                        out_shape=(4, 384, 384),
+                        window=Window(nx, ny, nw, nw),  # ty: ignore[too-many-positional-arguments]
+                        resampling=Resampling.bilinear,
+                    ).astype(np.float32)
+                    if naip.shape[0] == 3:
+                        naip = np.concatenate([naip, naip.mean(axis=0, keepdims=True)], axis=0)
+                    naip = np.clip(naip[:4] / 255.0, 0, 1)
+                views = np.concatenate([resize_views(terrain[:6], 384), naip], axis=0)
                 views = apply_instance_stats(views, stats)
                 tensor = torch.from_numpy(views[None].astype(np.float32)).to(device)
                 with torch.no_grad():
