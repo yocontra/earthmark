@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / "runs/statewide"
 TILES = STATE / "lidar_dem_tiles_unique.json"
-CACHE = ROOT / "runs/statewide/cache"
+CACHE = Path("/Volumes/Media/earthmark_tiles")
 THRESHOLD = "0.5"
 
 
@@ -31,24 +31,30 @@ def main() -> None:
         if out.is_file():
             continue
         print(f"[{index}/{len(tiles)}] {tile['title']}", flush=True)
-        result = subprocess.run(
-            [
-                sys.executable,
-                str(ROOT / "scripts/native_tile_scan.py"),
-                "--url",
-                tile["url"],
-                "--name",
-                name,
-                "--threshold",
-                THRESHOLD,
-                "--device",
-                "cpu",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=1800,
-        )
+        try:
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts/native_tile_scan.py"),
+                    "--url",
+                    tile["url"],
+                    "--name",
+                    name,
+                    "--threshold",
+                    THRESHOLD,
+                    "--device",
+                    "cpu",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=1800,
+            )
+        except subprocess.TimeoutExpired:
+            print(f"timeout {name}", flush=True)
+            (CACHE / f"{name}.tif").unlink(missing_ok=True)
+            (CACHE / f"{name}_naip.tif").unlink(missing_ok=True)
+            continue
         native_out = STATE / f"{name}.json"
         if not native_out.is_file():
             print(f"failed {name}: {result.stderr[-300:]}", flush=True)
