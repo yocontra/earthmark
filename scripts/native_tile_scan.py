@@ -88,10 +88,10 @@ def main() -> None:
                 check=False,
             ).returncode
 
-        code = _curl(["--resolve", "prd-tnm.s3.amazonaws.com:443:52.92.206.193"])
+        code = _curl([])
         if code != 0:
             path.unlink(missing_ok=True)
-            code = _curl([])
+            code = _curl(["--resolve", "prd-tnm.s3.amazonaws.com:443:52.92.206.193"])
         if code != 0:
             msg = f"download failed with curl exit {code}"
             raise RuntimeError(msg)
@@ -144,10 +144,10 @@ def main() -> None:
                 check=False,
             ).returncode
 
-        code = _naip_curl(["--resolve", "imagery.nationalmap.gov:443:52.85.132.113"])
+        code = _naip_curl([])
         if code != 0:
             naip_path.unlink(missing_ok=True)
-            code = _naip_curl([])
+            code = _naip_curl(["--resolve", "imagery.nationalmap.gov:443:52.85.132.113"])
         if (
             code != 0
             or not naip_path.is_file()
