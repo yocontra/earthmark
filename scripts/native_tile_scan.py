@@ -130,10 +130,10 @@ def main() -> None:
                     "-L",
                     "--fail",
                     "--retry",
-                    "20",
+                    "3",
                     "--retry-all-errors",
                     "--retry-delay",
-                    "4",
+                    "1",
                     "--connect-timeout",
                     "30",
                     *extra,
@@ -153,8 +153,8 @@ def main() -> None:
             or not naip_path.is_file()
             or not naip_path.read_bytes()[:4].startswith((b"II*\x00", b"MM\x00*"))
         ):
-            msg = f"NAIP download failed with curl exit {code}"
-            raise RuntimeError(msg)
+            print(f"NAIP unavailable (curl {code}); continuing with zero NAIP", flush=True)
+            naip_path.unlink(missing_ok=True)
     stats = json.loads(STATS.read_text(encoding="utf-8"))
     device = torch.device(args.device or ("mps" if torch.backends.mps.is_available() else "cpu"))
     model = _model().to(device)
@@ -165,7 +165,7 @@ def main() -> None:
     started = time.time()
     count = 0
     with rasterio.open(path) as dataset:
-        naip_ds = None if args.skip_naip else rasterio.open(naip_path)
+        naip_ds = None if args.skip_naip or not naip_path.is_file() else rasterio.open(naip_path)
         for y in range(0, dataset.height - args.window + 1, args.stride):
             for x in range(0, dataset.width - args.window + 1, args.stride):
                 dem = dataset.read(
