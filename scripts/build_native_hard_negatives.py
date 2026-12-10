@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -18,7 +19,7 @@ from rasterio.windows import Window  # ruff: ignore[module-import-not-at-top-of-
 from earthmark.frontier.instance_data import apply_instance_stats  # ruff: ignore[module-import-not-at-top-of-file]
 from earthmark.frontier.views import derive_views, resize_views  # ruff: ignore[module-import-not-at-top-of-file]
 
-CACHE = Path("/Volumes/AI/earthmark/tiles")
+CACHE = Path(os.environ.get("EARTHMARK_TILE_CACHE", ROOT / "runs/statewide/cache"))
 NAME = "az_tile_naip_test2"
 CANDIDATES = ROOT / "runs/statewide" / f"{NAME}.json"
 STATS = ROOT / "data/frontier/raw/arizona/instance_stats.json"

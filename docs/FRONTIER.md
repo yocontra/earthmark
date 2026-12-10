@@ -588,10 +588,10 @@ box head collapsed (IoU <0.02), so it is retained only as a presence model.
 
 The 10 km grid screen was retired; it cannot resolve a room block. The active
 scanner streams **every Arizona 1 m 3DEP DEM tile** at native resolution, one
-tile at a time, with raw TIFFs on `/Volumes/AI` and deleted after inference.
-The filtered inventory is **4,438 tiles (0.845 TB)**; measured throughput on the
-Flagstaff test tile is **20–40 windows/s, 29–57 s per 10 km tile**. The full
-sequential pass is roughly **35–45 hours**.
+tile at a time, with raw TIFFs written to a configurable transient cache and
+deleted after inference. The deduplicated inventory is **2,988 unique tile
+footprints**; measured throughput on the Flagstaff test tile is **20–40
+windows/s, 29–57 s per 10 km tile** before download variance.
 
 Each tile is scanned in 300 m windows at 1 m with the 384 px joint
 presence/box detector; candidate boxes are written per tile under
@@ -628,3 +628,31 @@ domain-adapted detector; it is conservative, not proven to find new sites.
 
 The 4,438-tile pass is running with this checkpoint, NAIP at 2,048 px per
 10 km tile, one tile at a time. Raw DEM/NAIP are deleted after each tile.
+
+### Final statewide pass and audit loop (2026-12-10)
+
+The Arizona pass is complete: **2,988 unique 10 km 3DEP DEM tiles** were
+processed at native resolution. The scanner emitted **668,736** raw candidate
+boxes. Automated triage re-scored the top three per tile (**8,159** candidates)
+against real NAIP/DEM and applied the field gate.
+
+Two visual audit batches of obvious false positives were fed back as detector
+negatives:
+
+| Stage | Field-gate candidates | Evidence |
+|---|---:|---|
+| Initial triage | 7,259 | 8,159 rescored; 89% kept |
+| After 24 audited negatives | 821 | valley AUC 0.9376; audited-negative mean 0.0003 |
+| After second 24 | 45 | valley AUC 0.9177; all 24 second-batch negatives suppressed |
+
+The 45-candidate audit found river/water, roads, modern buildings, and
+agricultural fields as obvious false positives; the remaining desert scenes
+are ambiguous and **none is a confirmed archaeological site**. The detector's
+bbox head collapsed to validation IoU 0 after negative-only training, so
+candidate boxes still come from the scanner, not a reliable localizer.
+
+The loop is automated through
+`scripts/ingest_candidate_audit.py` →
+`scripts/train_site_detector.py` → `scripts/triage_tile_worker.py` →
+`scripts/package_candidates.py`. Candidate data are local artifacts under
+`runs/statewide/` and are intentionally gitignored.

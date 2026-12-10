@@ -46,7 +46,7 @@ missing manual polygons/held-out labels, and no field access.
 - A reproducible pipeline for public LiDAR: 3DEP 1 m DEM → hillshade, slope, 10 m local relief model → 3-band terrain stack → ranked candidates.
 - A candidate detector, not a classifier of archaeological meaning. Every output is a place for a human to look.
 - An open evaluation harness with held-out folds, false-positive rates, and explicit failure cases.
-- Current work: audited manual labeling on 7 verified crops and strict evaluation of the frontier stack.
+- Current work: a completed statewide negative-result campaign over 2,988 unique Arizona 1 m DEM tiles. Triage produced 8,159 rescored candidates; two audited negative batches reduced the field-gate output from 7,259 to 45. No candidate has been verified in the field.
 - An archived pilot on Arizona: 15 configured AOIs, terrain built for 13, trained on 47 weak labels and evaluated on 4 records from 3 locations.
 
 ## What this is not

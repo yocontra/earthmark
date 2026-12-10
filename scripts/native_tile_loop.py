@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -13,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / "runs/statewide"
 TILES = STATE / "lidar_dem_tiles_unique.json"
-CACHE = Path("/Volumes/Media/earthmark_tiles")
+CACHE = Path(os.environ.get("EARTHMARK_TILE_CACHE", ROOT / "runs/statewide/cache"))
 THRESHOLD = "0.5"
 
 

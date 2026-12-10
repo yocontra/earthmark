@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -28,7 +29,7 @@ from train_site_detector import _model  # ruff: ignore[module-import-not-at-top-
 
 MODEL = ROOT / "runs/osm_sites/site_detector.pt"
 STATS = ROOT / "data/frontier/raw/arizona/instance_stats.json"
-CACHE = Path("/Volumes/Media/earthmark_tiles")
+CACHE = Path(os.environ.get("EARTHMARK_TILE_CACHE", ROOT / "runs/statewide/cache"))
 NAIP_SERVICE = (
     "https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPImagery/ImageServer/exportImage"
 )
