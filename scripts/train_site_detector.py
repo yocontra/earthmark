@@ -93,7 +93,7 @@ def _split() -> tuple[list[Path], list[Path], list[Path], list[Path]]:
     hold = set(unique[::5])
     pos_train = [p for p in pos if key.get(p.stem) not in hold]
     pos_val = [p for p in pos if key.get(p.stem) in hold]
-    hard = [p for p in neg if p.stem.startswith(("scan_neg", "native_neg"))]
+    hard = [p for p in neg if p.stem.startswith(("scan_neg", "native_neg", "candidate_fp"))]
     regular = [p for p in neg if p not in hard]
     neg_train = regular[::5] + hard * 8
     neg_val = [p for p in regular if p not in neg_train] + hard
