@@ -35,6 +35,7 @@ from earthmark.infer import (
     write_candidates,
     write_prob_grid,
 )
+from earthmark.jsonio import write_json
 from earthmark.model import (
     PATCH_THRESHOLD,
     UNET_LOW_THRESHOLD,
@@ -47,7 +48,6 @@ from earthmark.model import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
     from pathlib import Path
 
     import torch
@@ -81,13 +81,6 @@ def _existing_ancestor(path: Path) -> Path:
 def _safe_name(value: str) -> str:
     cleaned = "".join(char if char.isalnum() or char in {"-", "_"} else "_" for char in value)
     return cleaned or "tile"
-
-
-def _write_json(path: Path, payload: Mapping[str, object]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-    tmp.replace(path)
 
 
 def _load_manifest(
@@ -424,7 +417,7 @@ def _screen_sync(
                 "stack_size": size,
                 "stack_mtime": mtime,
             }
-            _write_json(manifest_path, manifest)
+            write_json(manifest_path, manifest)
             failed += 1
             processed += 1
             continue
@@ -445,7 +438,7 @@ def _screen_sync(
         }
         entries[tile_id] = entry
         manifest["updated_at"] = datetime.now(UTC).isoformat()
-        _write_json(manifest_path, manifest)
+        write_json(manifest_path, manifest)
         processed += 1
         if status == "skipped_nodata":
             skipped += 1
@@ -480,7 +473,7 @@ def _screen_sync(
         "tiles_per_hour": (processed / total_elapsed * 3600.0) if total_elapsed > 0 else 0.0,
         "created_at": datetime.now(UTC).isoformat(),
     }
-    _write_json(out.with_name(out.stem + "_summary.json"), summary)
+    write_json(out.with_name(out.stem + "_summary.json"), summary)
     LOGGER.info(
         "screen complete: %d candidates from %d tiles in %.1fs",
         len(finalists),

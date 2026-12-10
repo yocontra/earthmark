@@ -9,7 +9,6 @@ use ``tenacity`` with exponential jitter, and downloads stream through
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 from pathlib import Path
@@ -23,6 +22,8 @@ from tenacity import (
     stop_after_attempt,
     wait_exponential_jitter,
 )
+
+from earthmark.hashing import sha256_file
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -74,15 +75,6 @@ def make_client(
         timeout=httpx.Timeout(read_timeout, connect=CONNECT_TIMEOUT_S),
         **kwargs,
     )
-
-
-def sha256_file(path: Path, *, chunk_size: int = CHUNK_SIZE) -> str:
-    """Hash a file without loading it into memory."""
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while block := handle.read(chunk_size):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 async def sha256_path(path: Path) -> str:

@@ -10,7 +10,6 @@ overlay. All heavy work runs in a worker thread behind an async entry point.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import math
 import operator
@@ -44,6 +43,7 @@ from earthmark.hires import (
     UNET_INPUT_PX,
     UNET_WEIGHT,
 )
+from earthmark.jsonio import write_json
 from earthmark.model import (
     NODATA_VALUE,
     PATCH_SIZE,
@@ -65,7 +65,7 @@ from earthmark.model import (
 from earthmark.types import Candidate, Rank
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
     from pathlib import Path
 
 LOGGER = logging.getLogger(__name__)
@@ -109,11 +109,6 @@ CANDIDATE_COLUMNS: Final = (
     "bbox_corner_error_m",
     "ordinal_rank",
 )
-
-
-def _write_json(path: Path, payload: Mapping[str, object]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
 
 
 def _checkpoint_config(path: Path) -> dict[str, object]:
@@ -639,7 +634,7 @@ def _infer_sync(
         stride=stride,
     )
     elapsed = time.perf_counter() - started
-    _write_json(
+    write_json(
         out.with_name(out.stem + "_manifest.json"),
         {
             "aoi": aoi,

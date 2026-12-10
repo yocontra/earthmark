@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from pathlib import Path
+from earthmark.hashing import sha256_file
+
+__all__ = ["SourceTile", "sha256_file"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,13 +49,3 @@ class SourceTile:
         }
         row.update(self.meta)
         return row
-
-
-def sha256_file(path: Path, *, chunk: int = 1 << 20) -> str:
-    import hashlib
-
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(chunk), b""):
-            digest.update(block)
-    return digest.hexdigest()

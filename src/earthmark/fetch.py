@@ -9,7 +9,6 @@ source tile while preserving CRS, transform, and nodata.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import math
 import re
@@ -29,6 +28,7 @@ from rasterio.warp import transform_bounds
 from rasterio.windows import from_bounds
 
 from earthmark.geo import bbox_around, bbox_intersects
+from earthmark.jsonio import write_json
 from earthmark.types import BBox, DemTile, LidarTile
 
 if TYPE_CHECKING:
@@ -98,10 +98,6 @@ def _aoi_bbox(cfg: RegionConfig, aoi: str) -> BBox:
         return entry.bbox
     msg = f"AOI {aoi} defines neither center nor bbox"
     raise FetchError(msg)
-
-
-def _write_json(path: Path, payload: dict[str, object]) -> None:
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def _tile_filename(tile: Tile, extension: str) -> str:
@@ -330,7 +326,7 @@ async def select_dem_for_aoi(cfg: RegionConfig, aoi: str, out_dir: Path) -> Path
             for tile, fraction in ordered
         ],
     }
-    await asyncio.to_thread(_write_json, out / "selected_dem.json", manifest)
+    await asyncio.to_thread(write_json, out / "selected_dem.json", manifest)
     return dest
 
 
@@ -352,7 +348,7 @@ async def fetch_aoi(cfg: RegionConfig, aoi: str, kind: Kind, out_dir: Path) -> l
                 }
             ],
         }
-        await asyncio.to_thread(_write_json, out / "manifest_dem.json", manifest)
+        await asyncio.to_thread(write_json, out / "manifest_dem.json", manifest)
         return [dem]
 
     bbox = _aoi_bbox(cfg, aoi)
@@ -403,9 +399,9 @@ async def fetch_aoi(cfg: RegionConfig, aoi: str, kind: Kind, out_dir: Path) -> l
                 "status": status,
             }
         )
-        await asyncio.to_thread(_write_json, out / "manifest_lidar.json", manifest_lidar)
+        await asyncio.to_thread(write_json, out / "manifest_lidar.json", manifest_lidar)
 
-    await asyncio.to_thread(_write_json, out / "manifest_lidar.json", manifest_lidar)
+    await asyncio.to_thread(write_json, out / "manifest_lidar.json", manifest_lidar)
     if not paths:
         msg = f"every LiDAR tile failed for AOI {aoi}"
         raise FetchError(msg)

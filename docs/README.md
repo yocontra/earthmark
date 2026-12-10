@@ -39,3 +39,10 @@ detail.
 - `artifacts/omni/` holds acceptance artifacts. Only `v21_acceptance.json` is
   current; earlier runs are historical and marked in the index.
 - `images/` holds the figure used by the root README.
+
+## Tooling
+
+- [scripts/README](../scripts/README.md) indexes acquisition, training,
+  screening, and utility scripts.
+- [configs/README](../configs/README.md) maps region, training, frontier, and
+  evaluation configs.

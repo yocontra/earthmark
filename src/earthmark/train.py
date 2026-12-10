@@ -30,6 +30,7 @@ from sklearn.metrics import average_precision_score
 from torch import nn
 from torch.utils.data import DataLoader, Dataset, Subset
 
+from earthmark.jsonio import write_json
 from earthmark.model import (
     UNET_SIZE_MULTIPLE,
     ContextUNet,
@@ -41,7 +42,7 @@ from earthmark.model import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sized
+    from collections.abc import Callable, Sized
     from pathlib import Path
 
     from numpy.lib.npyio import NpzFile
@@ -472,11 +473,6 @@ def _save_checkpoint(
     )
 
 
-def _write_json(path: Path, payload: Mapping[str, object]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-
-
 def _length(dataset: object) -> int:
     return len(cast("Sized", dataset))
 
@@ -641,7 +637,7 @@ def _train_patch_model(
         metrics=metrics,
         epoch=best_epoch,
     )
-    _write_json(out_dir / "metrics.json", metrics)
+    write_json(out_dir / "metrics.json", metrics)
     return metrics
 
 
@@ -882,7 +878,7 @@ def _train_unet_model(
         metrics=metrics,
         epoch=best_epoch,
     )
-    _write_json(out_dir / "metrics.json", metrics)
+    write_json(out_dir / "metrics.json", metrics)
     return metrics
 
 
@@ -955,7 +951,7 @@ def _train_all_sync(
     metrics: dict[str, float] = {f"patch_{key}": value for key, value in patch_metrics.items()}
     metrics.update({f"unet_{key}": value for key, value in unet_metrics.items()})
     metrics["seed"] = float(cfg.seed)
-    _write_json(out_dir / "metrics.json", metrics)
+    write_json(out_dir / "metrics.json", metrics)
     return TrainReport(
         patch_ckpt=patch_run / "best.pt",
         unet_ckpt=unet_run / "best.pt",

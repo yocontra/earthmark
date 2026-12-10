@@ -25,6 +25,7 @@ from shapely.geometry import box
 from shapely.ops import unary_union
 
 from earthmark.geo import bbox_around
+from earthmark.hashing import sha256_file
 from earthmark.hires import HIRES_RESOLUTION_M, aoi_bbox, metric_crs_for, project_geometry
 from earthmark.regions.us_3dep import US3DEP
 from earthmark.terrain import TerrainError, TerrainResult, build_terrain, validate_terrain
@@ -307,14 +308,6 @@ async def preflight_region(
     return report
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(CHUNK_SIZE), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 async def _download_tile(
     client: httpx.AsyncClient,
     url: str,
@@ -406,7 +399,7 @@ async def fetch_aoi_lidar(
         for tile in tiles:
             dest = target_dir / f"{tile.tile_id}.laz"
             await _download_tile(client, tile.url, dest, tile.size_bytes)
-            digest = _sha256_file(dest)
+            digest = sha256_file(dest)
             manifest["tiles"].append(  # type: ignore[union-attr]
                 {
                     "tile_id": tile.tile_id,

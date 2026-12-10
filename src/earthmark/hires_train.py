@@ -21,6 +21,7 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 from shapely import wkt
 
+from earthmark.hashing import sha256_file
 from earthmark.hires import (
     Thresholds,
     aoi_area_km2,
@@ -53,16 +54,6 @@ MAX_DENSITY_PER_KM2: Final[float] = 1.0
 
 class TrainGateError(RuntimeError):
     """Raised when the hi-res training contract cannot be met."""
-
-
-def _sha256_file(path: Path) -> str:
-    import hashlib
-
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 async def train_hires(
@@ -114,7 +105,7 @@ async def train_hires(
         "created_at": datetime.now(UTC).isoformat(),
         "run_id": run_dir.name,
         "git_sha": _git_sha(),
-        "config_hash": _sha256_file(Path("configs/train_az_hires.yaml"))
+        "config_hash": sha256_file(Path("configs/train_az_hires.yaml"))
         if Path("configs/train_az_hires.yaml").exists()
         else "",
         "label_sha256": _sha256_frame(
