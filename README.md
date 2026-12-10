@@ -9,9 +9,13 @@ An experimental open LiDAR pipeline for ancestral earthworks in the US Southwest
 ## Current status
 
 There is no passing detector and no frontier release. The latest strict
-frontier evaluation is `runs/omni/v21/acceptance.json`: `passed: false`, with
+frontier evaluation is `docs/artifacts/omni/v21_acceptance.json`: `passed: false`, with
 **3 of 12 gates passing**. Thresholds are not lowered. The v6 result
-(`runs/omni/v6/acceptance.json`, 4/12) is historical.
+(`docs/artifacts/omni/v6_acceptance.json`, 4/12) is historical.
+
+Large DEM/LiDAR/candidate artifacts are not shipped in git; the small
+acceptance metrics are under `docs/artifacts/`, and the data pipeline requires
+re-fetching public 3DEP/NAIP sources plus the local label exports.
 
 - **Passing gates:** Arizona frozen samples `4/4` (mean box IoU `0.729`);
   Micro-Jev external ECE `0.0277` / Brier `0.0777`.
@@ -86,7 +90,7 @@ These are patch- and chip-level scores. They are not detection precision or reca
 | Rank I precision | 0.0 |
 | Suggestions per matched label | 158 |
 
-The run artifact `runs/patch_unet_test/metrics.json` records `fp_per_km2 = 17.44` because it used a 9 km² denominator. The three 1.5 km-buffer AOI stacks actually cover 34.66 km²; 157 / 34.66 = 4.53 FP/km². The corrected value is used here and in `docs/RESULTS.md`; the artifact is flagged rather than silently edited.
+The run artifact `docs/artifacts/patch_unet_test_metrics.json` records `fp_per_km2 = 17.44` because it used a 9 km² denominator. The three 1.5 km-buffer AOI stacks actually cover 34.66 km²; 157 / 34.66 = 4.53 FP/km². The corrected value is used here and in `docs/RESULTS.md`; the artifact is flagged rather than silently edited.
 
 ### Failure cases
 

@@ -4,6 +4,10 @@ The reference set is the answer key for Earthmark evaluation. It is frozen so a
 model run, a crop rebuild, or a labeler export cannot silently change the data a
 reported score was computed against.
 
+The reference files themselves are local-only and gitignored; the frozen
+manifest is not shipped because it contains private label paths. Reviewers with
+the private data export can reproduce the freeze with the command below.
+
 ## What is frozen
 
 `scripts/freeze_reference_data.py` writes

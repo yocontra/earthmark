@@ -1,0 +1,101 @@
+{
+  "gates": [
+    {
+      "comparator": ">=",
+      "evidence": "",
+      "gate": "chactun_ap",
+      "passed": false,
+      "threshold": 0.65,
+      "value": null
+    },
+    {
+      "comparator": ">=",
+      "evidence": "",
+      "gate": "chactun_iou",
+      "passed": false,
+      "threshold": 0.55,
+      "value": null
+    },
+    {
+      "comparator": ">=",
+      "evidence": "fp_per_km2=0.023",
+      "gate": "arizona_recall",
+      "passed": false,
+      "threshold": 0.6,
+      "value": 0.0185
+    },
+    {
+      "comparator": ">=",
+      "evidence": "",
+      "gate": "arizona_sample_4_4",
+      "passed": false,
+      "threshold": 4.0,
+      "value": 0.0
+    },
+    {
+      "comparator": "<=",
+      "evidence": "scope=synthetic_only",
+      "gate": "micro_jev_ece",
+      "passed": false,
+      "threshold": 0.03,
+      "value": null
+    },
+    {
+      "comparator": "<=",
+      "evidence": "scope=synthetic_only",
+      "gate": "micro_jev_brier",
+      "passed": false,
+      "threshold": 0.1,
+      "value": null
+    },
+    {
+      "comparator": ">=",
+      "evidence": "",
+      "gate": "beats_codex_precision",
+      "passed": false,
+      "threshold": 0.41000000000000003,
+      "value": 0.0116
+    },
+    {
+      "comparator": ">=",
+      "evidence": "",
+      "gate": "beats_codex_recall",
+      "passed": false,
+      "threshold": 0.51,
+      "value": 0.0185
+    },
+    {
+      "comparator": ">=",
+      "evidence": "predicted_fraction=nan",
+      "gate": "uk_recall",
+      "passed": false,
+      "threshold": 0.5,
+      "value": null
+    },
+    {
+      "comparator": ">=",
+      "evidence": "anti-blanket guard",
+      "gate": "uk_precision",
+      "passed": false,
+      "threshold": 0.1,
+      "value": null
+    },
+    {
+      "comparator": ">=",
+      "evidence": "predicted_fraction=nan",
+      "gate": "ireland_recall",
+      "passed": false,
+      "threshold": 0.4,
+      "value": null
+    },
+    {
+      "comparator": ">=",
+      "evidence": "anti-blanket guard",
+      "gate": "ireland_precision",
+      "passed": false,
+      "threshold": 0.1,
+      "value": null
+    }
+  ],
+  "passed": false
+}

@@ -1,0 +1,85 @@
+{
+  "gates": [
+    {
+      "comparator": ">=",
+      "evidence": "",
+      "gate": "chactun_ap",
+      "passed": true,
+      "threshold": 0.65,
+      "value": 0.7785
+    },
+    {
+      "comparator": ">=",
+      "evidence": "",
+      "gate": "chactun_iou",
+      "passed": true,
+      "threshold": 0.55,
+      "value": 0.6164
+    },
+    {
+      "comparator": ">=",
+      "evidence": "fp_per_km2=1332021.002",
+      "gate": "arizona_recall",
+      "passed": false,
+      "threshold": 0.6,
+      "value": 0.0882
+    },
+    {
+      "comparator": ">=",
+      "evidence": "",
+      "gate": "arizona_sample_4_4",
+      "passed": false,
+      "threshold": 4.0,
+      "value": 0.0
+    },
+    {
+      "comparator": "<=",
+      "evidence": "scope=external_public",
+      "gate": "micro_jev_ece",
+      "passed": true,
+      "threshold": 0.03,
+      "value": 0.0277
+    },
+    {
+      "comparator": "<=",
+      "evidence": "scope=external_public",
+      "gate": "micro_jev_brier",
+      "passed": true,
+      "threshold": 0.1,
+      "value": 0.0777
+    },
+    {
+      "comparator": ">=",
+      "evidence": "",
+      "gate": "beats_codex_precision",
+      "passed": false,
+      "threshold": 0.41000000000000003,
+      "value": 0.0051
+    },
+    {
+      "comparator": ">=",
+      "evidence": "",
+      "gate": "beats_codex_recall",
+      "passed": false,
+      "threshold": 0.51,
+      "value": 0.0882
+    },
+    {
+      "comparator": ">=",
+      "evidence": "source downloaded but no compatible localizer/evaluator rows were built",
+      "gate": "uk_recall",
+      "passed": false,
+      "threshold": 0.5,
+      "value": null
+    },
+    {
+      "comparator": ">=",
+      "evidence": "source downloaded but no compatible localizer/evaluator rows were built",
+      "gate": "ireland_recall",
+      "passed": false,
+      "threshold": 0.4,
+      "value": null
+    }
+  ],
+  "passed": false
+}

@@ -4,6 +4,8 @@ The Arizona pilot is a **negative result**. The pipeline runs end to end, but th
 
 All numbers below come from artifacts in `runs/`, `data/labels/`, `data/patches/index.parquet`, and `data/chips/index.parquet`. Where an artifact contains a known denominator error, both the stored value and the corrected value are reported.
 
+Those large run/data artifacts are local-only and gitignored; the small acceptance JSONs shipped with this repository are under `docs/artifacts/`. To rerun the pipeline, the public 3DEP/NAIP sources and local label exports must be fetched again.
+
 ## 1. Data actually used
 
 | Item | Value |

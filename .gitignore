@@ -43,3 +43,7 @@ runs/
 htmlcov/
 dist/
 build/
+.claude/
+.env
+.env.*
+!.env.example

@@ -17,10 +17,14 @@ Micro-Jev: typed calibrated decision, INT8, 4 recurrent steps
 
 ## Current status
 
+Provenance: `runs/` and `data/` are gitignored local workspaces. Run paths
+cited below are local reproduction artifacts; the small strict-evaluation
+JSONs shipped with this public repository are under `docs/artifacts/`.
+
 The frontier stack is **not a release and not production ready**. The latest
-strict evaluation is `runs/omni/v21/acceptance.json`; it reports
+strict evaluation is `docs/artifacts/omni/v21_acceptance.json`; it reports
 `passed: false` with **3 of 12 gates passing** (frozen samples plus both Micro-Jev calibration gates). The thresholds in
-`configs/frontier_omni.yaml` are unchanged. `runs/omni/v5/acceptance.json` is
+`configs/frontier_omni.yaml` are unchanged. `docs/artifacts/omni/v5_acceptance.json` is
 also `passed: false` with 4/12 gates; v20 is superseded by v21.
 
 | Area | Current measurement | Gate | Result |
@@ -75,14 +79,14 @@ Prior run names are historical and are not current claims:
 | Run | Artifact | Status |
 |---|---|---|
 | v1 | `runs/omni/v1/` bootstrap summary only; no acceptance file | AI bootstrap, not a release |
-| v2 | `runs/omni/v2/acceptance.json` | `passed: false`; metrics superseded by v5/v6 |
+| v2 | `docs/artifacts/omni/v2_acceptance.json` | `passed: false`; metrics superseded by v5/v6 |
 | v3 | no artifact in `runs/omni/` | no result |
 | v4 | run-id prefix used by earlier commands; no acceptance file | no result |
-| v5 | `runs/omni/v5/acceptance.json` | `passed: false`, 4/12; superseded by v6 |
-| v6 | `runs/omni/v6/acceptance.json` | SAM-prompt falsification, `passed: false`, 4/12 |
-| v13 | `runs/omni/v13/acceptance.json` | **invalid human fold-0**: bootstrap_tiles/perry_mesa.npz leaked into fold 0; do not use its 0.269/0.148 recall |
-| v20 | `runs/omni/v20/acceptance.json` | native 0.5 m + site-disjoint protocol, `passed: false`; superseded by v21 |
-| v21 | `runs/omni/v21/acceptance.json` | latest strict artifact, `passed: false`, 3/12 |
+| v5 | `docs/artifacts/omni/v5_acceptance.json` | `passed: false`, 4/12; superseded by v6 |
+| v6 | `docs/artifacts/omni/v6_acceptance.json` | SAM-prompt falsification, `passed: false`, 4/12 |
+| v13 | `docs/artifacts/omni/v13_acceptance.json` | **invalid human fold-0**: bootstrap_tiles/perry_mesa.npz leaked into fold 0; do not use its 0.269/0.148 recall |
+| v20 | `docs/artifacts/omni/v20_acceptance.json` | native 0.5 m + site-disjoint protocol, `passed: false`; superseded by v21 |
+| v21 | `docs/artifacts/omni/v21_acceptance.json` | latest strict artifact, `passed: false`, 3/12 |
 
 ## Reviewed-label fine-tune (v13)
 
@@ -254,7 +258,7 @@ classifier, or threshold selection.
   93% of the 100 training polygons are `<50 m²`.
 
 The v6 relaxation is therefore falsified, not a release. The strict
-`runs/omni/v21/acceptance.json` is the current clean strict artifact: the
+`docs/artifacts/omni/v21_acceptance.json` is the current clean strict artifact: the
 sample gate passes 4/4 with mean box IoU 0.729 and both Micro-Jev calibration
 gates pass, but clean human recall is 0.018 and precision 0.0012. The v13 0.269/0.148 numbers are invalid because
 `bootstrap_tiles/perry_mesa.npz` leaked into fold 0; that leak is now blocked
@@ -338,7 +342,7 @@ AI-generated, the human/frontier gate is invalid, and it is not a release.
 ## Small-structure decoder and clean fold-0 iteration (2026-12-06)
 
 This is a diagnostic iteration, not a release, and it does not change the
-strict frontier artifact (`runs/omni/v21/acceptance.json`, `passed: false`).
+strict frontier artifact (`docs/artifacts/omni/v21_acceptance.json`, `passed: false`).
 
 ### Leakage fixed in the fold-0 trainer
 
@@ -610,12 +614,11 @@ The original OSM site detector scored a farmstead and a desert wash at
 a lower validation AUC (`0.873`) but suppressed those false candidates from
 `1.0000` to **0.0000–0.1927** with real NAIP. The bbox head remained weak.
 
-The native scanner now runs with the retrained checkpoint at threshold `0.5`
-and CPU inference (the MPS compiler became unreliable after training). First
-tile throughput is ~60 s/tile; the 4,438-tile pass is roughly 74 hours. A fresh
-triage queue is in `runs/statewide/triage.json`; v1 candidate artifacts were
-left in `runs/statewide/legacy_v1/` for comparison. No candidate is promoted
-until it survives NAIP review.
+The native scanner runs with the retrained checkpoint at threshold `0.5`.
+The deduplicated Arizona pass completed **2,988 unique tiles**. Final local
+outputs are `runs/statewide/triage_all.json`, `triage_keep.json`, and
+`candidates_keep.geojson`; those are gitignored and not public. No candidate is
+promoted until it survives NAIP review.
 
 ### Native-domain hard negatives (2026-12-08)
 
@@ -626,8 +629,8 @@ candidate count fell from **894 to 1**, while the triage classifier continued
 to reject the remaining modern-field/urban boxes. This is the first native
 domain-adapted detector; it is conservative, not proven to find new sites.
 
-The 4,438-tile pass is running with this checkpoint, NAIP at 2,048 px per
-10 km tile, one tile at a time. Raw DEM/NAIP are deleted after each tile.
+The deduplicated 2,988-tile pass completed with this checkpoint, using NAIP
+context per tile; raw DEM/NAIP were deleted after each tile.
 
 ### Final statewide pass and audit loop (2026-12-10)
 
