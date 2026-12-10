@@ -46,12 +46,10 @@ def _fetch(service: str, params: dict[str, str], *, timeout: int = 120) -> bytes
             if data[:1] == b"{":
                 msg = f"{service} returned JSON: {data[:200]!r}"
                 raise ValueError(msg)  # ruff: ignore[raise-within-try]
-            return data
+            return data  # ruff: ignore[try-consider-else]
         except (urllib.error.URLError, TimeoutError, ValueError) as exc:
             last = exc
             time.sleep(min(10, 1 + attempt))
-        else:
-            return data
     assert last is not None
     raise last
 
@@ -77,6 +75,22 @@ def _bbox_around(lon: float, lat: float, half_m: float) -> tuple[float, float, f
     dlat = half_m / 111_320.0
     dlon = half_m / (111_320.0 * max(math.cos(math.radians(lat)), 1e-6))
     return lon - dlon, lat - dlat, lon + dlon, lat + dlat
+
+
+def triage_views(
+    bbox: tuple[float, float, float, float], stats: dict[str, object]
+) -> tuple[np.ndarray, float, float]:
+    """Build the 10-channel triage tensor and its field metrics."""
+    dem = _fetch_tiff(DEM, bbox, pixel="F32")[0]
+    dem[~np.isfinite(dem)] = float(np.nanmedian(dem))
+    terrain = derive_views(dem, 300.0 / 512.0, fast=False)
+    naip = _fetch_tiff(NAIP, bbox, pixel="U8")
+    if naip.shape[0] == 3:
+        naip = np.concatenate([naip, naip.mean(axis=0, keepdims=True)], axis=0)
+    orientation, ndvi = _field_metrics(naip[:4])
+    naip = naip[:4] / 255.0
+    views = np.concatenate([resize_views(terrain[:6], 384), resize_views(naip, 384)], axis=0)
+    return apply_instance_stats(views, stats), orientation, ndvi
 
 
 def _field_metrics(naip: np.ndarray) -> tuple[float, float]:
@@ -112,16 +126,7 @@ def _view(
     model: torch.nn.Module,
     stats: dict[str, object],
 ) -> tuple[float, list[float], float, float]:
-    dem = _fetch_tiff(DEM, bbox, pixel="F32")[0]
-    dem[~np.isfinite(dem)] = float(np.nanmedian(dem))
-    terrain = derive_views(dem, 300.0 / 512.0, fast=False)
-    naip = _fetch_tiff(NAIP, bbox, pixel="U8")
-    if naip.shape[0] == 3:
-        naip = np.concatenate([naip, naip.mean(axis=0, keepdims=True)], axis=0)
-    orientation, ndvi = _field_metrics(naip[:4])
-    naip = naip[:4] / 255.0
-    views = np.concatenate([resize_views(terrain[:6], 384), resize_views(naip, 384)], axis=0)
-    views = apply_instance_stats(views, stats)
+    views, orientation, ndvi = triage_views(bbox, stats)
     tensor = torch.from_numpy(views[None].astype(np.float32)).to(device)
     with torch.no_grad():
         logits = model(tensor)
@@ -140,7 +145,7 @@ def main() -> None:
     stats = json.loads(STATS.read_text(encoding="utf-8"))
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
     model = _model().to(device)
-    checkpoint = torch.load(MODEL, map_location=device, weights_only=False)
+    checkpoint = torch.load(MODEL, map_location=device, weights_only=True)
     model.load_state_dict(checkpoint["model"])
     model.eval()
     records = []

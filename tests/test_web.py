@@ -28,8 +28,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 UTM = "EPSG:32612"
-SENSITIVE_LAT = 33.3065353
-SENSITIVE_LON = -111.2730014
+SENSITIVE_LAT = 33.0
+SENSITIVE_LON = -111.0
 
 
 def _image(path: Path, color: tuple[int, int, int], *, fmt: str | None = None) -> Path:
@@ -197,10 +197,10 @@ async def test_build_site_public_and_private(tmp_path: Path) -> None:
 
     everything = _text_tree(out)
     for leak in (
-        "33.3065353",
-        "33.3065",
-        "111.2730014",
-        "111.2730",
+        "33.0000000",
+        "33.0000",
+        "111.0000000",
+        "111.0000",
         "33.4775",
         "111.1343",
     ):
@@ -216,8 +216,8 @@ async def test_build_site_public_and_private(tmp_path: Path) -> None:
         include_restricted=True,
     )
     private = (private_out / "findings/F002.html").read_text(encoding="utf-8")
-    assert "33.306535" in private
-    assert "111.273001" in private
+    assert "33.0" in private
+    assert "111.0" in private
     private_public = (private_out / "findings/F001.html").read_text(encoding="utf-8")
     assert "33.477500" in private_public
     assert "111.134300" in private_public
@@ -487,7 +487,7 @@ async def test_release_check_catches_leaks_and_gaps(tmp_path: Path) -> None:
     assert any("required document missing: docs/COMPARISON.md" in error for error in errors)
     assert not any("restricted coordinate" in error for error in errors)
 
-    (dist / "leak.html").write_text("<p>-111.2730</p>", encoding="utf-8")
+    (dist / "leak.html").write_text("<p>-111.0000</p>", encoding="utf-8")
     errors = await release_check(tmp_path)
     assert any("restricted coordinate for F002" in error for error in errors), errors
 

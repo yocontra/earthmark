@@ -7,7 +7,9 @@ the legacy Codex geometry, or the frozen samples as annotation input.
 ## 1. Current labeling status
 
 `data_hires/audit/crop_audit.json` is authoritative. The labeler exposes the
-audit status for every crop and freezes writes outside the verified set:
+audit status for every crop and freezes writes outside the verified set. The
+audit manifest and crop rasters are local-only and gitignored; a fresh clone
+has no labelable tasks until the operator restores them.
 
 | Status | Crops | Meaning |
 |---|---:|---|
@@ -153,7 +155,7 @@ the current `human_labels/*.json` files.
 
 **Do not use the export button while `data_hires/labels/human.gpkg` is the
 frozen reference.** The export replaces that file with only the crops present
-in `data_hires/human_labels/`, which would destroy the 102-feature reference
+in `data_hires/human_labels/`, which would destroy the 100-feature reference
 set. Until the export destination is separated, treat
 `data_hires/human_labels/*.json` as the work product and do not run the export
 endpoint.

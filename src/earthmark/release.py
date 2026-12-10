@@ -240,6 +240,14 @@ def _text_files(root: Path) -> list[Path]:
     docs = root / "docs"
     if docs.is_dir():
         files.extend(path for path in docs.rglob("*.md") if path.is_file())
+    configs = root / "configs"
+    if configs.is_dir():
+        files.extend(
+            path
+            for pattern in ("*.yaml", "*.yml", "*.json")
+            for path in configs.rglob(pattern)
+            if path.is_file()
+        )
     return files
 
 

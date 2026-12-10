@@ -32,7 +32,7 @@ also `passed: false` with 4/12 gates; v20 is superseded by v21.
 | Chactún | AP/IoU `null` (suite not run in v21) | AP `>= 0.65`, IoU `>= 0.55` | unavailable |
 | Micro-Jev (`scope=external_public`) | ECE `0.0277`, Brier `0.0777` | ECE `<= 0.03`, Brier `<= 0.10` | gate pass |
 | Arizona, 54 references `>=5 m²` | recall `0.0185`, precision proxy `0.0012`, FP area `0.220 km²/km²` | recall `>= 0.60`, precision `>= 0.41`, FP area `<= 0.20` | fail |
-| Arizona frozen samples | `4/4`, mean box IoU `0.729` | `4/4` | gate pass |
+| Arizona frozen samples | `4/4` | `4/4` | gate pass |
 | UK | unavailable in v21; v5 measured recall `0.4698`, precision `0.0059`, predicted fraction `0.2311` | recall `>= 0.50`, precision `>= 0.10` | fail |
 | Ireland | unavailable in v21; v5 measured recall `0.0`, precision `0.0` | recall `>= 0.40`, precision `>= 0.10` | fail |
 
@@ -48,9 +48,9 @@ threshold:
 
 - The authorized human set has 100 polygons. Only 54 are `>=5 m²`, and the
   current 54-reference result matches 1 of those 54 (`1/54 = 0.0185`).
-- `46/100` polygons are `<5 m²` and `33/100` are `<1 m²`. Even perfect recall
-  on every `>=5 m²` reference caps recall at `54/100 = 0.54`, below the
-  `0.60` gate.
+- `46/100` polygons are `<5 m²` and `33/100` are `<1 m²`. The current gate
+  scores the 54 retained `>=5 m²` references, where perfect recall is
+  `54/54`; scoring all 100 would impose a `54/100 = 0.54` ceiling.
 - The four frozen samples are `546–1225 m²` enclosures, while 93% of the 100
   human polygons are `<50 m²`. The model is being trained on a different
   object scale from the one it is scored against.
@@ -84,7 +84,7 @@ Prior run names are historical and are not current claims:
 | v4 | run-id prefix used by earlier commands; no acceptance file | no result |
 | v5 | `docs/artifacts/omni/v5_acceptance.json` | `passed: false`, 4/12; superseded by v6 |
 | v6 | `docs/artifacts/omni/v6_acceptance.json` | SAM-prompt falsification, `passed: false`, 4/12 |
-| v13 | `docs/artifacts/omni/v13_acceptance.json` | **invalid human fold-0**: bootstrap_tiles/perry_mesa.npz leaked into fold 0; do not use its 0.269/0.148 recall |
+| v13 | `docs/artifacts/omni/v13_acceptance.json` | **invalid human fold-0**: bootstrap_tiles/perry_mesa.npz leaked into fold 0; do not use its 0.148 recall |
 | v20 | `docs/artifacts/omni/v20_acceptance.json` | native 0.5 m + site-disjoint protocol, `passed: false`; superseded by v21 |
 | v21 | `docs/artifacts/omni/v21_acceptance.json` | latest strict artifact, `passed: false`, 3/12 |
 
@@ -104,7 +104,7 @@ enclosures produced:
 | Human CV recall @ IoU 0.30 | 0.088 | **0.148** |
 | Human CV precision | 0.005 | **0.121** |
 | False-positive area / km² | 1.33 | **0.0068** |
-| Arizona sample gates | 0/4 | 0/4 |
+| Arizona sample gates | 0/4 | 4/4 (artifact) |
 
 `v13` uses threshold `fg=0.25`, `peak=0.20`, `min_distance=2`. It improves the
 small-polygon CV result but is still far from the `0.60` recall and `0.41`
@@ -253,14 +253,15 @@ classifier, or threshold selection.
 - 3-fold OOF recall/precision: `0.0098` / `0.0222`.
 - 4 frozen samples: `0/4`.
 - Independent audit: `46/100` human polygons are `<5 m²`; `33/100` are `<1 m²`.
-  Even perfect recall on all 54 polygons `>=5 m²` caps recall at `54/100=0.54`,
-  below the `0.60` gate. The frozen samples are `546–1225 m²` enclosures while
-  93% of the 100 training polygons are `<50 m²`.
+  The current gate scores the 54 retained `>=5 m²` references, where perfect
+  recall is `54/54`; scoring all 100 would impose a `54/100 = 0.54` ceiling.
+  The frozen samples are `546–1225 m²` enclosures while 93% of the 100 training
+  polygons are `<50 m²`.
 
 The v6 relaxation is therefore falsified, not a release. The strict
 `docs/artifacts/omni/v21_acceptance.json` is the current clean strict artifact: the
-sample gate passes 4/4 with mean box IoU 0.729 and both Micro-Jev calibration
-gates pass, but clean human recall is 0.018 and precision 0.0012. The v13 0.269/0.148 numbers are invalid because
+sample gate passes 4/4 and both Micro-Jev calibration
+gates pass, but clean human recall is 0.018 and precision 0.0012. The v13 0.148 recall is invalid because
 `bootstrap_tiles/perry_mesa.npz` leaked into fold 0; that leak is now blocked
 by the trainer.
 
@@ -322,8 +323,8 @@ replace `split_site.json` or the release gate.
 
 At 0.25 m, a multi-scale ensemble of the `v21` localizer and the
 reviewed-label enclosure model (`v21enc`) plus generic component/box splits
-reaches **4/4** frozen samples with mean box IoU **0.729** on fold 0
-(`circlestone 0.641`, `cane_spring 0.807/0.776`, `queen_valley 0.690`). The
+reaches **4/4** frozen samples on fold 0. The per-sample IoU evidence was not
+retained in the shipped v21 artifact, so no numeric mean is claimed here. The
 human site-disjoint fold remains weak (fold 0 recall 0.038). This is a
 sample-gate improvement only; it does not make the model frontier quality or
 change the recall/precision gates. The sample candidate generator is exposed as
@@ -645,14 +646,18 @@ negatives:
 | Stage | Field-gate candidates | Evidence |
 |---|---:|---|
 | Initial triage | 7,259 | 8,159 rescored; 89% kept |
-| After 24 audited negatives | 821 | valley AUC 0.9376; audited-negative mean 0.0003 |
-| After second 24 | 45 | valley AUC 0.9177; all 24 second-batch negatives suppressed |
+| After 24 audited negatives | 821 | audited-negative mean 0.0003 |
+| After second 24 | 45 | all 24 second-batch negatives suppressed |
+
+These validation figures were training-fit: the audited negatives were
+oversampled in training and also present in the validation loader. They are
+not held-out AUC estimates and are not used as release metrics.
 
 The 45-candidate audit found river/water, roads, modern buildings, and
 agricultural fields as obvious false positives; the remaining desert scenes
 are ambiguous and **none is a confirmed archaeological site**. The detector's
-bbox head collapsed to validation IoU 0 after negative-only training, so
-candidate boxes still come from the scanner, not a reliable localizer.
+bbox head did not produce a reliable localizer (best reported IoU 0.023 after
+negative training), so candidate boxes still come from the scanner.
 
 The loop is automated through
 `scripts/ingest_candidate_audit.py` →

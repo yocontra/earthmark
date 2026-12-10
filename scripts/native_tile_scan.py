@@ -36,6 +36,11 @@ NAIP_SERVICE = (
 NAIP_SIZE = 1024
 
 
+def _has_tiff_magic(path: Path) -> bool:
+    with path.open("rb") as handle:
+        return handle.read(4) in {b"II*\x00", b"MM\x00*"}
+
+
 def _crop_geo(dataset: rasterio.DatasetReader, window: Window) -> tuple[float, float, float, float]:
     transform = dataset.window_transform(window)
     left, top = transform * (0, 0)
@@ -59,6 +64,8 @@ def main() -> None:
     args = parser.parse_args()
     CACHE.mkdir(parents=True, exist_ok=True)
     path = CACHE / f"{args.name}.tif"
+    if path.is_file() and not _has_tiff_magic(path):
+        path.unlink(missing_ok=True)
     if not path.is_file():
         import shutil
         import subprocess
@@ -90,8 +97,9 @@ def main() -> None:
             ).returncode
 
         code = _curl([])
-        if code != 0:
-            msg = f"download failed with curl exit {code}"
+        if code != 0 or not path.is_file() or not _has_tiff_magic(path):
+            path.unlink(missing_ok=True)
+            msg = f"download failed or returned non-TIFF (curl exit {code})"
             raise RuntimeError(msg)
     print("opened", path, path.stat().st_size / 1e6, "MB")
     naip_path = CACHE / f"{args.name}_naip.tif"
@@ -153,7 +161,7 @@ def main() -> None:
     stats = json.loads(STATS.read_text(encoding="utf-8"))
     device = torch.device(args.device or ("mps" if torch.backends.mps.is_available() else "cpu"))
     model = _model().to(device)
-    checkpoint = torch.load(args.model, map_location=device, weights_only=False)
+    checkpoint = torch.load(args.model, map_location=device, weights_only=True)
     model.load_state_dict(checkpoint["model"])
     model.eval()
     records = []
@@ -178,9 +186,10 @@ def main() -> None:
                     nx = round(x / dataset.width * naip_ds.width)
                     ny = round(y / dataset.height * naip_ds.height)
                     nw = max(2, round(args.window / dataset.width * naip_ds.width))
+                    nh = max(2, round(args.window / dataset.height * naip_ds.height))
                     naip = naip_ds.read(
-                        out_shape=(4, 384, 384),
-                        window=Window(nx, ny, nw, nw),  # ty: ignore[too-many-positional-arguments]
+                        out_shape=(naip_ds.count, 384, 384),
+                        window=Window(nx, ny, nw, nh),  # ty: ignore[too-many-positional-arguments]
                         resampling=Resampling.bilinear,
                     ).astype(np.float32)
                     if naip.shape[0] == 3:

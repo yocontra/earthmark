@@ -17,7 +17,7 @@ Large DEM/LiDAR/candidate artifacts are not shipped in git; the small
 acceptance metrics are under `docs/artifacts/`, and the data pipeline requires
 re-fetching public 3DEP/NAIP sources plus the local label exports.
 
-- **Passing gates:** Arizona frozen samples `4/4` (mean box IoU `0.729`);
+- **Passing gates:** Arizona frozen samples `4/4`;
   Micro-Jev external ECE `0.0277` / Brier `0.0777`.
 - **Arizona:** 54 evaluated references `>=5 m²` (of 100 total; 46 are `<5 m²`),
   three-fold site-disjoint recall `0.0185`, precision proxy `0.0012`,
@@ -27,9 +27,10 @@ re-fetching public 3DEP/NAIP sources plus the local label exports.
 - **UK/Ireland:** unavailable in v21. No suite-wide pass.
 - **Blocked on labels:** only 7 crops are audit-verified for new annotation;
   29 are excluded, 15 are unverified/hold, and 9 have existing read-only
-  labels. `46/100` human polygons are `<5 m²`, so even perfect recall on every
-  `>=5 m²` reference caps recall at `0.54`, below the `0.60` gate. New
-  enclosure-scale operator labels are required before any promotion.
+  labels. `46/100` human polygons are `<5 m²`. The current gate scores the 54
+  retained `>=5 m²` references, so perfect recall there is `54/54`; if all 100
+  polygons were scored, the mathematical ceiling would be `54/100 = 0.54`.
+  New enclosure-scale operator labels are required before promotion.
 
 See [`docs/FRONTIER.md`](docs/FRONTIER.md) for the gate table and
 [`docs/ANNOTATION.md`](docs/ANNOTATION.md) for the labeler protocol. The legacy
@@ -41,8 +42,11 @@ status.
 A separate 0.5 m lidar structure-footprint track uses six-band terrain, filled
 manual polygons, AOI-first U-Net masks, and centre/corner/IoU/boundary gates.
 It remains experimental and does not change the status above. See
-[`docs/HIRES.md`](docs/HIRES.md) for its blockers: unresolved QL1 provenance at Cane Spring,
-missing manual polygons/held-out labels, and no field access.
+[`docs/HIRES.md`](docs/HIRES.md) for its blockers: unresolved QL1 provenance at
+Cane Spring, missing manual polygons/held-out labels, and no field access.
+Source-specific detail is in [`docs/HIRES_AZ_GEO.md`](docs/HIRES_AZ_GEO.md),
+[`docs/HIRES_LIDAR.md`](docs/HIRES_LIDAR.md), and
+[`docs/HIRES_NAIP.md`](docs/HIRES_NAIP.md).
 
 
 ## What this is
@@ -51,7 +55,7 @@ missing manual polygons/held-out labels, and no field access.
 - A candidate detector, not a classifier of archaeological meaning. Every output is a place for a human to look.
 - An open evaluation harness with held-out folds, false-positive rates, and explicit failure cases.
 - Current work: a completed statewide negative-result campaign over 2,988 unique Arizona 1 m DEM tiles. Triage produced 8,159 rescored candidates; two audited negative batches reduced the field-gate output from 7,259 to 45. No candidate has been verified in the field.
-- An archived pilot on Arizona: 15 configured AOIs, terrain built for 13, trained on 47 weak labels and evaluated on 4 records from 3 locations.
+- An archived pilot on Arizona: 15 pilot AOIs (the restricted Queen Valley AOI is removed from the public config), terrain built for 13, trained on 47 weak labels and evaluated on 4 records from 3 locations.
 
 ## What this is not
 
@@ -103,7 +107,7 @@ The run artifact `docs/artifacts/patch_unet_test_metrics.json` records `fp_per_k
 
 | Gate | Target | Actual | Status |
 |---|---|---|---|
-| Recall at precision ≥ 0.3 | ≥ 0.6 | 0.25 recall at 0.006 precision | fail |
+| Recall at precision ≥ 0.3 | ≥ 0.6 | 0.0 | fail |
 | False positives | ≤ 2 / km² | 4.53 / km² | fail |
 | Fold-0 structures within 30 m | ≥ 50% (5 of first 10) | 2 of 4 (50%); only 1 one-to-one match | partially met, n=4 |
 | Circlestone | ≤ 30 m | 884 m | fail |
@@ -139,7 +143,7 @@ The verification packet generator wrote **16 candidates**, all in the Circleston
 
 ### Generalization run (archived, negative)
 
-A second run used 82 labels (fold 0 = 12), 1,104 positive / 2,824 negative patch crops, and 217 positive / 651 negative chips from 13 terrain AOIs and a 709-record registry filtered to 273 target records. The patch classifier reached validation AP 0.889 (10 epochs; best epoch 6). The U-Net was bounded to 3 epochs by executor time and reached validation AP 0.198 and Dice 0.096.
+A second run used 82 labels (fold 0 = 12), 1,104 positive / 2,824 negative patch crops, and 217 positive / 651 negative chips from 13 terrain AOIs and a 709-record registry filtered to 248 target records. The patch classifier reached validation AP 0.889 (10 epochs; best epoch 6). The U-Net was bounded to 3 epochs by executor time and reached validation AP 0.198 and Dice 0.096.
 
 Held-out test: 9 ground-truth features over 169.18 km² (Tucson plus the three seed sites), 1,001 candidates, 889 selected at 0.55. AP 0.000, TP 0, precision 0, recall 0, 5.25 false positives/km². Site recall within 50 m is 3/9, but all three hits are seed sites, and at 5.25 candidates/km² proximity is not evidence. Top-10 TP is 0. On negative controls, 744 candidates over 61.28 km² = 12.14 FP/km².
 
@@ -151,7 +155,7 @@ Conclusion: the generalized model is not usable. Both the pilot and the general 
 2. **Terrain stack.** Each AOI is clipped with a 200 m buffer, checked for ≥95% valid 1 m data, and rendered as hillshade 315°, hillshade 45°, slope, and a 10 m local relief model. The model input is `[LRM, hillshade 315°, slope]`, normalised to [0, 1].
 3. **Weak labels and crops.** Known site centres become weak labels (sigma 20 m). Each feature yields 10 positive 112 m crops and 25 local negatives; 512 m context chips are sampled at 50% overlap.
 4. **Two-stage model.** A pretrained ResNet-18 scores 112 m crops. An EfficientNet-B0 U-Net predicts a structure heatmap on 512 m chips. Candidate score is `0.7 * patch + 0.3 * U-Net`.
-5. **Ranked screening.** Sliding-window inference at 5 m stride inside AOIs; NMS at 20 m; ranks I/II/III by score. The statewide coarse-to-fine path exists but was not run.
+5. **Ranked screening.** Sliding-window inference at 5 m stride inside AOIs; NMS at 20 m; ranks I/II/III by score. The statewide coarse-to-fine path exists but was not run in the pilot; a separate native 1 m tile pass is documented in `docs/FRONTIER.md`.
 6. **Desk verification.** Each shortlisted candidate gets hillshades, LRM, slope, a satellite panel, model overlays, context JSON, and a notes file. Analyst review is the missing step.
 7. **Evaluation.** One-to-one matching within `max(15 m, 0.5 × feature diameter)`, AP, precision/recall, FP/km², bootstrap CIs by site, and a screening ratio.
 
@@ -164,7 +168,7 @@ Full detail of the archived pilot: [`docs/METHODS.md`](docs/METHODS.md). Metrics
 | Sakai et al. 2024, PNAS | 10 cm RGB, 629 km² at Nazca | ImageNet-pretrained CNN; 112×112 crops; 5 m probability map; 47,410 candidates → 1,309 high-potential → 303 confirmed; about 36:1 | Training data and software restricted; paper open | **303 field-confirmed**; 1,200 screening hours + 1,440 field hours |
 | ADAF (Čož et al. 2026) | 0.5 m lidar relief, Ireland | HRNet / Faster R-CNN; about 10k labelled features; barrows, ringforts, enclosures | Code Apache-2.0; weights open | Expert-labelled benchmark; no Arizona transfer tested here |
 | Q2000 (Britton et al. 2026) | 1 m lidar hillshade, Maya lowlands | ArcGIS `.dlpk` object detector; precision about 0.91 on held-out regions | Model package open; ArcGIS Pro required | External validation on G-LiHT; no field confirmation |
-| **This work** | 1 m 3DEP lidar terrain; pilot 4 test records / 3 locations / 34.66 km²; design target Arizona (295,000 km²) and 50 states | Patch classifier + context U-Net; 10:25 crop sampling; 5 m probability map; no hard-negative mining yet | Code and eval harness in-repo; weights not yet published; all 16 candidates withheld (public=false, sensitive=true) | **Desk-only + incomplete human review; zero field confirmation; 158:1 suggestions per matched label** |
+| **This work** | 1 m 3DEP lidar terrain; pilot 4 test records / 3 locations / 34.66 km²; design target Arizona (295,000 km²) and 50 states | Patch classifier + context U-Net; 10:25 crop sampling; 5 m probability map; pilot had no hard-negative mining; a separate native statewide pass used two audited negative batches | Code and eval harness in-repo; weights not yet published; all 16 candidates withheld (public=false, sensitive=true) | **Desk-only + incomplete human review; zero field confirmation; 158:1 suggestions per matched label** |
 
 The honest comparison is not flattering. Sakai et al. used 10 cm imagery, 629 km², 47,410 candidate boxes reduced to 1,309, then 303 field-confirmed geoglyphs at roughly 36 suggestions per promising candidate. This pilot used 1 m terrain, 34.66 km² of held-out AOIs, 4 weak records from 3 locations, produced 157 false positives, and needed 158 suggestions per matched label. No parity claim is made. Detailed comparison: [`docs/COMPARISON.md`](docs/COMPARISON.md).
 
@@ -175,13 +179,18 @@ These are known sites used as benchmarks, not new claims. No precise coordinates
 - **Circlestone (Pinal County, AZ)** — known circular enclosure. The ring is visible in the 1 m LRM but the model missed it; nearest candidate 884 m, top candidate 1,934 m.
 - **Cane Spring Hilltop Ruins (Gila County, AZ)** — known rectangular stone compounds. A candidate lands 11 m from the seed point but ranks III with score 0.533. This is a localisation success and a ranking failure.
 - **Queen Valley (Pinal County, AZ)** — user-visited, restricted location. The model missed it; nearest candidate 408 m.
-- **Perry Mesa** — training AOI with 43 weak labels; no independent verification and no published finding from this pilot.
+- **Perry Mesa** — training AOI with 42 weak labels; no independent verification and no published finding from this pilot.
 
 The 16 generated packets are unverified candidates near Circlestone, not examples of success. [`docs/FINDINGS.md`](docs/FINDINGS.md) lists them with scores and distances, without coordinates.
 
 ## Quickstart
 
 Requires Python 3.15+, [`uv`](https://docs.astral.sh/uv/), GDAL, and PDAL.
+
+The Quickstart is for an operator with the local `data_hires/` exports and
+`runs/omni/` checkpoints. Those are intentionally gitignored and are **not**
+included in a fresh clone. Without them the labeler has no verified tasks and
+the evaluation command exits on missing checkpoints.
 
 ```bash
 brew install pdal gdal

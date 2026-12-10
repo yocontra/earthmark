@@ -48,7 +48,13 @@ def main() -> None:
     )
     import csv
 
-    with (OUT / "candidate_audit.csv").open("w", newline="", encoding="utf-8") as handle:
+    labels: dict[str, str] = {}
+    audit_path = OUT / "candidate_audit.csv"
+    if audit_path.is_file():
+        with audit_path.open(encoding="utf-8") as handle:
+            labels = {row["candidate_id"]: row["label"] for row in csv.DictReader(handle)}
+
+    with audit_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(
             handle,
             fieldnames=[
@@ -83,7 +89,7 @@ def main() -> None:
                     "bbox_south": float(row["bbox_lonlat"][1]),
                     "bbox_east": float(row["bbox_lonlat"][2]),
                     "bbox_north": float(row["bbox_lonlat"][3]),
-                    "label": "",
+                    "label": labels.get(row["candidate_id"], ""),
                 }
             )
     print(f"all={len(records)} kept={len(kept)} geojson={len(features)}")

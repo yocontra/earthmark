@@ -1,6 +1,7 @@
 # Hi-res structure-boundary model
 
-Status: **infrastructure complete; acceptance gates blocked by inputs, not by
+Status: **infrastructure complete; the 0.5 m model was trained on provisional
+labels (iter1) and failed; acceptance gates are blocked by inputs, not by
 code.** The 0.5 m QL1/held-out/field claims are not made here. This page records
 exactly what ran and what did not.
 

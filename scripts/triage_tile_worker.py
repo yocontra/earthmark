@@ -34,11 +34,12 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, default=TILES / "triage")
     parser.add_argument("--min-probability", type=float, default=0.9)
     parser.add_argument("--max-orientation", type=float, default=1.8)
+    parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
     stats = json.loads(STATS.read_text(encoding="utf-8"))
     device = torch.device("cpu")
     model = _model().to(device)
-    checkpoint = torch.load(MODEL, map_location=device, weights_only=False)
+    checkpoint = torch.load(MODEL, map_location=device, weights_only=True)
     model.load_state_dict(checkpoint["model"])
     model.eval()
     paths = sorted(TILES.glob("az_tile_*.json"))
@@ -47,8 +48,15 @@ def main() -> None:
         if index % args.shards != args.shard:
             continue
         out = args.out_dir / path.name
-        if out.is_file():
-            continue
+        if out.is_file() and not args.force:
+            try:
+                existing = json.loads(out.read_text(encoding="utf-8"))
+            except OSError, json.JSONDecodeError:
+                existing = None
+            if isinstance(existing, list) and not any(
+                isinstance(row, dict) and "error" in row for row in existing
+            ):
+                continue
         candidates = json.loads(path.read_text(encoding="utf-8"))
         candidates.sort(key=lambda row: -float(row["probability"]))
         records: list[dict[str, object]] = []
@@ -92,7 +100,9 @@ def main() -> None:
                     "field_rejected": bool(rejected),
                 }
             )
-        out.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
+        tmp = out.with_suffix(".tmp")
+        tmp.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(out)
         print(f"{path.stem} {len(records)} candidates", flush=True)
 
 

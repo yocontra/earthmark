@@ -119,7 +119,7 @@ The 3/9 proximity result is not evidence: all hits are seed sites and the candid
 - 1 m terrain smooths small stone features; the Circlestone ring is faint.
 - The ranker is relative and uncalibrated.
 - No analyst review, no L2/L3 verification, no field confirmation.
-- No hard-negative mining, no manual labels, no statewide screen, no cross-state evaluation.
+- The pilot had no hard-negative mining or manual structure labels. The later native pass added two audited negative batches but no verified field positives. No precision-validated statewide screen and no cross-state evaluation.
 - FixAudit has landed (100 m physical-site grouping, cross-split crop rejection, fold/AOI-filtered ground truth, stack-derived area, best-epoch metrics, 50 m dedupe, manual-low-confidence sigma, lattice-aware overlays). The metrics in this card predate the fix and have not been recomputed; they are the historical pilot result, not a post-fix evaluation.
 - The generalized model was measured and is negative: AP 0.000, zero true positives, 5.25 FP/km², and 12.14 FP/km² on negative controls. It is not usable.
 - Training and test AOIs are few and geographically similar; cross-state generalization is unknown.

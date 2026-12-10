@@ -6,15 +6,15 @@
   "hires_sample_smoke_bbox_passes": 0,
   "hires_sample_smoke_features": 3,
   "hires_sample_smoke_hits": 2,
-  "hires_status": "infrastructure complete; acceptance gates blocked by manual labels, 0.5 m tile throughput, GPU SSL, and field access",
+  "hires_status": "infrastructure complete; 0.5 m model trained on provisional labels and failed; manual labels, tile throughput, GPU SSL, and field access remain blockers",
   "negative_control_fp_per_km2": 12.14,
   "pilot_ap": 0.0028735632183908046,
   "pilot_area_km2": 34.66,
   "pilot_fp": 157,
   "pilot_fp_per_km2": 4.53,
-  "pilot_model": "1 m weak-site-centre patch+U-Net patch+U-Net, fold 0",
+  "pilot_model": "1 m weak-site-centre patch classifier + U-Net, fold 0",
   "pilot_n_features": 4,
   "pilot_n_sites": 3,
   "pilot_recall": 0.25,
-  "status": "negative result; hi-res structure-polygon model not yet trained"
+  "status": "negative result; 0.5 m hi-res model trained and failed; no usable detector"
 }

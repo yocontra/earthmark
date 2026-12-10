@@ -20,7 +20,7 @@ The pilot is a negative result. See [`RESULTS.md`](RESULTS.md) for the exact num
 - Downloads stream to `.part`, verify size, rename, and retry 429/5xx with exponential backoff.
 - A coverage audit writes `data/regions/az_coverage.csv`; it is a manifest, not a guarantee of QL.
 
-The Arizona configuration (`configs/regions/az.yaml`) defines 15 AOIs: 3 test sites, 7 training areas, 1 validation area, 1 test-extra area, and 3 negative controls. Terrain was built for 13 AOIs at the time of writing (Circlestone, Cane Spring, Queen Valley, Perry Mesa, Flagstaff, Pueblo Grande, Wupatki, Tucson, Gila Basin, Mercer, Sears Kay, neg_ag, neg_lava); a separate generalization run is building a broader label set. No statewide screen was run.
+The historical pilot configuration defines 15 AOIs: 3 test sites, 7 training areas, 1 validation area, 1 test-extra area, and 3 negative controls. The restricted Queen Valley AOI was removed from the public config, leaving 14 AOIs and 2 public test sites. Terrain was built for 13 pilot AOIs. A separate native 1 m statewide pass processed 2,988 unique tiles; it is not a precision-validated statewide screen.
 
 ### DEM selection and terrain
 
@@ -62,7 +62,7 @@ Weak labels are site centres, not structure polygons. `labels bootstrap` turns e
 
 The resulting label set has **47 features**: 45 `unknown_structure`, 1 `circular_enclosure` (Circlestone), and 1 `rectangular_compound` (Cane Spring Instagram post). Fold counts are 10 / 11 / 7 / 10 / 9. Fold 0 is test, fold 1 is validation, folds 2-4 train. There are **zero manual structure polygons** and **zero negative polygons** in `data/labels/az_labels.gpkg`.
 
-A separate generalization label set (`data/labels/az_labels_general.gpkg`) has 82 features (fold 0: 12) from a 273-record filtered target registry, with 72 physical groups at 100 m and no split violations at 100 m. The general dataset has 1,104 positive / 2,824 negative patch crops (13 features produced fewer than 16 positives) and 217 positive / 651 negative chips. The generalized run is final and negative: patch validation AP 0.889, U-Net AP 0.198 / Dice 0.096 (3 epochs), held-out AP 0.000 with 0 TP over 169.18 km², 5.25 FP/km², and 12.14 FP/km² on negative controls. It is not usable and is not the pilot model.
+A separate generalization label set (`data/labels/az_labels_general.gpkg`) has 82 features (fold 0: 12) from a 248-record filtered target registry, with 72 physical groups at 100 m and no split violations at 100 m. The general dataset has 1,104 positive / 2,824 negative patch crops (13 features produced fewer than 16 positives) and 217 positive / 651 negative chips. The generalized run is final and negative: patch validation AP 0.889, U-Net AP 0.198 / Dice 0.096 (3 epochs), held-out AP 0.000 with 0 TP over 169.18 km², 5.25 FP/km², and 12.14 FP/km² on negative controls. It is not usable and is not the pilot model.
 
 The four records used in the held-out seed test are the three seed centres plus the Instagram-derived Cane Spring compound label. The Cane Spring seed and Instagram records are 0 m apart, so the test set is three physical locations. That is a tiny, highly local test set.
 
@@ -118,7 +118,7 @@ candidate_score = 0.7 * patch_score + 0.3 * unet_score
 
 NMS merges candidates within 20 m. Ranks are assigned by score: Rank I is the top 10%, Rank II the next 30%, Rank III the rest. On a small AOI this makes rank thresholds unstable; 16 candidates produce 2 Rank I, 5 Rank II, and 9 Rank III.
 
-A coarse-to-fine statewide path (`screen.py`) exists but was not executed. No 50 m coarse pass, no hard-negative mining, and no active-learning loop were run.
+A coarse-to-fine statewide path (`screen.py`) exists but was not executed in the pilot. A separate native tile pass processed 2,988 unique footprints, and two audited negative batches were added to the detector. Neither makes the detector release-ready.
 
 ## 6. Evaluation
 
@@ -186,12 +186,12 @@ uv run earthmark release-check
 
 Hardware: Apple M2 Max, MPS backend, float32. Training used the cached 3DEP DEMs, not raw LAZ. Environment: Python 3.15, GDAL 3.8+, PDAL 2.10+.
 
-## 9. What was not run
+## 9. What the pilot did not run
 
-- Statewide Arizona inference.
+- The legacy statewide coarse-to-fine inference path. A separate native tile pass did run; see `docs/FRONTIER.md` for its negative-result campaign.
 - Manual structure annotation or negative polygons.
 - 0.5 m lidar reconstruction.
-- Hard-negative mining or active learning.
+- Hard-negative mining or active learning inside the pilot. The later native pass added audited negatives, but no validated positives.
 - ADAF, Q2000, or any external model transfer.
 - Cross-state generalization (not run; the generalized-Arizona run is negative).
 - Any field visit.

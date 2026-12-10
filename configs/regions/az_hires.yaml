@@ -27,14 +27,6 @@ aois:
     role: sample
     sensitivity: public
     project: AZ_NorthCentral_B23
-  queen_valley:
-    center:
-    - 33.3065353
-    - -111.2730014
-    buffer_m: 1200
-    role: sample
-    sensitivity: restricted
-    project: AZ_MaricopaPinal_2020_B20
   perry_mesa:
     bbox:
     - -112.035861
@@ -527,7 +519,6 @@ test_sites:
 - circlestone
 - cane_spring_a
 - cane_spring_b
-- queen_valley
 - heldout_01
 - heldout_02
 - heldout_03
@@ -563,6 +554,3 @@ seed_coordinates:
   cane_spring_b:
   - 33.5469
   - -111.0488
-  queen_valley:
-  - 33.3065353
-  - -111.2730014

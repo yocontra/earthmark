@@ -9,7 +9,7 @@ This comparison is factual, not promotional. The pilot is weaker than prior work
 | Sakai et al. 2024, PNAS | 10 cm RGB aerial imagery, 629 km² at Nazca, Peru | ImageNet-pretrained CNN; 112×112 crops; 10 positives / 25 local negatives per feature; 5 m probability map; 47,410 candidates → 1,309 high-potential → 303 field-confirmed; about 36 candidates per high-potential candidate | Training data and software restricted; paper open | **303 field-confirmed geoglyphs**; 1,200 screening hours + 1,440 field hours |
 | ADAF (Čož et al. 2026) | 0.5 m lidar relief visualisations, Ireland | HRNet / Faster R-CNN; about 10k labelled features; classes include barrows, ringforts, enclosures | Code Apache-2.0; pretrained weights open | Expert-labelled benchmark; no Arizona transfer demonstrated |
 | Q2000 (Britton et al. 2026) | 1 m lidar hillshade, Maya lowlands | ArcGIS `.dlpk` object detector; precision about 0.91 on held-out regions | Model package open; ArcGIS Pro required | External validation on G-LiHT; no field confirmation |
-| **This work** | 1 m 3DEP lidar terrain; 4 held-out records / 3 locations; 34.66 km² seed test; 15 configured Arizona AOIs (13 with terrain at time of writing); design target 295,000 km² and 50 states | Patch classifier (ResNet-18) + context U-Net (EfficientNet-B0); 10:25 crop sampling; 5 m probability map; coarse-to-fine path implemented but not run; no hard-negative mining yet | Code, eval harness, and site build in-repo; weights not yet published; all 16 candidates withheld (`public=false`, `sensitive=true`) | **Desk-only, no analyst sign-off, zero field confirmation; AP 0.00287; 157 FP; 158:1 suggestions per matched label** |
+| **This work** | 1 m 3DEP lidar terrain; pilot 4 held-out records / 3 locations / 34.66 km²; historical 15-AOI pilot config (restricted Queen Valley removed from public config); design target 295,000 km² and 50 states | Patch classifier (ResNet-18) + context U-Net (EfficientNet-B0); 10:25 crop sampling; 5 m probability map; coarse-to-fine pilot path not run; separate native 2,988-tile pass with two audited negative batches | Code, eval harness, and site build in-repo; weights not yet published; all 16 candidates withheld (`public=false`, `sensitive=true`) | **Desk-only, no analyst sign-off, zero field confirmation; AP 0.00287; 157 FP; 158:1 suggestions per matched label** |
 
 ## 2. What the numbers mean
 
@@ -65,7 +65,7 @@ A separate generalized-Arizona rerun does not rescue the comparison. With 82 lab
 | Label count | 10 crops per feature, 25 local negatives | 10 crops per feature, 25 local negatives |
 | Model | Pretrained CNN | ResNet-18 + EfficientNet-B0 U-Net |
 | Output | 5 m probability map | 5 m probability grid + ranked candidates |
-| Scale | 629 km² | 34.66 km² held-out; no statewide run |
+| Scale | 629 km² | 34.66 km² held-out; separate 2,988-tile native screen, not a precision-validated statewide run |
 | Verification | 303 field-confirmed | 0 field-confirmed; 16 unreviewed packets |
 | Screening | 1,200 hours | 0 analyst hours recorded |
 | Openness | Data/software restricted | Code/eval in-repo; weights pending |

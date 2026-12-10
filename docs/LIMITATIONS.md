@@ -63,7 +63,7 @@ Likely causes include:
 - repeated circular/rectangular geology;
 - an uncalibrated fusion of patch and U-Net scores.
 
-Hard-negative mining was planned but not run. The 500-chip negative set does not exist.
+In the pilot, hard-negative mining was planned but not run and the 500-chip negative set does not exist. The later native pass added two audited negative batches, but there is still no verified positive field set.
 
 ## 6. The ranker is not calibrated
 
@@ -91,15 +91,15 @@ That is the right default, but it is not a substitute for review. No analyst has
 - Classical Hough circles produced 600 false positives on the fair test and AP 0. They are not a competitive baseline.
 - DINOv2 is now a valid negative: 58 scored, 7 selected, 7 false positives, 0 true positives, AP 0.000. That does not make it a success; it means this probe did not discriminate. A tuned probe might behave differently.
 - ADAF was not run. Q2000 was not run. No external model transfer was tested.
-- No hard-negative baseline or active-learning baseline exists.
+- The pilot has no hard-negative or active-learning baseline. The later native pass added two audited negative batches, but still has no verified positive field set.
 
 ## 11. Scale claims are design targets, not results
 
-The code has a statewide coarse-to-fine path and 3DEP acquisition for other states. The pilot trained on 47 weak labels from 4 AOIs and evaluated on 3; terrain now exists for 13 AOIs, but no statewide screen was run and no other state was screened. Statements about 50-state applicability describe the interface, not demonstrated accuracy.
+The code has a statewide coarse-to-fine path and 3DEP acquisition for other states. The pilot trained on 47 weak labels from 4 AOIs and evaluated on 3; a separate native 1 m pass processed 2,988 unique Arizona tile footprints. No state has a precision-validated screen, and no other state was screened. Statements about 50-state applicability describe the interface, not demonstrated accuracy.
 
 ## 12. Generalization is negative
 
-The generalized-Arizona run is final and negative. It used terrain for 13 AOIs, a 709-record registry filtered to 273 targets, and 82 labels (fold 0 = 12), yielding 1,104 positive / 2,824 negative patch crops and 217 positive / 651 negative chips.
+The generalized-Arizona run is final and negative. It used terrain for 13 AOIs, a 709-record registry filtered to 248 targets, and 82 labels (fold 0 = 12), yielding 1,104 positive / 2,824 negative patch crops and 217 positive / 651 negative chips.
 
 - Patch validation AP: 0.889 (10 epochs).
 - U-Net: bounded to 3 epochs by executor time; validation AP 0.198, Dice 0.096.

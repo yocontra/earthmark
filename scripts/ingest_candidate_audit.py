@@ -15,34 +15,13 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import numpy as np  # ruff: ignore[module-import-not-at-top-of-file]
 from pyproj import Transformer  # ruff: ignore[module-import-not-at-top-of-file]
 
-from earthmark.frontier.instance_data import apply_instance_stats  # ruff: ignore[module-import-not-at-top-of-file]
-from earthmark.frontier.views import derive_views, resize_views  # ruff: ignore[module-import-not-at-top-of-file]
-from triage_candidates import DEM, NAIP, _bbox_around, _fetch_tiff  # ruff: ignore[module-import-not-at-top-of-file, import-private-name]
+from triage_candidates import _bbox_around, triage_views  # ruff: ignore[module-import-not-at-top-of-file, import-private-name]
 
 AUDIT = ROOT / "runs/statewide/candidate_audit.csv"
 STATS = ROOT / "data/frontier/raw/arizona/instance_stats.json"
 DATA = ROOT / "runs/osm_sites/detector_dataset"
 FALSE_LABELS = {"false_positive", "fp", "negative", "no"}
 SITE_LABELS = {"site", "positive", "ruins", "yes"}
-
-
-def _views(bbox: tuple[float, float, float, float], stats: dict[str, object]) -> np.ndarray:
-    dem = _fetch_tiff(DEM, bbox, pixel="F32")[0]
-    dem[~np.isfinite(dem)] = float(np.nanmedian(dem))
-    terrain = derive_views(dem, 300.0 / 512.0, fast=False)
-    naip = _fetch_tiff(NAIP, bbox, pixel="U8")
-    if naip.shape[0] == 3:
-        naip = np.concatenate([naip, naip.mean(axis=0, keepdims=True)], axis=0)
-    return apply_instance_stats(
-        np.concatenate(
-            [
-                resize_views(terrain[:6], 384),
-                resize_views(np.clip(naip[:4] / 255.0, 0, 1), 384),
-            ],
-            axis=0,
-        ),
-        stats,
-    )
 
 
 def _site_box(row: dict[str, str], bbox: tuple[float, float, float, float]) -> np.ndarray:
@@ -68,7 +47,8 @@ def main() -> None:
         msg = f"audit file missing: {AUDIT}"
         raise FileNotFoundError(msg)
     stats = json.loads(STATS.read_text(encoding="utf-8"))
-    rows = list(csv.DictReader(AUDIT.open(encoding="utf-8")))
+    with AUDIT.open(encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
     counts = {"false_positive": 0, "site": 0, "skipped": 0}
     for row in rows:
         label = row.get("label", "").strip().lower()
@@ -85,11 +65,14 @@ def main() -> None:
         else:
             counts["skipped"] += 1
             continue
+        other = DATA / ("positive" if label_value == 0 else "negative")
+        other_prefix = "candidate_site" if label_value == 0 else "candidate_fp"
+        (other / f"{other_prefix}_{row['candidate_id']}.npz").unlink(missing_ok=True)
         target.mkdir(parents=True, exist_ok=True)
         center = (float(row["center_lon"]), float(row["center_lat"]))
         bbox = _bbox_around(center[0], center[1], 150.0)
         out = target / f"{prefix}_{row['candidate_id']}.npz"
-        views = _views(bbox, stats)
+        views, _, _ = triage_views(bbox, stats)
         box = _site_box(row, bbox) if label_value else np.zeros(4, dtype=np.float32)
         np.savez_compressed(
             out,

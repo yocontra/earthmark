@@ -167,9 +167,9 @@ The same candidates appear as the top findings. High model confidence is not evi
 - No precision or recall on manual structure polygons: none exist.
 - No field confirmation: no site was visited.
 - No L2/L3 verification: no analyst completed a packet, no public record was checked per candidate, and no tribal/SHPO consultation occurred.
-- No statewide candidate rate, throughput, or rank precision: statewide inference was not run.
+- No precision-validated statewide candidate rate: the legacy coarse-to-fine pass was not run statewide. A separate native 1 m pass processed 2,988 unique tiles; its output is a candidate queue, not a validated precision estimate.
 - No usable generalization: the general run is negative (AP 0.000, 0 TP, 5.25 FP/km²; 12.14 FP/km² on negative controls). Cross-state evaluation was not run.
-- No 0.5 m model result: 0.5 m terrain exists under `data_hires/lidar_hi/`, but no detector was trained or evaluated on it.
+- The 0.5 m hi-res structure-polygon model was trained (iter1) and failed; it is not usable. See `docs/HIRES.md`.
 - No calibrated probability: scores are ranking scores, not probabilities that a candidate is archaeological.
 
 ## 10. Verdict

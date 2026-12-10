@@ -425,20 +425,20 @@ def test_dedupe_keeps_same_name_far_apart_and_merges_aoi() -> None:
 
 def test_public_feature_redacts_restricted() -> None:
     restricted = make_site(
-        "seed-queen-valley",
-        "Queen Valley",
-        33.3065353,
-        -111.2730014,
+        "seed-restricted-test",
+        "Restricted Test Site",
+        33.0,
+        -111.0,
         source="seed",
         sensitivity="restricted",
-        notes="exact at 33.3065353,-111.2730014",
-        aoi="queen_valley",
+        notes="exact at 33.0000000,-111.0000000",
+        aoi="circlestone",
     )
     feature = _public_feature(restricted)
     payload = json.dumps(feature)
     assert feature["geometry"] is None
-    assert "33.3065353" not in payload
-    assert "-111.2730014" not in payload
+    assert "33.0000000" not in payload
+    assert "-111.0000000" not in payload
     assert "notes" not in feature["properties"]
     assert feature["properties"]["location_withheld"] is True
 
@@ -477,21 +477,12 @@ def test_validate_sites_reports_structural_and_gate_errors() -> None:
         make_site("same", "Beta", 33.1, -111.1),
         make_site("outside", "Gamma", 40.0, -111.0),
         make_site("no-aoi", "Delta", 33.2, -111.2, aoi="nowhere"),
-        make_site(
-            "leaky",
-            "Epsilon",
-            33.3065353,
-            -111.2730014,
-            aoi="queen_valley",
-            sensitivity="public",
-        ),
     ]
     joined = "\n".join(validate_sites(sites, "az"))
     assert "duplicate site_id: same" in joined
     assert "outside Arizona bounds" in joined
     assert "unknown AOI 'nowhere'" in joined
-    assert "is restricted but site is public" in joined
-    assert "only 5 candidate sites" in joined
+    assert "only 4 candidate sites" in joined
 
 
 def test_validate_sites_flags_near_duplicates() -> None:
@@ -553,32 +544,18 @@ async def test_build_sites_writes_private_and_public(
     assert report.sites_path == tmp_path / "private" / "sites.parquet"
     assert report.sites_path.is_file()
     assert report.public_path.is_file()
-    assert report.sources["seed"] == 3
+    assert report.sources["seed"] == 2
     assert report.sources["nrhp"] == 1
     assert report.sources["openstreetmap"] == 1
 
     private = pd.read_parquet(report.sites_path)
-    assert "queen_valley" in set(private["aoi"])
     assert "osm-ut" not in set(private["site_id"])
-    queen = private[private["site_id"] == "seed-queen-valley"].iloc[0]
-    assert queen["sensitivity"] == "restricted"
-    assert queen["lat"] == pytest.approx(33.3065353)
-    assert bool(queen["verified"]) is True
     circlestone_private = private[private["site_id"] == "seed-circlestone"].iloc[0]
     assert bool(circlestone_private["verified"]) is True
     assert circlestone_private["sensitivity"] == "public"
 
     public_text = report.public_path.read_text(encoding="utf-8")
     public = json.loads(public_text)
-    restricted = [
-        feature
-        for feature in public["features"]
-        if feature["properties"]["site_id"] == "seed-queen-valley"
-    ]
-    assert len(restricted) == 1
-    assert restricted[0]["geometry"] is None
-    assert "33.3065353" not in public_text
-    assert "-111.2730014" not in public_text
     circlestone = next(
         feature
         for feature in public["features"]
@@ -612,8 +589,8 @@ async def test_build_sites_isolates_failing_source(
     monkeypatch.setattr(sites_mod, "fetch_nrhp_sites", empty_nrhp)
 
     report = await build_sites(az_cfg, tmp_path)
-    assert report.count == 3
-    assert report.sources == {"seed": 3}
+    assert report.count == 2
+    assert report.sources == {"seed": 2}
     assert report.public_path.is_file()
 
 
