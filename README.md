@@ -32,8 +32,9 @@ re-fetching public 3DEP/NAIP sources plus the local label exports.
   polygons were scored, the mathematical ceiling would be `54/100 = 0.54`.
   New enclosure-scale operator labels are required before promotion.
 
-See [`docs/FRONTIER.md`](docs/FRONTIER.md) for the gate table and
-[`docs/ANNOTATION.md`](docs/ANNOTATION.md) for the labeler protocol. The legacy
+See [`docs/frontier/README.md`](docs/frontier/README.md) for the gate table and
+[`docs/ANNOTATION.md`](docs/ANNOTATION.md) for the labeler protocol. The full
+documentation index is [`docs/README.md`](docs/README.md). The legacy
 hres pilot results below are archived negative results, not current frontier
 status.
 
@@ -42,11 +43,10 @@ status.
 A separate 0.5 m lidar structure-footprint track uses six-band terrain, filled
 manual polygons, AOI-first U-Net masks, and center/corner/IoU/boundary gates.
 It remains experimental and does not change the status above. See
-[`docs/HIRES.md`](docs/HIRES.md) for its blockers: unresolved QL1 provenance at
+[`docs/hires/README.md`](docs/hires/README.md) for its blockers: unresolved QL1 provenance at
 Cane Spring, missing manual polygons/held-out labels, and no field access.
-Source-specific detail is in [`docs/HIRES_AZ_GEO.md`](docs/HIRES_AZ_GEO.md),
-[`docs/HIRES_LIDAR.md`](docs/HIRES_LIDAR.md), and
-[`docs/HIRES_NAIP.md`](docs/HIRES_NAIP.md).
+Source-specific detail is in
+[`docs/hires/DATA_SOURCES.md`](docs/hires/DATA_SOURCES.md).
 
 ## What this is
 
@@ -154,7 +154,7 @@ Conclusion: the generalized model is not usable. Both the pilot and the general 
 2. **Terrain stack.** Each AOI is clipped with a 200 m buffer, checked for ≥95% valid 1 m data, and rendered as hillshade 315°, hillshade 45°, slope, and a 10 m local relief model. The model input is `[LRM, hillshade 315°, slope]`, normalized to [0, 1].
 3. **Weak labels and crops.** Known site centers become weak labels (sigma 20 m). Each feature yields 10 positive 112 m crops and 25 local negatives; 512 m context chips are sampled at 50% overlap.
 4. **Two-stage model.** A pretrained ResNet-18 scores 112 m crops. An EfficientNet-B0 U-Net predicts a structure heatmap on 512 m chips. Candidate score is `0.7 * patch + 0.3 * U-Net`.
-5. **Ranked screening.** Sliding-window inference at 5 m stride inside AOIs; NMS at 20 m; ranks I/II/III by score. The statewide coarse-to-fine path exists but was not run in the pilot; a separate native 1 m tile pass is documented in `docs/FRONTIER.md`.
+5. **Ranked screening.** Sliding-window inference at 5 m stride inside AOIs; NMS at 20 m; ranks I/II/III by score. The statewide coarse-to-fine path exists but was not run in the pilot; a separate native 1 m tile pass is documented in `docs/frontier/HISTORY.md`.
 6. **Desk verification.** Each shortlisted candidate gets hillshades, LRM, slope, a satellite panel, model overlays, context JSON, and a notes file. Analyst review is the missing step.
 7. **Evaluation.** One-to-one matching within `max(15 m, 0.5 × feature diameter)`, AP, precision/recall, FP/km², bootstrap CIs by site, and a screening ratio.
 
@@ -258,7 +258,7 @@ make hooks-update   # update pinned hook revisions
 
 ## Inspiration and prior work
 
-Earthmark exists because of a long line of open lidar and remote-sensing work. Every source below was read or consulted; annotations and caveats are in [`docs/INSPIRATION.md`](docs/INSPIRATION.md).
+Earthmark exists because of a long line of open lidar and remote-sensing work. Every source below was read or consulted; annotations and caveats are in [`docs/REFERENCES.md`](docs/REFERENCES.md).
 
 | Source | Why it matters |
 |---|---|

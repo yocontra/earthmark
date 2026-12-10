@@ -1,4 +1,4 @@
-# Inspiration and annotated bibliography
+# Annotated bibliography
 
 Every source in the README table is annotated here. Links were live at the time of writing; publisher bot walls may return 403 to automated checks. Each entry records what the source contributed and, where relevant, what it does not support.
 

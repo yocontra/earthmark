@@ -169,7 +169,7 @@ The same candidates appear as the top findings. High model confidence is not evi
 - No L2/L3 verification: no analyst completed a packet, no public record was checked per candidate, and no tribal/SHPO consultation occurred.
 - No precision-validated statewide candidate rate: the legacy coarse-to-fine pass was not run statewide. A separate native 1 m pass processed 2,988 unique tiles; its output is a candidate queue, not a validated precision estimate.
 - No usable generalization: the general run is negative (AP 0.000, 0 TP, 5.25 FP/km²; 12.14 FP/km² on negative controls). Cross-state evaluation was not run.
-- The 0.5 m hi-res structure-polygon model was trained (iter1) and failed; it is not usable. See `docs/HIRES.md`.
+- The 0.5 m hi-res structure-polygon model was trained (iter1) and failed; it is not usable. See `docs/hires/README.md`.
 - No calibrated probability: scores are ranking scores, not probabilities that a candidate is archaeological.
 
 ## 10. Verdict
@@ -178,7 +178,7 @@ The pilot supports one conclusion: the end-to-end scaffold works, and the model 
 
 ## Hi-res (0.5 m) stage
 
-See [HIRES.md](HIRES.md). The hi-res structure-boundary model is implemented but
+See [hires/README.md](hires/README.md). The hi-res structure-boundary model is implemented but
 not proven: manual sample/training/held-out polygons, QL1 at Cane Spring, GPU SSL,
 and field review are outstanding. No 0.5 m accuracy, held-out, transfer, or
 discovery claim is made. `runs/hires/*/acceptance.json` is the authority.

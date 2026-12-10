@@ -188,7 +188,7 @@ Hardware: Apple M2 Max, MPS backend, float32. Training used the cached 3DEP DEMs
 
 ## 9. What the pilot did not run
 
-- The legacy statewide coarse-to-fine inference path. A separate native tile pass did run; see `docs/FRONTIER.md` for its negative-result campaign.
+- The legacy statewide coarse-to-fine inference path. A separate native tile pass did run; see `docs/frontier/HISTORY.md` for its negative-result campaign.
 - Manual structure annotation or negative polygons.
 - 0.5 m lidar reconstruction.
 - Hard-negative mining or active learning inside the pilot. The later native pass added audited negatives, but no validated positives.

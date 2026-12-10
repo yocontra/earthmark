@@ -36,7 +36,7 @@ from earthmark.frontier.small_structure import (  # ruff: ignore[module-import-n
 )
 
 # v13's 0.269 is invalid: the Perry Mesa bootstrap tile leaked into fold 0
-# (docs/FRONTIER.md).  The honest clean small-structure baseline is ss5,
+# (docs/frontier/HISTORY.md).  The honest clean small-structure baseline is ss5,
 # trained with casa_grande held out and no Perry bootstrap/synthetic tiles.
 CLEAN_SS5_FOLD0_RECALL = 0.0
 

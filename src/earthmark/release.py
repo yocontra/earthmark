@@ -401,7 +401,7 @@ def _collect_links(root: Path) -> list[str]:
     sources = [root / "README.md"]
     docs = root / "docs"
     if docs.is_dir():
-        sources.extend(docs.glob("*.md"))
+        sources.extend(sorted(docs.rglob("*.md")))
     links: list[str] = []
     seen: set[str] = set()
     for path in sources:

@@ -3,7 +3,8 @@
 Status: **infrastructure complete; the 0.5 m model was trained on provisional
 labels (iter1) and failed; acceptance gates are blocked by inputs, not by
 code.** The 0.5 m QL1/held-out/field claims are not made here. This page records
-exactly what ran and what did not.
+exactly what ran and what did not. Source acquisition and A/B detail are in
+[`DATA_SOURCES.md`](DATA_SOURCES.md).
 
 ## What changed
 
@@ -22,7 +23,7 @@ structure footprint instead:
 - US 3DEP acquisition for other states (no non-US adapter is implemented).
 
 Polygon drawing rules and freeze requirements are in
-[`HIRES_ANNOTATION.md`](HIRES_ANNOTATION.md).
+[`ANNOTATION.md`](ANNOTATION.md).
 
 ## Commands
 
@@ -131,7 +132,7 @@ AI labels; the model is not usable and no gate beyond negative controls passes.
    and stalled at ~150/195 MB in this session; the Circlestone AOI alone is 12
    tiles (~2.6 GB). The partial file was removed; that session did not complete
    a full-AOI 0.5 m run. Subsequent builds completed 0.5 m terrain for 11 AOIs
-   (see [`HIRES_LIDAR.md`](HIRES_LIDAR.md)); this blocker now applies to
+   (see [`DATA_SOURCES.md`](DATA_SOURCES.md)); this blocker now applies to
    statewide acquisition, not the priority AOIs.
 4. **GPU/SSL.** No 2×A100. `ssl.enabled=false`; the hi-res config records the
    ImageNet fallback. HRNet-W18 at 1024 px was smoke-tested, not trained for 40
