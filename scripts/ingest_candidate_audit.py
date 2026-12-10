@@ -34,7 +34,13 @@ def _views(bbox: tuple[float, float, float, float], stats: dict[str, object]) ->
     if naip.shape[0] == 3:
         naip = np.concatenate([naip, naip.mean(axis=0, keepdims=True)], axis=0)
     return apply_instance_stats(
-        np.concatenate([resize_views(terrain[:6], 384), np.clip(naip[:4] / 255.0, 0, 1)], axis=0),
+        np.concatenate(
+            [
+                resize_views(terrain[:6], 384),
+                resize_views(np.clip(naip[:4] / 255.0, 0, 1), 384),
+            ],
+            axis=0,
+        ),
         stats,
     )
 
