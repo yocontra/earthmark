@@ -489,7 +489,7 @@ def test_patch_metrics_are_from_best_epoch(tmp_path: Path, monkeypatch: pytest.M
         device=torch.device("cpu"),
         pretrained=False,
     )
-    assert metrics["best_epoch"] == 1.0  # ruff: ignore[float-equality-comparison] -- exact epoch index
+    assert metrics["best_epoch"] == 1.0
     assert metrics["val_ap"] == pytest.approx(0.9)
     assert metrics["val_loss"] == pytest.approx(0.2)
     stored = json.loads((tmp_path / "metrics.json").read_text(encoding="utf-8"))

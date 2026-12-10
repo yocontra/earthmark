@@ -252,7 +252,7 @@ async def test_chips_keys_heatmaps_and_stats(tmp_path: Path) -> None:
             if int(cast("int", row["positive"])) == 1:
                 assert float(shard["y"][position].max()) > 0.9
             else:
-                assert float(shard["y"][position].max()) == 0.0  # ruff: ignore[float-equality-comparison] -- exact mask value
+                assert float(shard["y"][position].max()) == 0.0
     assert seen_positive_ids == {"circlestone"}
 
 

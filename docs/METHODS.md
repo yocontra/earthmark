@@ -24,7 +24,7 @@ The historical pilot configuration defines 15 AOIs: 3 test sites, 7 training are
 
 ### DEM selection and terrain
 
-Input is the 3DEP 1 m DEM COG. Each AOI is clipped with a 200 m buffer in its native UTM zone. Where DEM projects overlap, the tile with the highest valid fraction at the AOI centre is selected; the choice is recorded in `manifest.json`.
+Input is the 3DEP 1 m DEM COG. Each AOI is clipped with a 200 m buffer in its native UTM zone. Where DEM projects overlap, the tile with the highest valid fraction at the AOI center is selected; the choice is recorded in `manifest.json`.
 
 For each AOI the pipeline writes:
 
@@ -34,7 +34,7 @@ For each AOI the pipeline writes:
 | `hillshade_315.tif`, `hillshade_45.tif` | GDAL hillshade, altitude 45°, z-factor 2 |
 | `slope.tif` | slope in degrees |
 | `lrm_10m.tif` | `DEM - gaussian_filter(DEM, sigma=10 m)`, clipped to ±3 m |
-| `stack.tif` | 3 bands `[LRM 10 m, hillshade 315°, slope]`, float32, per-AOI 2nd/98th percentile normalisation, nodata -9999 |
+| `stack.tif` | 3 bands `[LRM 10 m, hillshade 315°, slope]`, float32, per-AOI 2nd/98th percentile normalization, nodata -9999 |
 | `preview.png` | hillshade and LRM side-by-side |
 
 The valid-fraction gate is 95%. The Circlestone, Cane Spring, Queen Valley, Perry Mesa, Flagstaff, and Pueblo Grande stacks passed. Circlestone's manifest records `valid_fraction: 1.0`, CRS `EPSG:26912`, and 1 m pixels. A 0.5 m PDAL path exists in the code but was not used for this pilot; no 0.5 m products are present in `data/derived/`.
@@ -53,7 +53,7 @@ The valid-fraction gate is 95%. The Circlestone, Cane Spring, Queen Valley, Perr
 
 Instagram reference posts (Circlestone and Cane Spring) are used as benchmarks, not as registry records; their images are not redistributed. AZSITE was not accessed. Its access policy restricts data to qualified users; no licensed export was supplied, so no AZSITE records are present.
 
-Weak labels are site centres, not structure polygons. `labels bootstrap` turns each AOI-assigned site into a point feature with:
+Weak labels are site centers, not structure polygons. `labels bootstrap` turns each AOI-assigned site into a point feature with:
 
 - `confidence = low`, `annotator = weak`, `notes = weak label from <source>`;
 - type inherited from the registry, usually `unknown_structure`;
@@ -64,7 +64,7 @@ The resulting label set has **47 features**: 45 `unknown_structure`, 1 `circular
 
 A separate generalization label set (`data/labels/az_labels_general.gpkg`) has 82 features (fold 0: 12) from a 248-record filtered target registry, with 72 physical groups at 100 m and no split violations at 100 m. The general dataset has 1,104 positive / 2,824 negative patch crops (13 features produced fewer than 16 positives) and 217 positive / 651 negative chips. The generalized run is final and negative: patch validation AP 0.889, U-Net AP 0.198 / Dice 0.096 (3 epochs), held-out AP 0.000 with 0 TP over 169.18 km², 5.25 FP/km², and 12.14 FP/km² on negative controls. It is not usable and is not the pilot model.
 
-The four records used in the held-out seed test are the three seed centres plus the Instagram-derived Cane Spring compound label. The Cane Spring seed and Instagram records are 0 m apart, so the test set is three physical locations. That is a tiny, highly local test set.
+The four records used in the held-out seed test are the three seed centers plus the Instagram-derived Cane Spring compound label. The Cane Spring seed and Instagram records are 0 m apart, so the test set is three physical locations. That is a tiny, highly local test set.
 
 ## 4. Crops and chips
 
@@ -89,13 +89,13 @@ These counts meet the planned dataset minimums (≥600 positive patches, ≥1,50
 ### Stage A: patch classifier
 
 - `timm.create_model("resnet18", pretrained=True, num_classes=1)`.
-- Input 3×112×112, ImageNet normalisation, one logit.
+- Input 3×112×112, ImageNet normalization, one logit.
 - AdamW, learning rate 1e-4, weight decay 1e-4, batch 64, 10 epochs, BCE-with-logits.
-- Augmentation: flips, 90° rotations, colour/brightness jitter, noise, blur, channel dropout, random resized crop.
+- Augmentation: flips, 90° rotations, color/brightness jitter, noise, blur, channel dropout, random resized crop.
 - Best checkpoint at epoch 9; train loss 0.234, validation loss 0.306.
 - Validation AP 0.883, accuracy 0.877 on 560 crops; **optimistic because of cross-fold leakage** (near-duplicate sites 36-82 m apart split across folds; 137 positive crops contain cross-fold features).
 
-The validation AP is high because the positive crops are centred on the same weak site points used to generate them, and because near-duplicate records leak across folds. It does not imply candidate-level precision.
+The validation AP is high because the positive crops are centered on the same weak site points used to generate them, and because near-duplicate records leak across folds. It does not imply candidate-level precision.
 
 ### Stage B: context U-Net
 
@@ -105,7 +105,7 @@ The validation AP is high because the positive crops are centred on the same wea
 - AdamW, learning rate 1e-4, weight decay 1e-4, cosine schedule, batch 8, 30 epochs maximum, early-stopping patience 8.
 - Best epoch 16; 25 epochs run. Last-epoch validation AP 0.347, Dice 0.180 on 165 chips; best-checkpoint metrics were not recorded.
 
-The U-Net did not converge to a useful localiser. Its last-epoch AP is far below the patch classifier's, and the Dice score shows the predicted heatmaps overlap the weak 20 m targets poorly. The reported numbers are from the final epoch, not the selected checkpoint.
+The U-Net did not converge to a useful localizer. Its last-epoch AP is far below the patch classifier's, and the Dice score shows the predicted heatmaps overlap the weak 20 m targets poorly. The reported numbers are from the final epoch, not the selected checkpoint.
 
 ### Inference and ranking
 
@@ -138,9 +138,9 @@ The pilot run `runs/patch_unet_test` evaluates the three test AOIs. Its `meta.js
 
 The baseline comparison in `runs/baseline_*` originally ran on all 47 weak labels and 160.2 km². Those numbers are not comparable to the 4-record seed test. DINOv2 was re-run after a chip-metadata fix; on the fair set it produced 58 scored candidates, 7 selected, 7 false positives, and 0 true positives. The fair baseline numbers on the same 4 records / 34.66 km² are reported in `RESULTS.md`.
 
-### Harness defects and the FixAudit
+### Harness defects and the follow-up audit
 
-The pilot ran before FixAudit. These defects affected the reported numbers:
+The pilot ran before the follow-up audit. These defects affected the reported numbers:
 
 - Fold assignment keyed on site ID, not spatial clustering. OSM way and NRHP IDs 36-82 m apart were split across folds; 137 positive crops contain cross-fold features. Patch validation AP 0.883 is optimistic.
 - The patch classifier's fold-0 crop AP is 0.921, driven by 5 Perry Mesa OSM features. Seed-site patch probabilities are 0.13-0.40. This is not detection.
@@ -148,7 +148,7 @@ The pilot ran before FixAudit. These defects affected the reported numbers:
 - U-Net metrics were reported for the last epoch, not the best checkpoint.
 - The four test records include a 0 m duplicate (Cane Spring seed + Instagram), so they represent three physical locations.
 
-FixAudit has landed. It adds 100 m physical-site grouping, cross-split crop rejection, fold/AOI-filtered ground truth, stack-derived area, best-epoch metrics, 50 m dedupe, manual-low-confidence sigma, and lattice-aware overlays. The pilot numbers reported here predate those fixes and have not been recomputed; they remain the historical negative result. The generalized retrain is final and negative: AP 0.000, zero true positives, 5.25 FP/km², and 12.14 FP/km² on negative controls.
+A follow-up audit added 100 m physical-site grouping, cross-split crop rejection, fold/AOI-filtered ground truth, stack-derived area, best-epoch metrics, 50 m dedupe, manual-low-confidence sigma, and lattice-aware overlays. The pilot numbers reported here predate those fixes and have not been recomputed; they remain the historical negative result. The generalized retrain is final and negative: AP 0.000, zero true positives, 5.25 FP/km², and 12.14 FP/km² on negative controls.
 
 ## 7. Desk verification packets
 

@@ -128,7 +128,7 @@ async def test_build_terrain_writes_all_products(tmp_path: Path) -> None:
         assert ds.nodata == pytest.approx(-9999.0)
         assert ds.crs is not None
         assert ds.transform.a == pytest.approx(1.0)
-    valid = stack[0] != -9999.0  # ruff: ignore[float-equality-comparison] -- nodata sentinel
+    valid = stack[0] != -9999.0
     assert not np.isnan(stack).any()
     assert stack[:, valid].min() >= 0.0
     assert stack[:, valid].max() <= 1.0
@@ -163,7 +163,7 @@ async def test_hillshade_illuminates_expected_side(tmp_path: Path) -> None:
         hs315 = ds.read(1)
     with rasterio.open(result.out_dir / "hillshade_45.tif") as ds:
         hs45 = ds.read(1)
-    valid = (hs315 != -9999.0) & (hs45 != -9999.0)  # ruff: ignore[float-equality-comparison] -- nodata sentinel
+    valid = (hs315 != -9999.0) & (hs45 != -9999.0)
     # Elevation rises east: the surface faces west and is lit from the north-west.
     assert hs315[valid].mean() > hs45[valid].mean()
 
@@ -203,7 +203,7 @@ def test_pdal_pipeline_uses_ground_class_and_idw(tmp_path: Path) -> None:
     writer = stages[-1]
     assert writer["type"] == "writers.gdal"
     assert writer["output_type"] == "idw"
-    assert writer["resolution"] == 0.5  # ruff: ignore[float-equality-comparison] -- exact pipeline setting
+    assert writer["resolution"] == 0.5
     assert writer["filename"] == str(dest)
 
     smrf = _pdal_pipeline([laz], dest, 0.5, use_smrf=True)

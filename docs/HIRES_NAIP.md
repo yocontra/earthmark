@@ -18,7 +18,7 @@ anisotropic stretch of up to 20% in latitude.
 
 `scripts/fetch_hires_naip.py` instead:
 
-1. queries the ImageServer catalogue (`Category=1`) at the AOI centre for the
+1. queries the ImageServer catalog (`Category=1`) at the AOI center for the
    actual source item: year, `resolution_value`, acquisition date, projection;
 2. requests `size = round(extent_m / source_gsd)` with `adjustAspectRatio=false`
    so the export has one pixel per source pixel and the exact requested bounds;
@@ -63,7 +63,7 @@ size. Any consumer that assumed `size` equals the PNG dimensions must use
 
 `meta.json` fields worth knowing:
 
-- `source_gsd_m` – catalogue `resolution_value` (0.3).
+- `source_gsd_m` – catalog `resolution_value` (0.3).
 - `effective_gsd_xy_m` – extent ÷ returned pixel count (0.30).
 - `measured_effective_gsd_m` – 0.3 when the 0.15 m probe reproduces the native
   image at ≥35 dB PSNR (no new detail); otherwise `null` and the reason is in
@@ -94,11 +94,11 @@ run.
 - Clamped sizes, shifted extents, and coarser effective GSD abort the AOI.
 - The 0.15 m probe must add no detail; if it does, `measured_effective_gsd_m`
   stays `null` rather than claiming the requested value.
-- Display PNGs are labelled resampled; only `native.tif` and
+- Display PNGs are labeled resampled; only `native.tif` and
   `native_utm12.tif` are native pixels.
 - Orthoimagery is corroboration, never the source of a structure boundary.
 
-## Licence
+## License
 
 NAIP is a U.S. Government work in the public domain with no use restrictions.
 Source: USDA Farm Service Agency, Aerial Photography Field Office, distributed

@@ -8,8 +8,8 @@
     <p class="kicker">Failure modes · limits · evidence standard</p>
     <h1>Transparency</h1>
     <p class="standfirst">
-        A screening model is only as useful as its failure modes are legible. This page states
-        what the current release contains, what it gets wrong, and what it cannot see.
+      This page states what the current release contains, what it gets wrong, and what it
+      cannot see.
     </p>
   </header>
 
@@ -49,14 +49,14 @@
       <li>Not a discovery claim. “Potential earthwork” means a ranked review target.</li>
       <li>Not a substitute for tribal consultation or SHPO review.</li>
       <li>Not a complete inventory. 1 m terrain misses features below roughly 5 m, and vegetation, soil, and modern disturbance hide others.</li>
-      <li>Not nationally validated. The pilot is Arizona; transfer to other states is untested until measured.</li>
+      <li>Not nationally validated. The pilot is Arizona; transfer to other states is untested.</li>
     </ul>
   </section>
 
   <section aria-labelledby="negatives-title">
     <h2 id="negatives-title">Hard negatives and false positives</h2>
     <p>
-      After each training round the intended loop is to run the model on negative-control AOIs
+      After each training round, the plan is to run the model on negative-control AOIs
       (lava, agriculture, forest) plus random 10 km tiles, select the top false-positive chips,
       label them <em>natural</em>, <em>modern</em>, or <em>archaeological</em>, and retrain.
       Provenance is kept for every added chip. The goal is an explicit false-positive budget, not
@@ -88,7 +88,7 @@
       <li>Roads and two-tracks dominate linear-feature detections.</li>
       <li>Low-relief or heavily disturbed terrain yields weak LRM signal and unstable scores.</li>
       <li>Class imbalance: some canonical types have too few labels for a per-class decision.</li>
-      <li>Reference sites may look weak in the rendered plates. Where a candidate is not visually convincing at 600 m, that is visible in the packet rather than hidden.</li>
+      <li>Reference sites may look weak in the rendered plates. When a candidate is not visually convincing at 600 m, the packet shows that rather than hiding it.</li>
     </ul>
   </section>
 
@@ -98,7 +98,7 @@
       <div><dt>L0</dt><dd>Model output only.</dd></div>
       <div><dt>L1</dt><dd>Geometry visible in at least two lidar renderings or resolutions, with natural and modern alternatives considered.</dd></div>
       <div><dt>L2</dt><dd>L1 plus satellite or public-record corroboration where possible.</dd></div>
-      <div><dt>L3</dt><dd>User or expert review and a publication decision after SHPO and tribal consultation.</dd></div>
+      <div><dt>L3</dt><dd>Operator or expert review and a publication decision after SHPO and tribal consultation.</dd></div>
     </dl>
   </section>
 
@@ -106,7 +106,7 @@
     <h2 id="field-title">The field-confirmation gap</h2>
     <p>
       Sakai et al. 2024 reports 303 field-confirmed geoglyphs from 47,410 candidates screened.
-      This project reports desk-verified candidates and states the gap plainly: no candidate in
+      This project reports candidates for desk review and states the gap plainly: no candidate in
       this release has been field-confirmed. Satellite absence is not disproof either; many
       earthworks have no surface expression, and lidar remains the primary evidence.
     </p>

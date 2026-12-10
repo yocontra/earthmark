@@ -7,34 +7,19 @@ a known pueblo from regressing into a wall of fragments.
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import pytest
 from PIL import Image, ImageDraw
 from shapely.geometry import Polygon
 
-if TYPE_CHECKING:
-    from types import ModuleType
+from conftest import load_script_module
 
 ROOT = Path(__file__).resolve().parents[1]
 
-
-def _load_module() -> ModuleType:
-    path = ROOT / "scripts" / "labeling" / "suggestions.py"
-    spec = importlib.util.spec_from_file_location("labeling_suggestions", path)
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-_SUGGESTIONS = _load_module()
+_SUGGESTIONS = load_script_module("scripts/labeling/suggestions.py", "labeling_suggestions")
 MAX_SUGGESTIONS = _SUGGESTIONS.MAX_SUGGESTIONS
 load_suggestions = _SUGGESTIONS.load_suggestions
 META: dict[str, Any] = {"half_m": 100.0, "size": [1024, 1024]}
@@ -101,7 +86,7 @@ def test_merges_adjacent_fragments_into_one_compound(tmp_path: Path) -> None:
     assert "east room" in item["description"]
     assert item["area_px"] > 20 * 40  # merged, not one of the halves
     assert item["source"] == "codex_fill"
-    assert item["score"] == 0.0  # ruff: ignore[float-equality-comparison] -- exact merged score
+    assert item["score"] == 0.0
 
 
 def test_rejects_sub_five_square_metre_sliver(tmp_path: Path) -> None:

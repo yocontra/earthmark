@@ -1,11 +1,4 @@
-data/private/
-data/raw/
-data/derived/
-data/patches/
-data/chips/
-data/cache/
-data/candidates/
-data/verification/
+data/
 runs/
 review/
 web/dist/
@@ -23,16 +16,9 @@ sites.parquet
 __pycache__/
 .venv/
 *.egg-info/
-data/*_general/
-data/candidates_general/
-data/labels_general/
-runs_general/
-data/screen_general/
 data_hires/
-runs/hires/
+runs_general/
 review_hires/
-data/
-runs/
 
 # Tooling caches
 .pytest_cache/

@@ -36,7 +36,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import csv
-import hashlib
 import io
 import json
 import math
@@ -64,6 +63,7 @@ from earthmark.net import (
     get_bytes,
     get_json,
     make_client,
+    sha256_file,
     sha256_path,
     try_get_json,
 )
@@ -150,14 +150,6 @@ async def http_json(
         msg = f"expected a JSON object from {url}"
         raise HttpError(msg)
     return payload
-
-
-def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while block := handle.read(chunk):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 # ---------------------------------------------------------------- crop catalog

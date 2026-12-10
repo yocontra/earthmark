@@ -1,7 +1,7 @@
 # Hi-res polygon annotation protocol
 
 - Draw the **filled outer footprint** of the built structure, not a wall
-  centreline or annulus. Include the interior of enclosures and compounds.
+  centerline or annulus. Include the interior of enclosures and compounds.
 - Minimum area 5 m²; minimum target dimension 10 m. Split adjacent compounds
   only when a wall or gap separates them (Cane Spring A/B).
 - Work at 1:200–1:500 in QGIS over the 0.5 m DFM/hillshade; record the scale.

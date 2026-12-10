@@ -30,7 +30,6 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
 GRAD_ACCUM: Final[int] = 1
-INTERNAL_VAL_BOOTSTRAP: Final[frozenset[str]] = frozenset({"casa_grande", "lomaki", "wupatki_s2"})
 FROZEN_SAMPLE_CROPS: Final[frozenset[str]] = frozenset(
     {"circlestone", "cane_spring", "queen_valley"}
 )

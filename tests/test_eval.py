@@ -154,7 +154,7 @@ def test_metrics_at_threshold_counts() -> None:
     assert point_metrics["tp"] == 2
     assert point_metrics["fp"] == 0
     assert point_metrics["fn"] == 1
-    assert point_metrics["precision"] == 1.0  # ruff: ignore[float-equality-comparison] -- exact metric value
+    assert point_metrics["precision"] == 1.0
     assert point_metrics["recall"] == pytest.approx(2.0 / 3.0)
 
 
@@ -195,14 +195,14 @@ def test_compute_metrics_includes_class_fold_and_site_breakdowns() -> None:
     assert metrics["class.canal.n"] == 2
     assert metrics["fold.0.n"] == 1
     assert metrics["fold.1.n"] == 2
-    assert metrics["fold.1.precision"] == 1.0  # ruff: ignore[float-equality-comparison] -- exact metric value
+    assert metrics["fold.1.precision"] == 1.0
     assert metrics["sites_total"] == 3
     assert metrics["sites_detected"] == 2
     assert metrics["site_detection_rate"] == pytest.approx(2.0 / 3.0)
-    assert metrics["site.site_a.detected"] == 1.0  # ruff: ignore[float-equality-comparison] -- exact metric value
-    assert metrics["site.site_c.detected"] == 0.0  # ruff: ignore[float-equality-comparison] -- exact metric value
-    assert metrics["fp_per_km2"] == 0.0  # ruff: ignore[float-equality-comparison] -- exact metric value
-    assert metrics["suggestions_per_desk_verified_finding"] == 1.0  # ruff: ignore[float-equality-comparison] -- exact metric value
+    assert metrics["site.site_a.detected"] == 1.0
+    assert metrics["site.site_c.detected"] == 0.0
+    assert metrics["fp_per_km2"] == 0.0
+    assert metrics["suggestions_per_desk_verified_finding"] == 1.0
 
 
 def test_bootstrap_is_deterministic_and_privacy_free() -> None:
@@ -223,11 +223,11 @@ def test_cell_metrics() -> None:
     probability = np.array([[0.9, 0.1], [0.6, 0.2]], dtype=np.float32)
     target = np.array([[1, 0], [0, 0]], dtype=np.float32)
     metrics = cell_metrics(probability, target, threshold=0.5)
-    assert metrics["tp"] == 1.0  # ruff: ignore[float-equality-comparison] -- exact metric value
-    assert metrics["fp"] == 1.0  # ruff: ignore[float-equality-comparison] -- exact metric value
-    assert metrics["fn"] == 0.0  # ruff: ignore[float-equality-comparison] -- exact metric value
-    assert metrics["precision"] == 0.5  # ruff: ignore[float-equality-comparison] -- exact metric value
-    assert metrics["recall"] == 1.0  # ruff: ignore[float-equality-comparison] -- exact metric value
+    assert metrics["tp"] == 1.0
+    assert metrics["fp"] == 1.0
+    assert metrics["fn"] == 0.0
+    assert metrics["precision"] == 0.5
+    assert metrics["recall"] == 1.0
 
 
 def _write_labels(path: Path, gts: list[Feature]) -> None:

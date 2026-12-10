@@ -24,7 +24,7 @@ New-site coordinates are withheld until tribal and SHPO review. Field verificati
 
 ### Findings registry
 
-The registry is now gated correctly.
+The registry is gated correctly.
 
 - `data/findings/findings.gpkg` and `findings.parquet` contain 16 candidates.
 - All 16 are marked `public = false` and `sensitive = true`.
@@ -36,7 +36,7 @@ The registry is now gated correctly.
 
 This is a sensitivity gate, not a bug. The 16 candidates are within roughly 0.9-2.2 km of the known Circlestone ring, so even approximate locality is sensitive. They remain withheld until an analyst reviews the packets and the operator signs `review/SIGNOFF.md`.
 
-The release gate only audits coordinates for entries with `sensitive = true`. Because all 16 are now `true`, the gate actively checks for leaks. It still does not decide whether a record *should* be public, whether `L1_lidar` was earned, or whether a reviewer exists; those are operator-review responsibilities.
+The release gate only audits coordinates for entries with `sensitive = true`. Because all 16 are now `true`, the gate actively checks for leaks. It still does not decide whether a record *should* be public, whether `L1_lidar` was earned, or whether a reviewer exists.
 
 ## 3. What the release gate checks
 

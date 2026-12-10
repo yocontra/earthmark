@@ -518,20 +518,6 @@ def predict_probability(
     return torch.stack(probabilities).mean(dim=0)[0, 0].numpy()
 
 
-@torch.no_grad()
-def predict_views(
-    model: nn.Module,
-    views: np.ndarray,
-    *,
-    threshold: float = DEFAULT_THRESHOLD,
-    device: str | None = None,
-    tta: bool = True,
-) -> np.ndarray:
-    """Return a binary proposal mask for ``(6,H,W)`` or ``(8,H,W)`` views."""
-    probability = predict_probability(model, views, device=device, tta=tta)
-    return (probability >= threshold).astype(np.uint8)
-
-
 def load_localizer(path: Path, *, device: str | None = None) -> ConvNextUNet:
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
     config = checkpoint.get("config", {})

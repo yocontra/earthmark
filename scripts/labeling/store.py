@@ -29,10 +29,9 @@ MIN_POLYGON_POINTS = 3
 MIN_LINE_POINTS = 2
 MIN_POINT_COMPONENTS = 2
 
-# Dedupe constants mirror the legacy annotate_ui.py behaviour.  A polygon is
-# discarded if an already accepted polygon contains it (with a 5 % area
-# advantage), if their centroids are closer than 8 px, or if the intersection
-# covers more than 60 % of the smaller polygon.
+# Dedupe rule: a polygon is discarded if an already accepted polygon contains
+# it (with a 5 % area advantage), if their centroids are closer than 8 px, or
+# if the intersection covers more than 60 % of the smaller polygon.
 DEDUPE_SAVE_DISTANCE_PX = 8.0
 DEDUPE_SAVE_OVERLAP = 0.6
 DEDUPE_CONTAIN_AREA_RATIO = 1.05

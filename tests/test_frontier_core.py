@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -12,6 +9,7 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 
+from conftest import load_script_module
 from earthmark.frontier.agent import TeacherUnavailable, parse_json
 from earthmark.frontier.corpus import (
     MANIFEST_COLUMNS,
@@ -24,23 +22,11 @@ from earthmark.frontier.views import derive_views
 from earthmark.frontier.world_model import world_model_smoke
 
 if TYPE_CHECKING:
-    from types import ModuleType
+    from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def _load_suggestions() -> ModuleType:
-    path = ROOT / "scripts" / "labeling" / "suggestions.py"
-    spec = importlib.util.spec_from_file_location("frontier_labeling_suggestions", path)
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-load_suggestions = _load_suggestions().load_suggestions
+load_suggestions = load_script_module(
+    "scripts/labeling/suggestions.py", "frontier_labeling_suggestions"
+).load_suggestions
 
 
 def _row(index: int, *, label_path: str = "data/frontier/raw/public/mask.tif") -> dict[str, object]:

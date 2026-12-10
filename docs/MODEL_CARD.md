@@ -9,7 +9,7 @@
 | Type | Two-stage candidate detector: image classifier + semantic segmentation |
 | Stage A | ResNet-18 (ImageNet pretrained), one logit, input 3×112×112 |
 | Stage B | EfficientNet-B0 U-Net (ImageNet encoder), input 3×512×512, one heatmap channel |
-| Input | Three normalised terrain bands: 10 m local relief model, hillshade 315°, slope |
+| Input | Three normalized terrain bands: 10 m local relief model, hillshade 315°, slope |
 | Output | 5 m candidate probability grid, ranked candidate points, U-Net heatmap |
 | Fusion | `0.7 × patch_score + 0.3 × unet_score` |
 | Training hardware | Apple M2 Max, MPS, float32 |
@@ -32,7 +32,7 @@ The intended user is a researcher or analyst with GIS experience who understands
 - Determining age, cultural affiliation, function, or significance.
 - Publishing new-site coordinates without tribal/SHPO review.
 - Screening at statewide or national scale without revalidation.
-- Detecting structures smaller than about 5 m or features with no terrain expression (petroglyphs, cliff dwellings, surface artefact scatters).
+- Detecting structures smaller than about 5 m or features with no terrain expression (petroglyphs, cliff dwellings, surface artifact scatters).
 - Any use where a false negative would cause harm or a false positive would trigger an unpermitted site visit.
 
 ## Training data
@@ -85,7 +85,7 @@ The intended user is a researcher or analyst with GIS experience who understands
 | Site | Nearest candidate | Top candidate | Outcome |
 |---|---|---|---|
 | Circlestone | 884 m | 1,934 m | missed |
-| Cane Spring | 11 m, Rank III | 461 m, Rank I | localised but badly ranked |
+| Cane Spring | 11 m, Rank III | 461 m, Rank I | localized but badly ranked |
 | Queen Valley | 408 m, Rank III | 1,381 m, Rank I | missed |
 
 ### Generalization run (separate checkpoint, final and negative)
@@ -112,7 +112,7 @@ The 3/9 proximity result is not evidence: all hits are seed sites and the candid
 - **Cross-fold leakage.** Several OSM way and NRHP IDs 36-82 m apart were split across folds; 137 positive crops contain cross-fold features. Patch validation AP 0.883 is optimistic.
 - **Patch test AP 0.921 is not detection.** It is driven by 5 Perry Mesa OSM features; seed-site patch probabilities are 0.13-0.40.
 - Validation AP overstates detection performance by orders of magnitude.
-- The U-Net did not learn useful localisation (Dice 0.180, last epoch).
+- The U-Net did not learn useful localization (Dice 0.180, last epoch).
 - 157 false positives at the operating threshold; Rank I precision 0.0.
 - Four test records from three locations, duplicated at Cane Spring; CIs are wide.
 - `evaluate_run` used all 47 labels for fold-0 runs; only the 4-record / 34.66 km² subset is a fair held-out number.
@@ -120,10 +120,10 @@ The 3/9 proximity result is not evidence: all hits are seed sites and the candid
 - The ranker is relative and uncalibrated.
 - No analyst review, no L2/L3 verification, no field confirmation.
 - The pilot had no hard-negative mining or manual structure labels. The later native pass added two audited negative batches but no verified field positives. No precision-validated statewide screen and no cross-state evaluation.
-- FixAudit has landed (100 m physical-site grouping, cross-split crop rejection, fold/AOI-filtered ground truth, stack-derived area, best-epoch metrics, 50 m dedupe, manual-low-confidence sigma, lattice-aware overlays). The metrics in this card predate the fix and have not been recomputed; they are the historical pilot result, not a post-fix evaluation.
+- A follow-up audit added 100 m physical-site grouping, cross-split crop rejection, fold/AOI-filtered ground truth, stack-derived area, best-epoch metrics, 50 m dedupe, manual-low-confidence sigma, and lattice-aware overlays. The metrics in this card predate the fix and have not been recomputed; they are the historical pilot result, not a post-fix evaluation.
 - The generalized model was measured and is negative: AP 0.000, zero true positives, 5.25 FP/km², and 12.14 FP/km² on negative controls. It is not usable.
 - Training and test AOIs are few and geographically similar; cross-state generalization is unknown.
-- The model can learn site-context cues from weak centre labels instead of structure shape.
+- The model can learn site-context cues from weak center labels instead of structure shape.
 
 ## Ethical considerations
 
@@ -138,8 +138,8 @@ The 3/9 proximity result is not evidence: all hits are seed sites and the candid
 
 - Terrain bias: the model was trained mostly on Perry Mesa and tested on three other AOIs; performance on other geology is unknown.
 - Label bias: NRHP and OSM records over-represent accessible, documented, and non-restricted places.
-- Size bias: 1 m pixels and 112 m crops favour structures of roughly 10-100 m.
-- Score bias: the ranker favours textural complexity, which occurs in natural rock and modern ground disturbance.
+- Size bias: 1 m pixels and 112 m crops favor structures of roughly 10-100 m.
+- Score bias: the ranker favors textural complexity, which occurs in natural rock and modern ground disturbance.
 - Verification bias: no analyst reviewed the packets, so "L1" is a file-existence label, not a quality label.
 
 ## Environmental impact

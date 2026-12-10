@@ -49,7 +49,6 @@ BROWSER_UA: Final[str] = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-HTTP_OK: Final[int] = 200
 HTTP_RETRY: Final[frozenset[int]] = frozenset({429, 500, 502, 503, 504})
 LAS_HEADER_BYTES: Final[int] = 375
 LAS_LEGACY_COUNT_OFFSET: Final[int] = 107

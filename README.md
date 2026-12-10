@@ -4,7 +4,7 @@ An experimental open LiDAR pipeline for ancestral earthworks in the US Southwest
 
 ![Circlestone in 1 m lidar: hillshade 315° (left) and 10 m local relief model (right). The known ring is visible but faint. The pilot model missed it; its nearest candidate is 884 m away.](docs/images/circlestone-1m.jpg)
 
-*Circlestone, a known circular stone enclosure, in 1 m USGS 3DEP terrain. The ring is visible as a low-contrast circle near the centre of each panel. The pilot model's nearest candidate to this ring is 884 m away; its top-ranked candidate is 1,934 m away.*
+*Circlestone, a known circular stone enclosure, in 1 m USGS 3DEP terrain. The ring is visible as a low-contrast circle near the center of each panel. The pilot model's nearest candidate to this ring is 884 m away; its top-ranked candidate is 1,934 m away.*
 
 ## Current status
 
@@ -40,14 +40,13 @@ status.
 ## Structure-boundary track
 
 A separate 0.5 m lidar structure-footprint track uses six-band terrain, filled
-manual polygons, AOI-first U-Net masks, and centre/corner/IoU/boundary gates.
+manual polygons, AOI-first U-Net masks, and center/corner/IoU/boundary gates.
 It remains experimental and does not change the status above. See
 [`docs/HIRES.md`](docs/HIRES.md) for its blockers: unresolved QL1 provenance at
 Cane Spring, missing manual polygons/held-out labels, and no field access.
 Source-specific detail is in [`docs/HIRES_AZ_GEO.md`](docs/HIRES_AZ_GEO.md),
 [`docs/HIRES_LIDAR.md`](docs/HIRES_LIDAR.md), and
 [`docs/HIRES_NAIP.md`](docs/HIRES_NAIP.md).
-
 
 ## What this is
 
@@ -63,7 +62,7 @@ Source-specific detail is in [`docs/HIRES_AZ_GEO.md`](docs/HIRES_AZ_GEO.md),
 - Not a substitute for tribal or State Historic Preservation Office review. New-site locations should not be published before that review.
 - Not a claim of parity with field-confirmed work. Sakai et al. (2024) field-confirmed 303 Nazca geoglyphs; this pilot has zero field-confirmed sites.
 - Not a "discovery" engine. The registry uses "candidate" and "potential earthwork"; no finding here meets the L3 bar for a discovery claim.
-- Not a finished structure-polygon model. The archived pilot trained on weak site centres, not hand-drawn walls; the current manual labeling covers only 7 audit-verified crops and has not produced a passing model.
+- Not a finished structure-polygon model. The archived pilot trained on weak site centers, not hand-drawn walls; the current manual labeling covers only 7 audit-verified crops and has not produced a passing model.
 
 ## Results (archived hres pilot)
 
@@ -152,8 +151,8 @@ Conclusion: the generalized model is not usable. Both the pilot and the general 
 ## How the archived hres pilot worked
 
 1. **Region adapter.** The 3DEP adapter queries The National Map for 1 m DEM and lidar tiles, caches manifests, and retries rate limits. Arizona is the first configuration; the interface is national.
-2. **Terrain stack.** Each AOI is clipped with a 200 m buffer, checked for ≥95% valid 1 m data, and rendered as hillshade 315°, hillshade 45°, slope, and a 10 m local relief model. The model input is `[LRM, hillshade 315°, slope]`, normalised to [0, 1].
-3. **Weak labels and crops.** Known site centres become weak labels (sigma 20 m). Each feature yields 10 positive 112 m crops and 25 local negatives; 512 m context chips are sampled at 50% overlap.
+2. **Terrain stack.** Each AOI is clipped with a 200 m buffer, checked for ≥95% valid 1 m data, and rendered as hillshade 315°, hillshade 45°, slope, and a 10 m local relief model. The model input is `[LRM, hillshade 315°, slope]`, normalized to [0, 1].
+3. **Weak labels and crops.** Known site centers become weak labels (sigma 20 m). Each feature yields 10 positive 112 m crops and 25 local negatives; 512 m context chips are sampled at 50% overlap.
 4. **Two-stage model.** A pretrained ResNet-18 scores 112 m crops. An EfficientNet-B0 U-Net predicts a structure heatmap on 512 m chips. Candidate score is `0.7 * patch + 0.3 * U-Net`.
 5. **Ranked screening.** Sliding-window inference at 5 m stride inside AOIs; NMS at 20 m; ranks I/II/III by score. The statewide coarse-to-fine path exists but was not run in the pilot; a separate native 1 m tile pass is documented in `docs/FRONTIER.md`.
 6. **Desk verification.** Each shortlisted candidate gets hillshades, LRM, slope, a satellite panel, model overlays, context JSON, and a notes file. Analyst review is the missing step.
@@ -166,18 +165,18 @@ Full detail of the archived pilot: [`docs/METHODS.md`](docs/METHODS.md). Metrics
 | Work | Data / scale | Method | Openness | Verification |
 |---|---|---|---|---|
 | Sakai et al. 2024, PNAS | 10 cm RGB, 629 km² at Nazca | ImageNet-pretrained CNN; 112×112 crops; 5 m probability map; 47,410 candidates → 1,309 high-potential → 303 confirmed; about 36:1 | Training data and software restricted; paper open | **303 field-confirmed**; 1,200 screening hours + 1,440 field hours |
-| ADAF (Čož et al. 2026) | 0.5 m lidar relief, Ireland | HRNet / Faster R-CNN; about 10k labelled features; barrows, ringforts, enclosures | Code Apache-2.0; weights open | Expert-labelled benchmark; no Arizona transfer tested here |
+| ADAF (Čož et al. 2026) | 0.5 m lidar relief, Ireland | HRNet / Faster R-CNN; about 10k labeled features; barrows, ringforts, enclosures | Code Apache-2.0; weights open | Expert-labeled benchmark; no Arizona transfer tested here |
 | Q2000 (Britton et al. 2026) | 1 m lidar hillshade, Maya lowlands | ArcGIS `.dlpk` object detector; precision about 0.91 on held-out regions | Model package open; ArcGIS Pro required | External validation on G-LiHT; no field confirmation |
 | **This work** | 1 m 3DEP lidar terrain; pilot 4 test records / 3 locations / 34.66 km²; design target Arizona (295,000 km²) and 50 states | Patch classifier + context U-Net; 10:25 crop sampling; 5 m probability map; pilot had no hard-negative mining; a separate native statewide pass used two audited negative batches | Code and eval harness in-repo; weights not yet published; all 16 candidates withheld (public=false, sensitive=true) | **Desk-only + incomplete human review; zero field confirmation; 158:1 suggestions per matched label** |
 
-The honest comparison is not flattering. Sakai et al. used 10 cm imagery, 629 km², 47,410 candidate boxes reduced to 1,309, then 303 field-confirmed geoglyphs at roughly 36 suggestions per promising candidate. This pilot used 1 m terrain, 34.66 km² of held-out AOIs, 4 weak records from 3 locations, produced 157 false positives, and needed 158 suggestions per matched label. No parity claim is made. Detailed comparison: [`docs/COMPARISON.md`](docs/COMPARISON.md).
+The comparison is not flattering. Sakai et al. used 10 cm imagery, 629 km², 47,410 candidate boxes reduced to 1,309, then 303 field-confirmed geoglyphs at roughly 36 suggestions per high-potential candidate. This pilot used 1 m terrain, 34.66 km² of held-out AOIs, 4 weak records from 3 locations, produced 157 false positives, and needed 158 suggestions per matched label. No parity claim is made. Detailed comparison: [`docs/COMPARISON.md`](docs/COMPARISON.md).
 
 ## Findings examples
 
 These are known sites used as benchmarks, not new claims. No precise coordinates are reproduced here.
 
 - **Circlestone (Pinal County, AZ)** — known circular enclosure. The ring is visible in the 1 m LRM but the model missed it; nearest candidate 884 m, top candidate 1,934 m.
-- **Cane Spring Hilltop Ruins (Gila County, AZ)** — known rectangular stone compounds. A candidate lands 11 m from the seed point but ranks III with score 0.533. This is a localisation success and a ranking failure.
+- **Cane Spring Hilltop Ruins (Gila County, AZ)** — known rectangular stone compounds. A candidate lands 11 m from the seed point but ranks III with score 0.533. This is a localization success and a ranking failure.
 - **Queen Valley (Pinal County, AZ)** — user-visited, restricted location. The model missed it; nearest candidate 408 m.
 - **Perry Mesa** — training AOI with 42 weak labels; no independent verification and no published finding from this pilot.
 
@@ -248,7 +247,7 @@ make hooks-update   # update pinned hook revisions
 
 ## Limitations and ethics
 
-- **Weak labels.** The 47 labels are site centres (43 OSM records, 3 seed sites, 1 Instagram-derived point), not structure polygons. A centre can sit tens of metres from the actual wall. The broader registry includes noisy NRHP records, but none fell inside the pilot AOIs.
+- **Weak labels.** The 47 labels are site centers (43 OSM records, 3 seed sites, 1 Instagram-derived point), not structure polygons. A center can sit tens of meters from the actual wall. The broader registry includes noisy NRHP records, but none fell inside the pilot AOIs.
 - **Tiny test set.** Four held-out records from three physical locations, one-to-one matched. The bootstrap 95% CI for recall is 0.00-0.75. The numbers are not stable estimates of field performance.
 - **Resolution.** 1 m DEMs smooth small stone rings. The 0.5 m lidar path exists but was not built for this pilot. Structures under about 5 m are out of scope.
 - **False positives.** 157 false positives at the operating threshold, 4.53 per km², and zero Rank I precision on the test set. Rocky, agricultural, and modern terrain produce convincing shapes.

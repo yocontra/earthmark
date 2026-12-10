@@ -65,7 +65,7 @@ def test_candidate_acceptance_and_iou_semantics() -> None:
     assert 0.3 <= iou < 0.8
     outside = np.zeros((16, 16), dtype=np.uint8)
     outside[12:, 12:] = 1
-    assert _mask_iou(reference > 0, outside > 0) == 0.0  # ruff: ignore[float-equality-comparison] -- exact expected IoU
+    assert _mask_iou(reference > 0, outside > 0) == 0.0
 
 
 def test_external_gates_require_available_suite() -> None:

@@ -1,6 +1,6 @@
 # Results
 
-The Arizona pilot is a **negative result**. The pipeline runs end to end, but the detector does not separate held-out site centres from false positives, does not rank them usefully, and misses two of the three benchmark sites by hundreds of metres.
+The Arizona pilot is a **negative result**. The pipeline runs end to end, but the detector does not separate held-out site centers from false positives, does not rank them usefully, and misses two of the three benchmark sites by hundreds of meters.
 
 All numbers below come from artifacts in `runs/`, `data/labels/`, `data/patches/index.parquet`, and `data/chips/index.parquet`. Where an artifact contains a known denominator error, both the stored value and the corrected value are reported.
 
@@ -38,7 +38,7 @@ Folds 2-4 train (1,160 patch crops; 187 chips), fold 1 validates (560 patch crop
 | Patch ResNet-18 | 10 | 9 | 0.234 | AP 0.883 (optimistic; cross-fold leakage) |
 | Context U-Net | 25 run (30 max) | 16 | 0.498 | last-epoch AP 0.347, Dice 0.180; best-epoch metrics not recorded |
 
-The patch validation AP is not a detection metric. Positives are crops sampled around weak site centres, so the model sees the same terrain context in training and validation crops. The 0.883 is further inflated by near-duplicate sites split across folds (see section 3).
+The patch validation AP is not a detection metric. Positives are crops sampled around weak site centers, so the model sees the same terrain context in training and validation crops. The 0.883 is further inflated by near-duplicate sites split across folds (see section 3).
 
 The U-Net metrics above are **last-epoch** values. The checkpoint was selected at epoch 16, but the training harness reported the final epoch's metrics in `runs/az_unet_fold0/metrics.json` and `runs/metrics.json`. The best-checkpoint AP and Dice are not recorded. This is a model-card defect, not a reason to trust the last-epoch numbers more.
 
@@ -83,14 +83,14 @@ The patch classifier's fold-0 crop AP is 0.921. This is not a detection result a
 - `evaluate_run` evaluated fold-0 runs against all 47 labels, which caps recall and mixes train-site labels into the test denominator. The 4-label subset and 34.66 km² area are the only fair held-out numbers in this report.
 - The U-Net's reported metrics are last-epoch, not best-checkpoint.
 
-FixAudit has landed: 100 m physical-site grouping, cross-split crop rejection, fold/AOI-filtered ground truth, stack-derived area, best-epoch metrics, 50 m dedupe, manual-low-confidence sigma, and lattice-aware overlays. These fixes were not used to recompute the pilot numbers above. The 0.883 validation AP, 0.921 patch-test AP, and candidate metrics are the pre-fix historical result. The generalized run is final and negative; see section 7.
+A follow-up audit added 100 m physical-site grouping, cross-split crop rejection, fold/AOI-filtered ground truth, stack-derived area, best-epoch metrics, 50 m dedupe, manual-low-confidence sigma, and lattice-aware overlays. These fixes were not used to recompute the pilot numbers above. The 0.883 validation AP, 0.921 patch-test AP, and candidate metrics are the pre-fix historical result. The generalized run is final and negative; see section 7.
 
 ## 4. Per-site outcome
 
 | Site | Label | Nearest candidate | Top-scored candidate | Outcome |
 |---|---|---|---|---|
 | Circlestone | circular enclosure | 884 m (Rank I, score 0.661) | 1,934 m (Rank I, score 0.685) | missed |
-| Cane Spring | rectangular compound / unknown | 11 m (Rank III, score 0.533) | 461 m (Rank I, score 0.753) | localised, badly ranked |
+| Cane Spring | rectangular compound / unknown | 11 m (Rank III, score 0.533) | 461 m (Rank I, score 0.753) | localized, badly ranked |
 | Queen Valley | unknown structure | 408 m (Rank III, score 0.476) | 1,381 m (Rank I, score 0.688) | missed |
 
 For Queen Valley, the highest-scored candidate is 1,381 m away; the nearest is 408 m. Neither is a detection. For Cane Spring, the nearest candidate is on the compound but scores below unrelated terrain 461 m away.
@@ -122,7 +122,7 @@ DINOv2 was re-run after a chip-metadata fix. On the fair 4-label set it produced
 
 ## 7. Generalization run (final, negative)
 
-Run: `runs_general/generalization.json` and `runs_general/generalization.md`. Separate checkpoints from the pilot. FixAudit was active for this run.
+Run: `runs_general/generalization.json` and `runs_general/generalization.md`. Separate checkpoints from the pilot. The follow-up audit fixes were active for this run.
 
 | Item | Value |
 |---|---|

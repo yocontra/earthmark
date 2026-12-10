@@ -46,7 +46,7 @@ RANK_ORDER = {"I": 0, "II": 1, "III": 2}
 
 SITE_DESCRIPTION = (
     "Open candidate detection for ancestral earthworks in public lidar terrain — "
-    "Arizona pilot, desk verification only."
+    "Arizona pilot, desk review pending."
 )
 
 LEVEL_LABELS = {
@@ -146,11 +146,11 @@ PRIOR_WORK: tuple[dict[str, str], ...] = (
             "map; hard-negative mining; held-out FP/km² gates"
         ),
         "openness": (
-            "Code, weights, eval harness, and website open; precise coordinates withheld "
-            "for restricted sites"
+            "Code and eval harness in-repo; weights not yet published; candidates "
+            "withheld pending review"
         ),
         "verification": (
-            "Desk-verified plus user review; FP/km² and screening-efficiency gates; "
+            "L1 desk packets, review pending; FP/km² and screening-efficiency gates; "
             "no field confirmation"
         ),
     },

@@ -77,7 +77,6 @@ GEOJSON_SUFFIXES: Final = frozenset({".geojson", ".json"})
 EARTH_RADIUS_M: Final = 6_371_008.8
 DEFAULT_BENCHMARK_CROP_PX: Final = 1024
 WGS84_NAMES: Final = frozenset({"EPSG:4326", "OGC:CRS84", "WGS84"})
-BANDS: Final = 3
 NODATA_TOLERANCE: Final = 1e-6
 SENTINEL_TOLERANCE: Final = 0.5
 STATEWIDE_HOURS_BUDGET: Final = 72.0

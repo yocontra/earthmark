@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% from "_panels.html" import panel_grid %}
 {% block title %}{{ site.name }} — lidar candidate atlas{% endblock %}
-{% block description %}Earthmark screens public 1 m lidar terrain for ancestral earthworks and publishes desk-verified candidate packets: satellite, lidar, and model plates at identical extent. Arizona pilot; not field-confirmed.{% endblock %}
+{% block description %}Earthmark screens public 1 m lidar terrain for ancestral earthworks and publishes candidate packets for desk review: satellite, lidar, and model plates at identical extent. Arizona pilot; not field-confirmed.{% endblock %}
 {% block content %}
 
 {% if hero %}
@@ -54,7 +54,7 @@
         cleared for publication.
       </p>
       <p>
-        The atlas will populate only after review. For any new site, publication also requires
+        The atlas will list records only after review. For any new site, publication also requires
         SHPO and tribal consultation. The full packet set and exact coordinates remain available
         in the private <code>--include-restricted</code> review build, which is never deployed.
       </p>
@@ -251,7 +251,7 @@
     <ul>
       <li>Not a field survey. No candidate here has been visited, confirmed on the ground, or cleared by a tribal historic preservation office or SHPO.</li>
       <li>Not a discovery claim. “Potential earthwork” means a ranked review target, and most records in this pilot are still typed <em>unknown structure</em>.</li>
-      <li>Not a complete inventory. 1 m terrain misses features below roughly 5 m and can be blind to vegetation, soil, and modern disturbance.</li>
+      <li>Not a complete inventory. 1 m terrain misses features below roughly 5 m, and vegetation, soil, and modern disturbance can hide others.</li>
     </ul>
   </section>
 

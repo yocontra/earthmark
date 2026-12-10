@@ -9,8 +9,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import cv2
 import numpy as np
@@ -33,10 +32,12 @@ from earthmark.frontier.proposals import (
 from earthmark.frontier.views import build_views_from_aoi, resize_views
 from earthmark.frontier.world_model import WorldModel
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
 OUTPUT_SIZE: Final[int] = 1024
 MAX_PROPOSALS: Final[int] = 50
 MAX_CANDIDATES: Final[int] = 1500
-ROOT_DEFAULT: Final[Path] = Path()
 _LOCALIZER_CACHE: dict[tuple[str, str], Any] = {}
 _WORLD_CACHE: dict[tuple[str, str], WorldModel] = {}
 _PACKET_CACHE: dict[str, QuantizedMicroJev] = {}

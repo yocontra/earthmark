@@ -1,6 +1,6 @@
 # Findings registry
 
-**Status: 16 unreviewed shortlisted candidates. No finding is L2 or L3. No analyst has signed off. Review is pending.**
+**Status: 16 unreviewed shortlisted candidates. No finding is L2 or L3. No analyst has signed off; review is pending.**
 
 The registry is a triage artifact, not a list of discoveries. Every record is a model candidate with an automatically generated lidar packet. The `verification_level = L1_lidar` value means the packet contains lidar renderings; it does not mean a human confirmed the feature. The `reviewer` field is empty and `screening_minutes` is 0 for all 16 records.
 

@@ -179,16 +179,16 @@ endpoint.
 
 The original pilot created 47 weak point labels from OSM/NRHP/seed/Instagram
 records, rasterized them with a 20 m Gaussian, and sampled negative crops
-automatically. Those labels are site centres, not structure footprints, and
+automatically. Those labels are site centers, not structure footprints, and
 the pilot evaluation was negative. They are retained only to reproduce the
-archived hres results. Do not add weak labels, do not bootstrap training from
-them, and do not use them for new frontier evaluation.
+archived hres results. Do not add weak labels, bootstrap training from them,
+or use them for new frontier evaluation.
 
 ## 10. Ethics
 
 - Do not annotate restricted locations in a public notebook or shared screen.
 - Keep Queen Valley and any user-supplied restricted site in `data/private/`.
 - Do not upload sensitive coordinates to a cloud annotation service.
-- Do not publish screenshots that include coordinates or a recognisable extent.
+- Do not publish screenshots that include coordinates or a recognizable extent.
 - If a feature may be a burial, shrine, or other sensitive place, stop and
   consult; do not add it to a public dataset.

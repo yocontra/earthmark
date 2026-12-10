@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +9,7 @@ import numpy as np
 import pytest
 from shapely.geometry import box
 
+from conftest import load_script_module
 from earthmark.frontier.crop_audit import (
     STATUS_EXCLUDED,
     STATUS_EXISTING_LABELS,
@@ -151,16 +150,7 @@ def test_training_tiles_allowlist_admits_unverified_but_never_samples(tmp_path: 
 
 
 def _load_bootstrap_module() -> Any:
-    name = "bootstrap_ai_labels_under_test"
-    if name in sys.modules:
-        return sys.modules[name]
-    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / "bootstrap_ai_labels.py")
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
+    return load_script_module("scripts/bootstrap_ai_labels.py", "bootstrap_ai_labels_under_test")
 
 
 def test_bootstrap_targets_are_verified_only(

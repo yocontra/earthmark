@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import hashlib
 import io
 import json
 import math
@@ -39,7 +38,7 @@ from PIL import Image
 from rasterio.transform import from_bounds
 from rasterio.warp import transform_bounds
 
-from earthmark.net import gather_limited, make_client
+from earthmark.net import gather_limited, make_client, sha256_file
 
 USER_AGENT = "earthmark/0.1 (+https://github.com/yocontra/earthmark)"
 
@@ -297,14 +296,6 @@ def write_geotiff(
     with rasterio.open(path, "w", **profile) as dst:
         dst.write(data)
     return count, data
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def write_displays(rgb: np.ndarray, out_dir: Path, size: int) -> dict[str, Any]:

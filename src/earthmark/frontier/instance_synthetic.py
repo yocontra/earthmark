@@ -19,7 +19,6 @@ from earthmark.frontier.instance_data import (
 )
 from earthmark.frontier.views import NODATA_FLOOR, VIEW_NAMES, derive_views, resize_views
 
-SYNTHETIC_SIZE: Final[int] = 800
 SYNTHETIC_SOURCE_M: Final[int] = 200
 COUNT: Final[int] = 32
 LABELED: Final[frozenset[str]] = frozenset(

@@ -13,16 +13,16 @@ A post-run audit found defects in the evaluation harness. These are not cosmetic
 - **U-Net metrics are last-epoch.** The reported AP 0.347 and Dice 0.180 are final-epoch values; the best-checkpoint metrics were not recorded.
 - **The test set double-counts Cane Spring.** The seed and Instagram labels are 0 m apart; 4 records represent 3 physical locations.
 
-FixAudit has landed: 100 m physical-site grouping, cross-split crop rejection, fold/AOI-filtered ground truth, stack-derived area, best-epoch metrics, 50 m dedupe, manual-low-confidence sigma, and lattice-aware overlays. The pilot numbers in this repository predate the fix and have not been recomputed. They remain the historical negative result, not a post-fix evaluation.
+A follow-up audit added 100 m physical-site grouping, cross-split crop rejection, fold/AOI-filtered ground truth, stack-derived area, best-epoch metrics, 50 m dedupe, manual-low-confidence sigma, and lattice-aware overlays. The pilot numbers in this repository predate the fix and have not been recomputed. They remain the historical negative result, not a post-fix evaluation.
 
-## 1. The labels are weak site centres, not structures
+## 1. The labels are weak site centers, not structures
 
-The 47 training labels are points: 43 OSM records, 3 seed sites, and 1 Instagram-derived point. A point usually marks a site centroid or a convenient record coordinate, not a wall, mound, or enclosure. It can be tens of metres from the visible structure, and for large sites it can fall in empty ground. The wider 709-record registry includes NRHP and Wikipedia records, but none of those fell inside the pilot AOIs.
+The 47 training labels are points: 43 OSM records, 3 seed sites, and 1 Instagram-derived point. A point usually marks a site centroid or a convenient record coordinate, not a wall, mound, or enclosure. It can be tens of meters from the visible structure, and for large sites it can fall in empty ground. The wider 709-record registry includes NRHP and Wikipedia records, but none of those fell inside the pilot AOIs.
 
 Consequences:
 
 - Positive 112 m crops are "somewhere near a known site", not "contains this structure".
-- The 20 m Gaussian target is broader than many structures, so pixel-level localisation is not meaningful.
+- The 20 m Gaussian target is broader than many structures, so pixel-level localization is not meaningful.
 - Type labels are inherited from noisy records; 45 of 47 are `unknown_structure`.
 - There are no structure polygons and no negative polygons. The plan's object-level evaluation was not possible.
 
@@ -39,11 +39,11 @@ Cane Spring and its Instagram duplicate describe the same place. One-to-one matc
 Patch validation AP is 0.883, but held-out AP is 0.00287. The gap has several causes:
 
 - Patch AP scores individual crops; detection AP scores ranked candidates across a landscape.
-- Positive crops are sampled around the same weak centres used to build the positives, so the classifier can learn site-context cues rather than structure shape.
+- Positive crops are sampled around the same weak centers used to build the positives, so the classifier can learn site-context cues rather than structure shape.
 - Fold separation is by feature, but near-duplicate sites 36-82 m apart landed in different folds, so validation is not independent.
 - The patch classifier was validated on 560 crops from 11 features, not on independent sites.
 
-The U-Net validation AP is 0.347 and Dice 0.180, and those are last-epoch values. Localisation did not work.
+The U-Net validation AP is 0.347 and Dice 0.180, and those are last-epoch values. Localization did not work.
 
 ## 4. 1 m resolution is marginal for stone rings
 
@@ -67,7 +67,7 @@ In the pilot, hard-negative mining was planned but not run and the 500-chip nega
 
 ## 6. The ranker is not calibrated
 
-Rank I is the top 10% of candidates by score. On a 16-candidate AOI that means 2 Rank I boxes; on a 158-candidate test it means 23. The rank labels are relative, not absolute, and do not correspond to a probability of archaeology. The best true positive at Cane Spring scores 0.533 and ranks III, while false positives score 0.753. A reviewer using Rank I as a triage queue would miss the only localisation success.
+Rank I is the top 10% of candidates by score. On a 16-candidate AOI that means 2 Rank I boxes; on a 158-candidate test it means 23. The rank labels are relative, not absolute, and do not correspond to a probability of archaeology. The best true positive at Cane Spring scores 0.533 and ranks III, while false positives score 0.753. A reviewer using Rank I as a triage queue would miss the only localization success.
 
 ## 7. The screening ratio is far worse than prior work
 

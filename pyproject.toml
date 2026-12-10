@@ -131,7 +131,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S", "ARG", "FBT", "private-member-access"]
+"tests/**" = ["S", "ARG", "FBT", "private-member-access", "float-equality-comparison"]
 "scripts/**" = ["print", "implicit-namespace-package"]
 "web/**" = ["print", "implicit-namespace-package"]
 

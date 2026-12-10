@@ -296,7 +296,6 @@ class TerrainDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         chip: bool,
     ) -> None:
         self._chip = chip
-        self._seed = seed
         self._rng = np.random.default_rng(seed)
         self._store = _ShardStore(max_cached=CHIP_CACHED_SHARDS if chip else MAX_CACHED_SHARDS)
         refs = _scan_shards(root)

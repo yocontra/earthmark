@@ -108,7 +108,7 @@ async def test_query_dem_paginates_parses_and_dedupes() -> None:
     assert tiles[0].bbox == CIRCLE_BBOX
     assert tiles[0].size_bytes == 111
     assert tiles[0].publication_date == "2023-04-01"
-    assert tiles[0].resolution_m == 1.0  # ruff: ignore[float-equality-comparison] -- exact tile resolution
+    assert tiles[0].resolution_m == 1.0
     assert len(calls) == 2
     assert calls[0]["datasets"] == DEM_DATASET
     assert calls[0]["bbox"] == ",".join(f"{coord:.6f}" for coord in CIRCLE_BBOX)

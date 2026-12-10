@@ -258,10 +258,6 @@ def _predict(
     )
 
 
-def _geometry_area(geometry: Any) -> float:
-    return float(geometry.area) if geometry.is_valid else float(geometry.buffer(0).area)
-
-
 def _oracle_instances(instance_ids: np.ndarray) -> list[np.ndarray]:
     return [
         instance_ids == label

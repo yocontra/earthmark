@@ -46,7 +46,7 @@ Rejected or inapplicable alternatives:
 - **Google, Bing, Esri World Imagery** — rejected: vendor tile terms forbid
   derivative storage/redistribution.
 
-## Legacy crop defect (important)
+## Legacy crop defect
 
 `scripts/make_crops.py` requests a 1024 px square from a lon/lat bbox whose
 degree sides are unequal (a 120 m square is ~1.2:1 in degrees at Arizona
@@ -101,13 +101,13 @@ Measured A/B (Laplacian on identical common grids, central 80%):
 The 0.3 m Laplacian ratio is mixed (0.65-1.76x, median ~1.2x): the legacy file's
 2.6x upsample leaves interpolation ringing that can inflate its high-frequency
 energy. It is not evidence of extra detail. Correlation against the same source
-is the reliable statement — information content is equal.
+is the reliable statement: information content is equal.
 
 ## Requesting higher pixel counts does not create detail
 
-The service will happily return 0.15 m or 0.075 m rasters. Those are
+The service returns 0.15 m or 0.075 m rasters on request. Those are
 interpolation: `comparison.json -> oversample_probe` records the unique-value
-fraction and mean neighbour difference, which falls ~4x per halving. Do not
+fraction and mean neighbor difference, which falls ~4x per halving. Do not
 label them as higher resolution.
 
 ## Reproduce

@@ -131,8 +131,8 @@ async def test_fetch_instagram_mocked(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(posts) == 1
     post = posts[0]
     assert post.name == "Circlestone"
-    assert post.lat == 33.4775  # ruff: ignore[float-equality-comparison] -- exact parsed coordinate
-    assert post.lon == -111.1343  # ruff: ignore[float-equality-comparison] -- exact parsed coordinate
+    assert post.lat == 33.4775
+    assert post.lon == -111.1343
     assert post.post_type == "circular_enclosure"
     assert post.image_url == "https://cdn.example.test/display.jpg"
 

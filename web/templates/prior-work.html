@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block title %}Prior work — {{ site.name }}{% endblock %}
-{% block description %}Factual comparison with the Sakai et al. 2024 Nazca survey, ADAF, and Q2000: data, method, openness, and verification. Earthmark is desk-verified only; the Nazca survey's 303 geoglyphs were field-confirmed.{% endblock %}
+{% block description %}Factual comparison with the Sakai et al. 2024 Nazca survey, ADAF, and Q2000: data, method, openness, and verification. Earthmark reports candidates for desk review only; the Nazca survey's 303 geoglyphs were field-confirmed.{% endblock %}
 {% block content %}
 
 <div class="shell">
@@ -44,7 +44,7 @@
   </section>
 
   <section class="callout" aria-labelledby="sakai-title">
-    <h2 id="sakai-title">The Sakai et al. 2024 numbers</h2>
+    <h2 id="sakai-title">The Sakai et al. 2024 figures</h2>
     <dl class="fact-list">
       <div><dt>Imagery</dt><dd>10 cm RGB aerial imagery over 629 km² at Nazca, Peru.</dd></div>
       <div><dt>Method</dt><dd>112 × 112 pixel crops, ImageNet-pretrained CNN, 5 m probability map, 10 positive and 25 local-negative crops per known feature.</dd></div>
@@ -64,9 +64,9 @@
       microtopography under vegetation is visible; <strong>coarse-to-fine multi-scale
       screening</strong>, so 295,000 km² of Arizona is tractable; <strong>held-out
       precision/recall and FP/km² gates plus hard negatives</strong> rather than discovery counts
-      alone; <strong>open code, weights, evaluation harness, and side-by-side website</strong>
-      where the Nazca training data and software are restricted; and <strong>50-state region
-      adapters</strong>.
+      alone; <strong>open code, evaluation harness, and side-by-side website</strong> where the
+      Nazca training data and software are restricted, though model weights are not published
+      yet; and <strong>50-state region adapters</strong>.
     </p>
     <p>
       What does not change: our evidence is desk-only. Nazca's 303 geoglyphs were field-confirmed.

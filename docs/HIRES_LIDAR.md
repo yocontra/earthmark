@@ -101,7 +101,7 @@ Derived products are computed on the native 0.5 m grid:
 - Hillshade: Horn gradient, mean of azimuths 45/135/225/315, altitude 35°,
   vertical exaggeration 2.
 - Local relief model (LRM): `dem − gaussian(dem, σ=3 m)`, stored unclipped in
-  metres; the PNG uses a symmetric display limit `p95(|lrm|)` clamped to
+  meters; the PNG uses a symmetric display limit `p95(|lrm|)` clamped to
   [0.4, 1.5] m.
 - GeoTIFFs carry the exact affine transform and CRS; PNGs are 1024 px displays
   of the native array (upsampling factor is recorded in `meta.json`).
@@ -114,10 +114,10 @@ shift from the annotation extent is < 0.25 m and is recorded per crop as
 
 ```
 data_hires/lidar_hi/<crop>/
-  dem_0p5m.tif                       float32 metres, native 0.5 m
+  dem_0p5m.tif                       float32 meters, native 0.5 m
   hillshade_multi_0p5m.tif|png       uint8, four-azimuth mean
   hillshade_az315_0p5m.tif           single azimuth, 315°
-  lrm_0p5m.tif|png                   float32 metres, σ=3 m residual
+  lrm_0p5m.tif|png                   float32 meters, σ=3 m residual
   dem_0p25m_preview.tif              only when density ≥ 6 pts/m²
   hillshade_multi_0p25m_preview.tif|png
   lrm_0p25m_preview.tif|png
@@ -202,7 +202,7 @@ nothing is published by this pipeline.
   (73% of returns are unclassified/noise and are excluded). Structural
   interpretation should use the LRM, not the raw DEM.
 - Tuzigoot includes the Verde River. Water returns are not class-2 ground, so
-  324 half-metre cells inside the AOI+10 m window are nodata (0.14% of the
+  324 half-meter cells inside the AOI+10 m window are nodata (0.14% of the
   crop). They are left as nodata, not invented.
 - Kinishba cannot be built from lidar without a licensed source.
 - QL2 at Wupatki cannot support a 0.5 m measurement claim; it is marked

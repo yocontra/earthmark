@@ -21,7 +21,7 @@ Provenance: `runs/` and `data/` are gitignored local workspaces. Run paths
 cited below are local reproduction artifacts; the small strict-evaluation
 JSONs shipped with this public repository are under `docs/artifacts/`.
 
-The frontier stack is **not a release and not production ready**. The latest
+The frontier stack remains **not a release and not production-ready**. The latest
 strict evaluation is `docs/artifacts/omni/v21_acceptance.json`; it reports
 `passed: false` with **3 of 12 gates passing** (frozen samples plus both Micro-Jev calibration gates). The thresholds in
 `configs/frontier_omni.yaml` are unchanged. `docs/artifacts/omni/v5_acceptance.json` is
@@ -33,11 +33,11 @@ also `passed: false` with 4/12 gates; v20 is superseded by v21.
 | Micro-Jev (`scope=external_public`) | ECE `0.0277`, Brier `0.0777` | ECE `<= 0.03`, Brier `<= 0.10` | gate pass |
 | Arizona, 54 references `>=5 m²` | recall `0.0185`, precision proxy `0.0012`, FP area `0.220 km²/km²` | recall `>= 0.60`, precision `>= 0.41`, FP area `<= 0.20` | fail |
 | Arizona frozen samples | `4/4` | `4/4` | gate pass |
-| UK | unavailable in v21; v5 measured recall `0.4698`, precision `0.0059`, predicted fraction `0.2311` | recall `>= 0.50`, precision `>= 0.10` | fail |
-| Ireland | unavailable in v21; v5 measured recall `0.0`, precision `0.0` | recall `>= 0.40`, precision `>= 0.10` | fail |
+| UK | unavailable in v21; v5 measured recall `0.4698`, precision `0.0059`, predicted fraction `0.2311` | recall `>= 0.50`, precision `>= 0.10`, predicted fraction `<= 0.10` | fail |
+| Ireland | unavailable in v21; v5 measured recall `0.0`, precision `0.0` | recall `>= 0.40`, precision `>= 0.10`, predicted fraction `<= 0.10` | fail |
 
-There is no frontier release candidate, no passing Arizona model, and no
-permission to describe the detector as passing the independent evaluation.
+There is no frontier release candidate and no passing Arizona model; the
+detector must not be described as passing the independent evaluation.
 Micro-Jev passes its calibration gates and the frozen-sample gate passes; that
 is not an overall pass.
 
@@ -156,8 +156,8 @@ still fails the sample set.
 - Foundation weights (Qwen3-VL, V-JEPA 2, SAM 3/2.1, Jev) are frozen. Only the
   localizer, masked-view predictor, retrieval projection, and Micro-Jev train.
 - Archaeoscape is excluded from training and released weights because its
-  custom licence forbids localisation/non-commercial redistribution.
-- Every source row records licence, resolution, CRS, checksum, and source URL.
+  custom license forbids localization/non-commercial redistribution.
+- Every source row records license, resolution, CRS, checksum, and source URL.
   A coarse DTM is never presented as high-resolution terrain.
 - The runtime decision never calls a hosted API. Teacher features are zeroed
   for the first Micro-Jev pass; only ambiguous candidates trigger a second pass.
@@ -184,9 +184,9 @@ The labeling app is the current data-entry path. See
 
 ## Data sources
 
-| Source | Resolution | Licence | Role |
+| Source | Resolution | License | Role |
 |---|---|---|---|
-| Chactún (Figshare `10.6084/m9.figshare.22202395`) | 0.5 m visualisations | CC BY 4.0 | exact building/platform/aguada masks |
+| Chactún (Figshare `10.6084/m9.figshare.22202395`) | 0.5 m visualizations | CC BY 4.0 | exact building/platform/aguada masks |
 | Historic England AIM | vector; 1 m EA DTM | OGL | weak labels and retrieval |
 | Ireland SMR + GSI LiDAR | 1 m multi-directional hillshade; approximate points | CC BY 4.0 | weak positives; tile-held-out |
 | G-LiHT Yucatán | 0.33–1.0 m | CC BY 4.0 | unlabeled + pseudo-labels |
@@ -208,10 +208,12 @@ The labeling app is the current data-entry path. See
 
 ## Evaluation protocol
 
-Gates are in `configs/frontier_omni.yaml` and are never lowered. A failed gate
-means no frontier claim. External labels and Arizona evaluation are reported
-with cluster bootstrap CIs; a missing suite is reported as unavailable and
-counted as a fail in the acceptance summary.
+Gate definitions live in `gate_table` in
+`src/earthmark/frontier/evaluate.py`; configurable thresholds come from
+`configs/frontier_omni.yaml`. Gates are never lowered. A failed gate means no
+frontier claim. External labels and Arizona evaluation are reported with
+cluster bootstrap CIs; a missing suite is reported as unavailable and counted
+as a fail in the acceptance summary.
 
 - Arizona: three site-disjoint folds in `split_site.json`. Fold 0 holds out
   all Perry Mesa crops; fold 1 holds out `pueblo_grande_s1`; fold 2 holds out
@@ -365,11 +367,11 @@ strict frontier artifact (`docs/artifacts/omni/v21_acceptance.json`, `passed: fa
 
 ### Decoder change
 
-The old decoder seeded the watershed only from the centre head. On Perry Mesa
-the centre head is under-confident (max approximately `0.1` against a `0.15`
+The old decoder seeded the watershed only from the center head. On Perry Mesa
+the center head is under-confident (max approximately `0.1` against a `0.15`
 threshold), so most foreground components received a single fallback seed and
 adjacent rooms merged into one mask. `decode_ensemble` now decodes both the
-fine-resolution centre seeds and the distance seeds from the blended map, then
+fine-resolution center seeds and the distance seeds from the blended map, then
 suppresses duplicate masks by IoU. It is selected by a thresholds JSON key
 (`decoder: ensemble`) and is still selected on inner validation, never on the
 fold-0 holdout.

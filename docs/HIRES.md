@@ -7,8 +7,8 @@ exactly what ran and what did not.
 
 ## What changed
 
-The pilot model scored coarse candidate centres from 112 m crops on a 5 m
-lattice and was trained on weak site centres. The hi-res path predicts a filled
+The pilot model scored coarse candidate centers from 112 m crops on a 5 m
+lattice and was trained on weak site centers. The hi-res path predicts a filled
 structure footprint instead:
 
 - six-band terrain stack `[dem, slrm_5m, svf_5m, positive_openness_5m, slope,
@@ -16,7 +16,7 @@ structure footprint instead:
 - 0.5 m filled-polygon labels, binary masks, 112 m patches and 512 m chips;
 - AOI-first U-Net segmentation, 5 m component merge, polygon vectorization,
   then a patch score fused as `0.6*patch + 0.4*unet`;
-- bbox centre/corner/IoU/boundary metrics in a per-region metric CRS, with
+- bbox center/corner/IoU/boundary metrics in a per-region metric CRS, with
   one-to-one assignment so one component cannot satisfy two features;
 - 520 m cross-fold isolation, role-forced folds, frozen thresholds and hashes;
 - US 3DEP acquisition for other states (no non-US adapter is implemented).
@@ -101,13 +101,13 @@ AI labels; the model is not usable and no gate beyond negative controls passes.
   `pueblo_grande`: 6 bands, 4 azimuth stacks, SVF/openness, native 800 m crop,
   0.25 m QA preview, `terrain_qa.json` with zero nodata in a 10 m buffer.
 - Provisional sample polygons traced from 1 m lidar: Circlestone ring (~35 m
-  outer diameter; the published seed point is ~61 m north of the ring centre),
+  outer diameter; the published seed point is ~61 m north of the ring center),
   Cane Spring west/east compounds. Queen Valley is not traceable at 1 m; it is
   not frozen.
 - 72 provisional patches and 4 masks; one-epoch smoke training (ConvNeXt-T +
   EfficientNet-B0 U-Net) to exercise the six-band, polygon-mask, checkpoint and
   threshold-loading path. The smoke 1 m sample run scored 2/3 available features
-  with 0/3 bbox passes (IoU ~1e-4, boundary p95 ~2.2 km) — an untrained-model
+  with 0/3 bbox passes (IoU ~1e-4, boundary p95 ~2.2 km), an untrained-model
   sanity result, not a detection claim.
 - `acceptance.json` with every gate marked `pass=false` and `missing` where no
   artifact exists.

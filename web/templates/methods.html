@@ -8,10 +8,9 @@
     <p class="kicker">Pipeline · model · gates</p>
     <h1>Methods</h1>
     <p class="standfirst">
-      One code path serves every region: public 1 m DEM tiles, terrain derivatives, a
+      One code path is built for every region: public 1 m DEM tiles, terrain derivatives, a
       label-efficient patch classifier, a context U-Net, coarse-to-fine screening, and ranked
-      desk review. This page reports what the current run actually contains, including what it
-      does not.
+      desk review. This page reports what the current run contains, including what it does not.
     </p>
   </header>
 
@@ -151,7 +150,7 @@
     </table>
     <p class="table-foot">
       Screening efficiency is reported as candidates per desk-verified finding, directly
-      comparable with the Nazca survey's approximately 36:1 ratio. A low ratio is better.
+      comparable with the Nazca survey's roughly 36:1 ratio. A low ratio is better.
     </p>
   </section>
 
@@ -163,7 +162,7 @@
         <tr><th scope="row">Task</th><td>Binary candidate detection on 1 m terrain derivatives</td></tr>
         <tr><th scope="row">Input</th><td>LRM (10 m), hillshade 315°, slope; 112 px patches and 512 m context chips</td></tr>
         <tr><th scope="row">Data</th><td>USGS 3DEP 1 m DEM; 0.5 m QL1 lidar where available</td></tr>
-        <tr><th scope="row">Labels</th><td>Manual structure points where available; weak site centres otherwise</td></tr>
+        <tr><th scope="row">Labels</th><td>Manual structure points where available; weak site centers otherwise</td></tr>
         <tr><th scope="row">Intended use</th><td>Ranking candidates for human desk review; never autonomous identification</td></tr>
         <tr><th scope="row">Known limits</th><td>1 m resolution; structures below roughly 5 m out of scope; transfer outside Arizona untested</td></tr>
         <tr><th scope="row">Sensitive data</th><td>Exact locations of restricted candidates withheld until review</td></tr>
