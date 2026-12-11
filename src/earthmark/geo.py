@@ -29,27 +29,3 @@ def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     dlambda = math.radians(lon2 - lon1)
     a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
     return 2 * radius * math.asin(math.sqrt(a))
-
-
-def nms_boxes(boxes: list[dict[str, float]], iou_threshold: float = 0.2) -> list[dict[str, float]]:
-    """Greedy NMS over dicts with x1,y1,x2,y2,score."""
-    if not boxes:
-        return []
-    ordered = sorted(boxes, key=lambda item: item.get("score", 0.0), reverse=True)
-    keep: list[dict[str, float]] = []
-    for candidate in ordered:
-        discard = False
-        for kept in keep:
-            ix1, iy1 = max(candidate["x1"], kept["x1"]), max(candidate["y1"], kept["y1"])
-            ix2, iy2 = min(candidate["x2"], kept["x2"]), min(candidate["y2"], kept["y2"])
-            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
-            area = max(
-                1e-9, (candidate["x2"] - candidate["x1"]) * (candidate["y2"] - candidate["y1"])
-            )
-            area_kept = max(1e-9, (kept["x2"] - kept["x1"]) * (kept["y2"] - kept["y1"]))
-            if inter / max(1e-9, area + area_kept - inter) > iou_threshold:
-                discard = True
-                break
-        if not discard:
-            keep.append(candidate)
-    return keep

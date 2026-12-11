@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# ruff: file-ignore[unused-function-argument, unnecessary-dict-comprehension-for-iterable, line-too-long, raw-string-in-exception, f-string-in-exception, unused-import, unused-variable, boolean-type-hint-positional-argument, manual-list-comprehension, unnecessary-cast-to-int, unused-unpacked-variable, subprocess-without-shell-equals-true, start-process-with-partial-path]
 """Acquire USGS 3DEP lidar point clouds and build native-resolution terrain.
 
 Unlike ``make_lidar_crops.py`` (which renders a resampled 1 m 3DEP DEM through
@@ -43,7 +42,7 @@ import shutil
 import subprocess  # ruff: ignore[suspicious-subprocess-import] -- PDAL is invoked as an external CLI
 import sys
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -189,7 +188,8 @@ def load_crops(names: list[str] | None) -> list[Crop]:
     for name in names:
         path = CROPS_DIR / f"{name}.json"
         if not path.exists():
-            raise SystemExit(f"unknown crop {name!r}: {path} missing")
+            msg = f"unknown crop {name!r}: {path} missing"
+            raise SystemExit(msg)
         meta = json.loads(path.read_text(encoding="utf-8"))
         crops.append(
             Crop(
@@ -227,8 +227,8 @@ def snap_bounds(
     xmin, ymin, xmax, ymax = bounds
     sx = math.floor(xmin / res) * res
     sy = math.floor(ymin / res) * res
-    width = int(math.ceil((xmax - sx) / res - 1e-9))
-    height = int(math.ceil((ymax - sy) / res - 1e-9))
+    width = math.ceil((xmax - sx) / res - 1e-9)
+    height = math.ceil((ymax - sy) / res - 1e-9)
     return sx, sy, width, height
 
 
@@ -333,10 +333,11 @@ async def probe_ept(client: httpx.AsyncClient, project: JsonDict) -> JsonDict | 
     ``rockyweb`` rate-limits bulk tile downloads (HTTP 429); the EPT mirror
     serves the same USGS point cloud and supports spatial subsets.
     """
-    candidates = []
-    for key in (project.get("workunit"), project.get("project")):
-        if key:
-            candidates.append(f"{EPT_BASE}/{key}/ept.json")
+    candidates = [
+        f"{EPT_BASE}/{key}/ept.json"
+        for key in (project.get("workunit"), project.get("project"))
+        if key
+    ]
     for url in dict.fromkeys(candidates):
         payload = await try_get_json(client, url, retries=1, read_timeout=30.0)
         if not isinstance(payload, dict):
@@ -356,7 +357,7 @@ async def probe_ept(client: httpx.AsyncClient, project: JsonDict) -> JsonDict | 
     return None
 
 
-async def cmd_inventory(client: httpx.AsyncClient, crops: list[Crop], force: bool) -> JsonDict:
+async def cmd_inventory(client: httpx.AsyncClient, crops: list[Crop], *, force: bool) -> JsonDict:
     path = AUDIT_DIR / "inventory.json"
     inventory: JsonDict = read_json(path, {}) or {}
 
@@ -587,6 +588,7 @@ async def _fetch_ept_subset(crop: Crop, entry: JsonDict, dest: Path) -> JsonDict
 async def cmd_fetch(
     client: httpx.AsyncClient,
     crops: list[Crop],
+    *,
     force: bool,
     keep_raw: bool,
     workers: int = 1,
@@ -606,7 +608,8 @@ async def cmd_fetch(
     for crop in crops:
         entry = inventory.get(crop.name)
         if not entry:
-            raise SystemExit(f"run inventory first for {crop.name}")
+            msg = f"run inventory first for {crop.name}"
+            raise SystemExit(msg)
         if entry.get("ept"):
             if crop.name not in raw_index:
                 planned += 120_000_000  # measured EPT subsets are far smaller
@@ -621,11 +624,11 @@ async def cmd_fetch(
     projected = existing + planned
     print(f"fetch: existing lidar dirs {existing / 1e9:.2f} GB, planned +{planned / 1e9:.2f} GB")
     if projected > MAX_TOTAL_BYTES:
-        raise SystemExit(
-            f"refusing: projected {projected / 1e9:.2f} GB > cap {MAX_TOTAL_BYTES / 1e9:.1f} GB"
-        )
+        msg = f"refusing: projected {projected / 1e9:.2f} GB > cap {MAX_TOTAL_BYTES / 1e9:.1f} GB"
+        raise SystemExit(msg)
     if await asyncio.to_thread(_free_bytes) - planned < 5_000_000_000:
-        raise SystemExit("refusing: less than 5 GB would remain free after download")
+        msg = "refusing: less than 5 GB would remain free after download"
+        raise SystemExit(msg)
 
     # EPT subsets first: one spatial query per AOI, a few seconds each.
     for crop in crops:
@@ -695,7 +698,8 @@ async def cmd_fetch(
             key = tile["filename"]
             expected = int(tile.get("size_bytes") or 0) or None
             if expected is not None and expected > MAX_TILE_BYTES:
-                raise SystemExit(f"refusing oversized tile {key}: {expected} bytes")
+                msg = f"refusing oversized tile {key}: {expected} bytes"
+                raise SystemExit(msg)
             dest = RAW_DIR / project / key
             spec = {
                 "crop": crop.name,
@@ -779,7 +783,8 @@ async def cmd_fetch(
             key = spec["tile"]["filename"]
             record = manifest["tiles"].get(key, {})
             if not record.get("sha256"):
-                raise RuntimeError(f"missing manifest entry for {key}")
+                msg = f"missing manifest entry for {key}"
+                raise RuntimeError(msg)
             record.setdefault("used_by", [])
             if crop_name not in record["used_by"]:
                 record["used_by"].append(crop_name)
@@ -852,15 +857,21 @@ def _run_pdal(pipeline: list[JsonDict], metadata_out: Path) -> JsonDict:
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".json", delete=False) as handle:
         handle.write(_pdal_json(pipeline))
         pipeline_path = Path(handle.name)
+    pdal = shutil.which("pdal")
+    if pdal is None:
+        msg = "pdal not found on PATH"
+        raise RuntimeError(msg)
     try:
-        result = subprocess.run(
-            ["pdal", "pipeline", str(pipeline_path), "--metadata", str(metadata_out)],
+        result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] -- fixed pdal argv
+            [pdal, "pipeline", str(pipeline_path), "--metadata", str(metadata_out)],
             capture_output=True,
             text=True,
             check=False,
+            shell=False,
         )
         if result.returncode != 0:
-            raise RuntimeError(f"pdal failed ({result.returncode}): {result.stderr[-3000:]}")
+            msg = f"pdal failed ({result.returncode}): {result.stderr[-3000:]}"
+            raise RuntimeError(msg)
     finally:
         pipeline_path.unlink(missing_ok=True)
     return read_json(metadata_out, {}) or {}
@@ -894,7 +905,7 @@ def _count_pass(path: Path, bounds: str | None, klass: int | None) -> int:
 
 def point_class_counts(paths: list[Path], bounds: str | None = None) -> tuple[dict[str, int], int]:
     """Ground class counts for the AOI (crop bounds), plus aggregated remainder."""
-    per_class = {klass: 0 for klass in (2, 8, 20)}
+    per_class = dict.fromkeys((2, 8, 20), 0)
     total = 0
     for path in paths:
         total += _count_pass(path, bounds, None)
@@ -907,7 +918,7 @@ def point_class_counts(paths: list[Path], bounds: str | None = None) -> tuple[di
     return counts, total
 
 
-def cmd_terrain(crops: list[Crop], force: bool, ground_classes: str) -> JsonDict:
+def cmd_terrain(crops: list[Crop], *, force: bool, ground_classes: str) -> JsonDict:
     inventory: JsonDict = read_json(AUDIT_DIR / "inventory.json", {}) or {}
     qa_path = AUDIT_DIR / "terrain.json"
     qa_all: JsonDict = read_json(qa_path, {}) or {}
@@ -972,7 +983,10 @@ def cmd_terrain(crops: list[Crop], force: bool, ground_classes: str) -> JsonDict
             {"type": "filters.reprojection", "out_srs": METRIC_CRS},
             {
                 "type": "filters.crop",
-                "bounds": f"([{bx}, {bx + bw * MEASUREMENT_RES_M}], [{by}, {by + bh * MEASUREMENT_RES_M}])",
+                "bounds": (
+                    f"([{bx}, {bx + bw * MEASUREMENT_RES_M}], "
+                    f"[{by}, {by + bh * MEASUREMENT_RES_M}])"
+                ),
             },
             {
                 "type": "filters.range",
@@ -1007,27 +1021,26 @@ def cmd_terrain(crops: list[Crop], force: bool, ground_classes: str) -> JsonDict
 
         with rasterio.open(full_tif) as ds:
             dem = ds.read(1).astype(np.float32)
-            transform = ds.transform
             crs = str(ds.crs)
         dem[dem <= -9000] = np.nan
         valid_fraction = float(np.isfinite(dem).mean())
-        row_off = int(
-            round((by + bh * MEASUREMENT_RES_M - (dy + dh * MEASUREMENT_RES_M)) / MEASUREMENT_RES_M)
+        row_off = round(
+            (by + bh * MEASUREMENT_RES_M - (dy + dh * MEASUREMENT_RES_M)) / MEASUREMENT_RES_M
         )
-        col_off = int(round((dx - bx) / MEASUREMENT_RES_M))
+        col_off = round((dx - bx) / MEASUREMENT_RES_M)
         core = dem[row_off : row_off + dh, col_off : col_off + dw]
         if core.shape != (dh, dw):
-            raise RuntimeError(f"crop window {core.shape} != {(dh, dw)}")
+            msg = f"crop window {core.shape} != {(dh, dw)}"
+            raise RuntimeError(msg)
         core_valid = float(np.isfinite(core).mean())
         # nodata inside AOI + 10 m
-        pad = int(round(10.0 / MEASUREMENT_RES_M))
+        pad = round(10.0 / MEASUREMENT_RES_M)
         inner = dem[
             max(row_off - pad, 0) : row_off + dh + pad,
             max(col_off - pad, 0) : col_off + dw + pad,
         ]
         aoi_padded_nodata = int(np.isnan(inner).sum())
 
-        resampled = False
         preview_enabled = density >= 6.0
         preview_reason = "" if preview_enabled else f"ground density {density:.2f} pts/m2 < 6"
         if preview_enabled:
@@ -1038,7 +1051,9 @@ def cmd_terrain(crops: list[Crop], force: bool, ground_classes: str) -> JsonDict
                 {"type": "filters.reprojection", "out_srs": METRIC_CRS},
                 {
                     "type": "filters.crop",
-                    "bounds": f"([{px}, {px + pw * PREVIEW_RES_M}], [{py}, {py + ph * PREVIEW_RES_M}])",
+                    "bounds": (
+                        f"([{px}, {px + pw * PREVIEW_RES_M}], [{py}, {py + ph * PREVIEW_RES_M}])"
+                    ),
                 },
                 {
                     "type": "filters.range",
@@ -1195,7 +1210,8 @@ def _stretch_png(
 ) -> None:
     finite = array[np.isfinite(array)]
     if finite.size == 0:
-        raise RuntimeError(f"all-nodata render for {path}")
+        msg = f"all-nodata render for {path}"
+        raise RuntimeError(msg)
     if limits is None:
         lo, hi = np.percentile(finite, [low, high])
     else:
@@ -1226,7 +1242,7 @@ def _write_raster(
         ds.write(array.astype(dtype), 1)
 
 
-def cmd_render(crops: list[Crop], force: bool) -> JsonDict:
+def cmd_render(crops: list[Crop], *, force: bool) -> JsonDict:
     qa_all: JsonDict = read_json(AUDIT_DIR / "terrain.json", {}) or {}
     rendered: JsonDict = {}
     for crop in crops:
@@ -1245,13 +1261,13 @@ def cmd_render(crops: list[Crop], force: bool) -> JsonDict:
         preview_tif = work / "dem_0p25m_preview_full.tif"
         dx, dy, dx2, dy2 = qa["display_bounds_projected"]
         res = MEASUREMENT_RES_M
-        dw = int(round((dx2 - dx) / res))
-        dh = int(round((dy2 - dy) / res))
+        dw = round((dx2 - dx) / res)
+        dh = round((dy2 - dy) / res)
 
         with rasterio.open(full_tif) as ds:
             fx0, fy0 = ds.bounds.left, ds.bounds.bottom
-            col_off = int(round((dx - fx0) / res))
-            row_off = int(round((fy0 + ds.height * res - (dy + dh * res)) / res))
+            col_off = round((dx - fx0) / res)
+            row_off = round((fy0 + ds.height * res - (dy + dh * res)) / res)
             full_dem = ds.read(1).astype(np.float32)
         full_dem[full_dem <= -9000] = np.nan
         full_shade = multi_hillshade(full_dem, res)
@@ -1306,16 +1322,16 @@ def cmd_render(crops: list[Crop], force: bool) -> JsonDict:
         preview_meta: JsonDict = {"enabled": False, "reason": qa.get("preview_reason", "")}
         if qa.get("preview_enabled") and preview_tif.exists():
             pres = PREVIEW_RES_M
-            px, py, px2, py2 = qa["buffered_bounds_projected"]
+            _px, _py, _px2, _py2 = qa["buffered_bounds_projected"]
             # display extent on the 0.25 m grid
             pdx = math.floor(dx / pres) * pres
             pdy = math.floor(dy / pres) * pres
-            pdw = int(round((dx2 - pdx) / pres))
-            pdh = int(round((dy2 - pdy) / pres))
+            pdw = round((dx2 - pdx) / pres)
+            pdh = round((dy2 - pdy) / pres)
             with rasterio.open(preview_tif) as ds:
                 fx0, fy0 = ds.bounds.left, ds.bounds.bottom
-                c_off = int(round((pdx - fx0) / pres))
-                r_off = int(round((fy0 + ds.height * pres - (pdy + pdh * pres)) / pres))
+                c_off = round((pdx - fx0) / pres)
+                r_off = round((fy0 + ds.height * pres - (pdy + pdh * pres)) / pres)
                 full_pdem = ds.read(1).astype(np.float32)
             full_pdem[full_pdem <= -9000] = np.nan
             p_full_shade = multi_hillshade(full_pdem, pres)
@@ -1400,7 +1416,10 @@ def cmd_render(crops: list[Crop], force: bool) -> JsonDict:
                     else "UTM 12N metres in LAS header, reprojected to EPSG:26912"
                 ),
                 "vertical_datum": (entry.get("ept") or {}).get("vertical")
-                or "NAVD88 height (not asserted by EPT srs; checked against the 3DEP 1 m DEM in compare.json)",
+                or (
+                    "NAVD88 height (not asserted by EPT srs; checked against the "
+                    "3DEP 1 m DEM in compare.json)"
+                ),
             },
             "tiles": qa.get("tiles", []),
             "annotation_extent_wgs84": list(crop.extent_deg),
@@ -1519,7 +1538,7 @@ def _roughness_band(array: np.ndarray, sigma_px: float) -> float:
     return float(np.nanstd(filled - ndimage.gaussian_filter(filled, sigma_px)))
 
 
-def _write_ab_panel(crop: str, panels: list[tuple[str, Path]], out: Path, tile: int = 512) -> None:
+def _write_ab_panel(panels: list[tuple[str, Path]], out: Path, tile: int = 512) -> None:
     from PIL import ImageDraw
 
     canvas = Image.new("RGB", (tile * len(panels), tile + 24), "white")
@@ -1606,7 +1625,7 @@ async def cmd_compare(client: httpx.AsyncClient, crops: list[Crop]) -> JsonDict:
 
         # Fair A/B: rebuild a proper 1 m DEM LRM (sigma in metres, native grid) and
         # compare elevation and detail bands, not display-noise variance.
-        size_1m = max(int(round(2 * crop.half_m)), 16)
+        size_1m = max(round(2 * crop.half_m), 16)
         try:
             ref, ref_crs = await _fetch_3dep_1m(client, crop, size_1m)
         except (httpx.HTTPError, TimeoutError, RuntimeError, OSError) as exc:
@@ -1661,7 +1680,7 @@ async def cmd_compare(client: httpx.AsyncClient, crops: list[Crop]) -> JsonDict:
             panels.append(("fair 1 m DEM LRM", ROOT / ref_rel))
         panels.append(("new 0.5 m LRM", new_dir / "lrm_0p5m.png"))
         panel_path = AUDIT_DIR / f"ab_{crop.name}.png"
-        _write_ab_panel(crop.name, panels, panel_path)
+        _write_ab_panel(panels, panel_path)
         entry["ab_panel"] = str(panel_path.relative_to(ROOT))
         results[crop.name] = entry
         print(f"compare: {crop.name} {entry.get('sharpness', {})}")
@@ -1711,13 +1730,21 @@ async def main() -> int:
 
     async with make_client(headers={"User-Agent": USER_AGENT}) as client:
         if args.stage in {"inventory", "all"}:
-            await cmd_inventory(client, crops, args.force)
+            await cmd_inventory(client, crops, force=args.force)
         if args.stage in {"fetch", "all"}:
-            await cmd_fetch(client, crops, args.force, args.keep_raw, args.workers)
+            await cmd_fetch(
+                client,
+                crops,
+                force=args.force,
+                keep_raw=args.keep_raw,
+                workers=args.workers,
+            )
         if args.stage in {"terrain", "all"}:
-            await asyncio.to_thread(cmd_terrain, crops, args.force, args.ground_classes)
+            await asyncio.to_thread(
+                cmd_terrain, crops, force=args.force, ground_classes=args.ground_classes
+            )
         if args.stage in {"render", "all"}:
-            await asyncio.to_thread(cmd_render, crops, args.force)
+            await asyncio.to_thread(cmd_render, crops, force=args.force)
         if args.stage in {"compare", "all"}:
             await cmd_compare(client, crops)
     return 0

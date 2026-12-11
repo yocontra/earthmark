@@ -6,6 +6,9 @@ Standalone research and operations scripts. Run them from the repository root:
 uv run python scripts/<name>.py --help
 ```
 
+Frontier and SAM-bootstrap scripts need the optional extra:
+`uv run --extra frontier python scripts/<name>.py`.
+
 Direct execution puts `scripts/` on `sys.path`, so the sibling imports used by
 the native-tile and triage scripts resolve. `scripts/labeling/` is the current
 labeling app; `docs/` explains the protocols and caveats.
@@ -77,6 +80,7 @@ is documented in [`docs/frontier/HISTORY.md`](../docs/frontier/HISTORY.md).
 |---|---|
 | `freeze_reference_data.py` | Freeze and verify evaluation reference data |
 | `fetch_osm_positives.py` | Refetch shared OSM positive crops |
+| `labeling/register_lidar_layers.py` | Render aligned lidar previews for annotation crops |
 | `labeling/` | FastAPI labeling harness and static UI |
 
 Reference-data policy: [`docs/REFERENCE_DATA.md`](../docs/REFERENCE_DATA.md).

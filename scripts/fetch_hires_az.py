@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# ruff: file-ignore[missing-type-function-argument, missing-return-type-private-function, line-too-long, ambiguous-variable-name, f-string-in-exception, manual-list-comprehension, unnecessary-cast-to-int]
 """Acquire the sharpest public Arizona orthoimagery for the hi-res AOIs.
 
 Primary source is the Arizona Geographic Information Council (AZGeo) 2023 NAIP
@@ -183,7 +182,8 @@ async def _write_json(path: Path, payload: object) -> None:
 def load_crop(aoi: str) -> CropMeta:
     path = CROP_DIR / f"{aoi}.json"
     if not path.exists():
-        raise SystemExit(f"missing crop metadata: {path}")
+        msg = f"missing crop metadata: {path}"
+        raise SystemExit(msg)
     return cast("CropMeta", json.loads(path.read_text(encoding="utf-8")))
 
 
@@ -248,7 +248,8 @@ async def azgeo_catalog(client: httpx.AsyncClient, aoi_meta: CropMeta) -> JsonDi
     items = [f["attributes"] for f in payload.get("features", [])]
     native = [it for it in items if it.get("LowPS", 9) < 1.0]
     if not native:
-        raise RuntimeError(f"no native NAIP item at {lon},{lat}: {items[:3]}")
+        msg = f"no native NAIP item at {lon},{lat}: {items[:3]}"
+        raise RuntimeError(msg)
     item = min(native, key=operator.itemgetter("LowPS"))
     name = item["Name"]
     parts = name.split("_")
@@ -268,8 +269,8 @@ async def export_geotiff(
     """Export a native-resolution GeoTIFF in EPSG:32612 and return (bytes, request info)."""
     west, south, east, north = _metric_bbox(meta)
     gsd = source.native_gsd_m
-    width = max(2, int(round((east - west) / gsd)))
-    height = max(2, int(round((north - south) / gsd)))
+    width = max(2, round((east - west) / gsd))
+    height = max(2, round((north - south) / gsd))
     params = {
         "bbox": f"{west},{south},{east},{north}",
         "bboxSR": "32612",
@@ -291,7 +292,8 @@ async def export_geotiff(
         "http_bytes": len(raw),
     }
     if not raw.startswith((b"II*\x00", b"MM\x00*")):
-        raise RuntimeError(f"export did not return a TIFF ({ctype}, {len(raw)} bytes)")
+        msg = f"export did not return a TIFF ({ctype}, {len(raw)} bytes)"
+        raise RuntimeError(msg)
     return raw, request
 
 
@@ -568,7 +570,7 @@ async def _oversample_probe(client: httpx.AsyncClient, source: Source, meta: Cro
     span_h = north - south
     out = {}
     for gsd in (0.30, 0.15, 0.075):
-        size = (max(8, int(round(span_w / gsd))), max(8, int(round(span_h / gsd))))
+        size = (max(8, round(span_w / gsd)), max(8, round(span_h / gsd)))
         params = {
             "bbox": f"{west},{south},{east},{north}",
             "bboxSR": "32612",
@@ -599,7 +601,8 @@ async def compare_aoi(client: httpx.AsyncClient, aoi: str) -> JsonDict:
     out = OUT_DIR / aoi
     meta_path = out / "meta.json"
     if not await asyncio.to_thread(meta_path.is_file):
-        raise SystemExit(f"fetch {aoi} first ({meta_path} missing)")
+        msg = f"fetch {aoi} first ({meta_path} missing)"
+        raise SystemExit(msg)
     rec = await _read_json(meta_path)
     probe = await _oversample_probe(client, SOURCES["azgeo_naip2023"], load_crop(aoi))
     actual = await _old_export_extent(client, aoi)
@@ -627,7 +630,7 @@ def _compare_aoi_sync(aoi: str, rec: JsonDict, probe: JsonDict, old_extent: Json
     # 0.6 m common grid (current effective detail in the old pipeline)
     span_w = abs(ntransform.a) * w
     span_h = abs(ntransform.e) * h
-    w6, h6 = max(4, int(round(span_w / 0.6))), max(4, int(round(span_h / 0.6)))
+    w6, h6 = max(4, round(span_w / 0.6)), max(4, round(span_h / 0.6))
     t6 = rasterio.transform.from_bounds(
         ntransform.c, ntransform.f - span_h, ntransform.c + span_w, ntransform.f, w6, h6
     )
@@ -802,7 +805,7 @@ async def _probe_service(client: httpx.AsyncClient, probe: Probe, aoi: str) -> J
             info = await _json(client, f"{probe.url}?f=json")
             row["http"] = 200
             lods = (info.get("tileInfo") or {}).get("lods") or []
-            row["max_cache_res_m"] = min((l["resolution"] for l in lods), default=None)
+            row["max_cache_res_m"] = min((lod["resolution"] for lod in lods), default=None)
             row["copyright"] = info.get("copyrightText") or ""
             # Coverage + interpolation probe.  Use a small square centred on the
             # AOI: cached MapServers adjust non-square bboxes, which can pull in
@@ -916,7 +919,7 @@ async def audit_sources(client: httpx.AsyncClient, aois: tuple[str, ...]) -> Non
 # Report
 
 
-def _fmt(v, nd=3, dash="-"):
+def _fmt(v: object, nd: int = 3, dash: str = "-") -> str:
     if v is None:
         return dash
     if isinstance(v, float):
@@ -970,14 +973,22 @@ def _write_report(rows: list[JsonDict], comp: JsonDict) -> None:
     )
     verdicts = {
         "azgeo_naip2023": "**Adopted** — native 0.30 m, statewide, public domain",
-        "usgs_naip": "Current baseline — same 2023 flight, upsampled rendering, no per-image metadata",
-        "usgs_naip_plus": "Rejected — no HRO provenance at these AOIs; 0.15 m export is interpolation",
-        "maricopa_2023": "Not adopted — ~0.3 m effective cache (circlestone LOD11 only), license unstated",
+        "usgs_naip": (
+            "Current baseline — same 2023 flight, upsampled rendering, no per-image metadata"
+        ),
+        "usgs_naip_plus": (
+            "Rejected — no HRO provenance at these AOIs; 0.15 m export is interpolation"
+        ),
+        "maricopa_2023": (
+            "Not adopted — ~0.3 m effective cache (circlestone LOD11 only), license unstated"
+        ),
         "maricopa_2024": "Rejected — no priority AOI coverage; same 0.3 m cache",
         "maricopa_2025": "Rejected — no priority AOI coverage; same 0.3 m cache",
         "pima_pag_2023": "Blocked — ArcGIS token required; no priority AOI in Pima",
         "tucson_ortho_2023": "Not applicable — public 0.1524 m, Tucson only",
-        "gila_recon_2026": "Not applicable — public 0.065 m, 6x7 km post-flood footprint excludes all AOIs",
+        "gila_recon_2026": (
+            "Not applicable — public 0.065 m, 6x7 km post-flood footprint excludes all AOIs"
+        ),
         "yavapai": "Blocked — HTTP 403 Cloudflare challenge",
         "pinal": "No public ortho service found",
         "tnm_hro": "No HRO ortho products returned for these AOI boxes",
@@ -1043,25 +1054,25 @@ def _write_report(rows: list[JsonDict], comp: JsonDict) -> None:
         "tnm_hro": "-",
         "esri_world_imagery": "0.3-0.6 m",
     }
-    for key in [
-        "azgeo_naip2023",
-        "usgs_naip",
-        "usgs_naip_plus",
-        "maricopa_2023",
-        "maricopa_2024",
-        "maricopa_2025",
-        "pima_pag_2023",
-        "tucson_ortho_2023",
-        "gila_recon_2026",
-        "yavapai",
-        "pinal",
-        "tnm_hro",
-        "esri_world_imagery",
-    ]:
-        lines.append(
-            f"| {key} | {gsd[key]} | {coverage[key]} | {dates[key]} | "
-            f"{licenses[key]} | {verdicts[key]} |"
-        )
+    lines.extend(
+        f"| {key} | {gsd[key]} | {coverage[key]} | {dates[key]} | "
+        f"{licenses[key]} | {verdicts[key]} |"
+        for key in [
+            "azgeo_naip2023",
+            "usgs_naip",
+            "usgs_naip_plus",
+            "maricopa_2023",
+            "maricopa_2024",
+            "maricopa_2025",
+            "pima_pag_2023",
+            "tucson_ortho_2023",
+            "gila_recon_2026",
+            "yavapai",
+            "pinal",
+            "tnm_hro",
+            "esri_world_imagery",
+        ]
+    )
     lines.append("")
     total_mb = (
         sum(p.stat().st_size for p in OUT_DIR.rglob("*") if p.is_file()) / 1e6
@@ -1172,7 +1183,10 @@ def _write_report(rows: list[JsonDict], comp: JsonDict) -> None:
             "",
             "Artifacts:",
             "",
-            "- `data_hires/sat_hi/az/<aoi>/{native.tif,display_2048.png,display_1024.png,meta.json,crop.json}`",
+            (
+                "- `data_hires/sat_hi/az/<aoi>/"
+                "{native.tif,display_2048.png,display_1024.png,meta.json,crop.json}`"
+            ),
             "- `runs/hires/source_audit/sat_az/{REPORT.md,comparison.json,source_probe.json}`",
             "",
         )
@@ -1184,7 +1198,7 @@ def _write_report(rows: list[JsonDict], comp: JsonDict) -> None:
 # CLI
 
 
-def _selected(args) -> tuple[str, ...]:
+def _selected(args: argparse.Namespace) -> tuple[str, ...]:
     if args.all:
         return ALL_AOIS
     if args.priority:
@@ -1192,7 +1206,8 @@ def _selected(args) -> tuple[str, ...]:
     if args.aoi:
         bad = [a for a in args.aoi if a not in ALL_AOIS]
         if bad:
-            raise SystemExit(f"unknown AOI(s): {bad}; choose from {ALL_AOIS}")
+            msg = f"unknown AOI(s): {bad}; choose from {ALL_AOIS}"
+            raise SystemExit(msg)
         return tuple(str(a) for a in args.aoi)
     return PRIORITY_AOIS
 
@@ -1202,9 +1217,8 @@ def _disk_guard() -> None:
     if OUT_DIR.exists():
         total = sum(p.stat().st_size for p in OUT_DIR.rglob("*") if p.is_file())
     if total > MAX_TOTAL_BYTES:
-        raise SystemExit(
-            f"output already {total / 1e9:.2f} GB, above {MAX_TOTAL_BYTES / 1e9:.0f} GB cap"
-        )
+        msg = f"output already {total / 1e9:.2f} GB, above {MAX_TOTAL_BYTES / 1e9:.0f} GB cap"
+        raise SystemExit(msg)
 
 
 async def main() -> int:

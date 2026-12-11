@@ -409,9 +409,6 @@ button.icon-btn svg, .icon-btn svg {
 .item .swatch.poly { background: var(--accent); }
 .item .swatch.line { background: #fdba74; }
 .item .swatch.ai { background: var(--ai); }
-.item .badge { font-size: 10px; color: var(--accent); background: rgba(56,189,248,.12); border-radius: 4px; padding: 1px 5px; font-variant-numeric: tabular-nums; }
-
-.item-actions { display: flex; gap: 3px; flex: 0 0 auto; }
 .tiny {
   height: 22px;
   min-width: 22px;

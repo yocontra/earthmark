@@ -415,7 +415,6 @@ strong { font-weight: 650; }
 }
 .record-id + .review-flag { display: block; margin-top: 0.18rem; }
 .standfirst .review-flag { margin-left: 0.3rem; }
-.empty-hero { padding: 3rem 0; }
 
 .front-empty { border-bottom: 1px solid var(--ink); }
 .front-empty-inner {

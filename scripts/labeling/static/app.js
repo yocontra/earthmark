@@ -158,10 +158,6 @@ function statusOf(h) {
   return 'unreviewed';
 }
 
-function isReviewed(h) {
-  return statusOf(h) !== 'unreviewed';
-}
-
 function pxPerMeter() {
   const half = Number(state.task && state.task.half_m);
   return Number.isFinite(half) && half > 0 ? SIZE / (2 * half) : 0;
