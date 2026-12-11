@@ -37,17 +37,10 @@ class FrontierConfig:
     """Validated view of ``configs/frontier_omni.yaml``."""
 
     data_root: Path = Path("data/frontier")
-    cache_gb: float = 30.0
-    tile_px: int = 512
     views: int = 8
-    resolution_m: float = 0.5
     seed: int = 42
     localizer: dict[str, Any] = field(default_factory=dict)
-    world_model: dict[str, Any] = field(default_factory=dict)
-    vlm: dict[str, Any] = field(default_factory=dict)
-    jev_teacher: dict[str, Any] = field(default_factory=dict)
     micro_jev: dict[str, Any] = field(default_factory=dict)
-    self_play: dict[str, Any] = field(default_factory=dict)
     gates: dict[str, float] = field(default_factory=dict)
 
     @classmethod

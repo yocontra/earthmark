@@ -1,4 +1,4 @@
-.PHONY: setup lint fmt type check codex-refine hooks-install hooks-run hooks-update coverage fetch terrain sites annotate labels patches chips eval train infer screen findings web release-check test reference-freeze reference-verify reference-guard
+.PHONY: setup lint fmt type check codex-refine hooks-install hooks-run hooks-update coverage fetch terrain sites labels patches chips eval train infer screen findings web release-check test reference-freeze reference-verify reference-guard
 
 codex-refine:
 	uv run --extra frontier python scripts/refine_codex_multimodal.py all

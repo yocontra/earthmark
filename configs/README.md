@@ -25,8 +25,8 @@ repository-relative; run commands from the repository root.
 
 | File | Purpose |
 |---|---|
-| `frontier_omni.yaml` | Default frontier config: data root, views, models, gates |
-| `frontier_holdout.yaml` | Site-disjoint holdout and inner-validation sites |
+| `frontier_omni.yaml` | Default frontier config: data root, views, seed, localizer, Micro-Jev, gates |
+| `frontier_holdout.yaml` | Holdout A site lists; documentation record, not read by current code |
 
 Gate definitions live in `src/earthmark/frontier/evaluate.py::gate_table`;
 `frontier_omni.yaml` supplies the configurable thresholds. See

@@ -152,7 +152,6 @@ class EvalConfig(FrozenModel):
     bootstrap: int = 1000
     bootstrap_seed: int = 42
     thresholds: tuple[float, ...] = (0.3, 0.5, 0.7)
-    negative_aois: tuple[str, ...] = ("neg_lava", "neg_ag", "neg_forest")
 
 
 class WebConfig(FrozenModel):
