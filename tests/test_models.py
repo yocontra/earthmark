@@ -30,11 +30,14 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 NUM_BANDS = 8
-BAND_HILLSHADE = 2
-BAND_SVF = 3
-BAND_POS_OPEN = 4
-BAND_SLRM = 6
-BAND_LOCAL_RELIEF = 7
+BAND_LRM_2M = 0
+BAND_LRM_6M = 1
+BAND_LRM_15M = 2
+BAND_POS_OPENNESS = 3
+BAND_NEG_OPENNESS = 4
+BAND_SVF = 5
+BAND_SLOPE_DEG = 6
+BAND_SUPPORT_LOG = 7
 
 
 def _terrain_stack(height: int = 32, width: int = 32) -> torch.Tensor:
@@ -100,20 +103,21 @@ def test_resolve_device_explicit_and_auto() -> None:
 
 
 def test_cross_views_zero_disjoint_bands_and_keep_support() -> None:
-    """Cross views zero complementary band groups while keeping hillshade support."""
+    """Cross views zero complementary band groups while retaining shared context."""
     torch.manual_seed(0)
     stack = _terrain_stack().unsqueeze(0)
     view_a, view_b = make_terrain_cross_views(stack, noise_std=0.05)
     assert view_a.shape == stack.shape
     assert view_b.shape == stack.shape
-    for band in (0, 1, 5):
+    for band in (BAND_LRM_15M, BAND_NEG_OPENNESS, BAND_SLOPE_DEG):
         assert torch.count_nonzero(view_a[:, band]) == 0
-    for band in (BAND_SVF, BAND_POS_OPEN, BAND_SLRM, BAND_LOCAL_RELIEF):
+    for band in (BAND_LRM_2M, BAND_POS_OPENNESS, BAND_SVF):
         assert torch.count_nonzero(view_b[:, band]) == 0
-    assert torch.count_nonzero(view_a[:, BAND_HILLSHADE]) > 0
-    assert torch.count_nonzero(view_b[:, BAND_HILLSHADE]) > 0
-    assert torch.count_nonzero(view_a[:, BAND_POS_OPEN]) > 0
-    assert torch.count_nonzero(view_b[:, 0]) > 0
+    for band in (BAND_LRM_6M, BAND_SUPPORT_LOG):
+        assert torch.count_nonzero(view_a[:, band]) > 0
+        assert torch.count_nonzero(view_b[:, band]) > 0
+    assert torch.count_nonzero(view_a[:, BAND_POS_OPENNESS]) > 0
+    assert torch.count_nonzero(view_b[:, BAND_LRM_15M]) > 0
     assert torch.isfinite(view_a).all()
     assert torch.isfinite(view_b).all()
 

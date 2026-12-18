@@ -1,0 +1,1653 @@
+"""Typer command-line interface for Earthmark v2."""
+
+from __future__ import annotations
+
+import importlib.util
+import math
+import platform
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated, Any, cast
+
+import numpy as np
+import rasterio
+import torch
+import typer
+from PIL import Image
+from rich.console import Console
+from rich.table import Table
+from scipy import ndimage
+
+from earthmark.config import ROOT, load_region_config
+from earthmark.critic import (
+    HYPOTHESIS_NAMES,
+    CriticVerdict,
+    export_unsloth_mlx_sft_dataset,
+    render_six_panel_plate,
+)
+from earthmark.eval import (
+    DetectionItem,
+    ReferenceItem,
+    evaluate_site_detections,
+    run_planted_calibration,
+)
+from earthmark.jsonio import read_json, write_json
+from earthmark.models import (
+    CLASS_NAMES,
+    DinoCVModel,
+    DinoCVTrainer,
+    DualStreamProposer,
+    SiteTileSample,
+    TopographyMatchedSampler,
+    assert_site_disjoint,
+    resolve_device,
+    train_proposer,
+)
+from earthmark.sources import load_preserved_southwest_labels
+from earthmark.terrain import (
+    DENSITY_STRATA,
+    METRIC_BAND_NAMES,
+    CrossSectionReport,
+    FeatureKind,
+    FixedMetricConfig,
+    PlantedFeature,
+    PlantedTile,
+    derive_fixed_metric_stack,
+    find_pdal_binary,
+    generate_synthetic_hill_dem,
+    inject_planted_features,
+    measure_candidate_sections,
+    render_chiba_red_relief,
+    render_multi_hillshade,
+    topographic_openness_and_svf,
+)
+from earthmark.vetoes import VetoDecision, VetoStack
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    from numpy.typing import NDArray
+
+    from earthmark.eval import PlantedCalibrationReport
+
+type BoxPx = tuple[float, float, float, float]
+
+PLANTED_BASE_RELIEF_M = 1.0
+
+app = typer.Typer(no_args_is_help=True, help="Earthmark v2 earthwork detection pipeline CLI.")
+console = Console()
+
+
+@dataclass(frozen=True, slots=True)
+class _PlantedFeatureAdapter:
+    """Adapter presenting a planted feature with tile pixel bounding boxes."""
+
+    class_name: str
+    bbox: BoxPx
+
+
+@dataclass(frozen=True, slots=True)
+class _PlantedTileAdapter:
+    """Adapter wrapping a ``PlantedTile`` for the calibration harness protocols."""
+
+    raw: PlantedTile
+    features: tuple[_PlantedFeatureAdapter, ...]
+    decoys: tuple[_PlantedFeatureAdapter, ...]
+    ground_density_pts_per_m2: float
+
+    @property
+    def tile_id(self) -> str:
+        """Unique tile identifier."""
+        return self.raw.tile_id
+
+    @property
+    def dem(self) -> NDArray[np.float32]:
+        """Observed LiDAR DEM in metres."""
+        return self.raw.dem_observed
+
+    @property
+    def resolution_m(self) -> float:
+        """Square pixel resolution in metres."""
+        return self.raw.resolution_m
+
+    @property
+    def density_stratum(self) -> str:
+        """Simulated LiDAR density stratum name."""
+        return self.raw.density_stratum
+
+
+@dataclass(frozen=True, slots=True)
+class _CrossSectionView:
+    """Float64 view over a cross-section report satisfying ``CrossSectionLike``."""
+
+    distances_m: NDArray[np.float64]
+    spokes_detrended_m: NDArray[np.float64]
+    max_delta_z_m: float
+    closure_ratio: float
+
+
+def _preserved_labels_path() -> Path | None:
+    relative = Path("data_v2/preserved_v1_labels/labels_arch.geojson")
+    for candidate in (Path.cwd() / relative, ROOT / relative):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _load_geotiff_dem(path: Path) -> tuple[NDArray[np.float64], float]:
+    if not path.is_file():
+        msg = f"DEM GeoTIFF not found: {path}"
+        raise typer.BadParameter(msg)
+    with rasterio.open(path) as dataset:
+        raw = dataset.read(1)
+        nodata = dataset.nodata
+        transform = dataset.transform
+    array = np.asarray(raw, dtype=np.float64)
+    if array.ndim != 2 or array.size == 0:
+        msg = f"DEM GeoTIFF must hold a non-empty 2-D band, got shape {array.shape}"
+        raise ValueError(msg)
+    if nodata is not None and math.isfinite(float(nodata)):
+        array = np.where(np.isclose(array, float(nodata), rtol=0.0, atol=0.0), np.nan, array)
+    resolution = abs(float(transform.a))
+    if not math.isfinite(resolution) or resolution <= 0.0:
+        resolution = 0.0
+    return array, resolution
+
+
+def _write_rgb_png(path: Path, rgb: NDArray[np.uint8]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(np.asarray(rgb, dtype=np.uint8)).save(path, format="PNG")
+
+
+def _fill_nonfinite(values: np.ndarray) -> NDArray[np.float64]:
+    array = np.asarray(values, dtype=np.float64)
+    finite = np.isfinite(array)
+    if finite.all():
+        return array
+    if not finite.any():
+        msg = "DEM has no finite cells"
+        raise ValueError(msg)
+    indices: Any = ndimage.distance_transform_edt(
+        ~finite,
+        return_distances=False,
+        return_indices=True,
+    )
+    row_index = np.asarray(indices[0], dtype=np.intp)
+    col_index = np.asarray(indices[1], dtype=np.intp)
+    return np.asarray(array[row_index, col_index], dtype=np.float64)
+
+
+def _feature_bbox(feature: PlantedFeature, resolution_m: float, shape: tuple[int, int]) -> BoxPx:
+    height, width = shape
+    row, col = feature.center_yx
+    half_px = feature.half_extent_m / resolution_m
+    x_min = float(np.clip(col - half_px, 0.0, float(width)))
+    x_max = float(np.clip(col + half_px, 0.0, float(width)))
+    y_min = float(np.clip(row - half_px, 0.0, float(height)))
+    y_max = float(np.clip(row + half_px, 0.0, float(height)))
+    return (x_min, y_min, x_max, y_max)
+
+
+def _adapt_feature(
+    feature: PlantedFeature,
+    resolution_m: float,
+    shape: tuple[int, int],
+) -> _PlantedFeatureAdapter:
+    return _PlantedFeatureAdapter(
+        class_name=feature.kind.value,
+        bbox=_feature_bbox(feature, resolution_m, shape),
+    )
+
+
+def _adapt_planted_tile(tile: PlantedTile) -> _PlantedTileAdapter:
+    shape = (int(tile.dem_observed.shape[0]), int(tile.dem_observed.shape[1]))
+    features: list[_PlantedFeatureAdapter] = []
+    decoys: list[_PlantedFeatureAdapter] = []
+    for feature in tile.features:
+        adapted = _adapt_feature(feature, tile.resolution_m, shape)
+        if feature.is_positive:
+            features.append(adapted)
+        else:
+            decoys.append(adapted)
+    density = float(np.mean(np.asarray(tile.support_pts_m2, dtype=np.float64)))
+    return _PlantedTileAdapter(
+        raw=tile,
+        features=tuple(features),
+        decoys=tuple(decoys),
+        ground_density_pts_per_m2=density,
+    )
+
+
+def _as_planted_adapter(tile: object) -> _PlantedTileAdapter:
+    if not isinstance(tile, _PlantedTileAdapter):
+        msg = f"expected adapted planted tile, got {type(tile).__name__}"
+        raise TypeError(msg)
+    return tile
+
+
+def _planted_relief_fn(tile: object) -> Sequence[np.ndarray]:
+    adapter = _as_planted_adapter(tile)
+    raw = adapter.raw
+    stack = derive_fixed_metric_stack(
+        raw.dem_observed,
+        raw.resolution_m,
+        support_pts_m2=raw.support_pts_m2,
+    )
+    return [np.asarray(band) for band in stack]
+
+
+def _clamped_window(center: float, half: int, limit: int) -> tuple[int, int]:
+    if limit < 8:
+        msg = f"tile dimension {limit} is smaller than required veto window size 8"
+        raise ValueError(msg)
+    start = max(0, math.floor(center) - half)
+    stop = min(limit, math.ceil(center) + half + 1)
+    if stop - start < 8:
+        start = min(start, limit - 8)
+        stop = min(limit, start + 8)
+    return start, stop
+
+
+def _candidate_veto(
+    adapter: _PlantedTileAdapter,
+    bbox: BoxPx,
+) -> VetoDecision:
+    raw = adapter.raw
+    resolution = raw.resolution_m
+    dem = np.asarray(raw.dem_observed, dtype=np.float64)
+    support = np.asarray(raw.support_pts_m2, dtype=np.float64)
+    height, width = dem.shape
+    x_min, y_min, x_max, y_max = bbox
+    center_x = 0.5 * (x_min + x_max)
+    center_y = 0.5 * (y_min + y_max)
+    half_x = max(0.5 * (x_max - x_min), 1.0)
+    half_y = max(0.5 * (y_max - y_min), 1.0)
+    radius_px = max(half_x, half_y)
+    radius_m = max(radius_px * resolution, 2.0 * resolution)
+    window_half = max(math.ceil(1.6 * radius_px) + 2, 5)
+    row_start, row_stop = _clamped_window(center_y, window_half, height)
+    col_start, col_stop = _clamped_window(center_x, window_half, width)
+    window_dem = _fill_nonfinite(dem[row_start:row_stop, col_start:col_stop])
+    support_window = support[row_start:row_stop, col_start:col_stop]
+    support_mean = float(np.mean(np.where(np.isfinite(support_window), support_window, 0.0)))
+    section = measure_candidate_sections(
+        raw.dem_observed,
+        (center_y, center_x),
+        radius_m,
+        resolution,
+    )
+    return VetoStack(resolution_m=resolution).evaluate(
+        window_dem,
+        support_pts_m2=support_mean,
+        radius_m=radius_m,
+        section=section,
+        require_closure=False,
+    )
+
+
+def _planted_veto_fn(tile: object, bbox: BoxPx) -> VetoDecision:
+    return _candidate_veto(_as_planted_adapter(tile), bbox)
+
+
+def _stratum_summary(report: PlantedCalibrationReport) -> dict[str, int | float]:
+    return {
+        "tiles": report.tiles,
+        "total_positives": report.total_positives,
+        "found_positives": report.found_positives,
+        "positive_recall": report.positive_recall,
+        "total_decoys": report.total_decoys,
+        "triggered_decoys": report.triggered_decoys,
+        "decoy_fp_rate": report.decoy_fp_rate,
+    }
+
+
+def _generate_planted_tiles(
+    tiles: int,
+    *,
+    size: int,
+    resolution_m: float,
+    seed: int,
+) -> list[_PlantedTileAdapter]:
+    adapted: list[_PlantedTileAdapter] = []
+    for index in range(tiles):
+        stratum = DENSITY_STRATA[index % len(DENSITY_STRATA)][0]
+        base_dem = generate_synthetic_hill_dem(
+            size=size,
+            resolution_m=resolution_m,
+            seed=seed + index,
+            relief_m=PLANTED_BASE_RELIEF_M,
+        )
+        tile = inject_planted_features(
+            base_dem,
+            tile_id=f"planted_{index:03d}",
+            resolution_m=resolution_m,
+            density_stratum=stratum,
+            seed=seed + index,
+        )
+        adapted.append(_adapt_planted_tile(tile))
+    return adapted
+
+
+def _print_report_table(
+    report: PlantedCalibrationReport,
+    by_stratum: Mapping[str, dict[str, int | float]],
+) -> None:
+    table = Table(title="Planted calibration benchmark")
+    table.add_column("Scope")
+    table.add_column("Tiles", justify="right")
+    table.add_column("Found/Labels", justify="right")
+    table.add_column("Recall", justify="right")
+    table.add_column("Decoys triggered", justify="right")
+    table.add_row(
+        "overall",
+        str(report.tiles),
+        f"{report.found_positives}/{report.total_positives}",
+        f"{report.positive_recall:.3f}",
+        f"{report.triggered_decoys}/{report.total_decoys}",
+    )
+    for name, summary in sorted(report.by_density.items()):
+        table.add_row(
+            f"density {name}",
+            str(summary["tiles"]),
+            f"{summary['found']}/{summary['positives']}",
+            f"{float(summary['recall']):.3f}",
+            f"{summary['triggered_decoys']}/{summary['decoys']}",
+        )
+    for stratum, summary in by_stratum.items():
+        table.add_row(
+            f"stratum {stratum}",
+            str(summary["tiles"]),
+            f"{summary['found_positives']}/{summary['total_positives']}",
+            f"{summary['positive_recall']:.3f}",
+            f"{summary['triggered_decoys']}/{summary['total_decoys']}",
+        )
+    console.print(table)
+
+
+def _load_npy_array(path: Path, *, context: str) -> np.ndarray:
+    if not path.is_file():
+        msg = f"{context} file not found: {path}"
+        raise typer.BadParameter(msg)
+    return np.asarray(np.load(path, allow_pickle=False))
+
+
+def _require_terrain_stack(array: np.ndarray, *, context: str) -> NDArray[np.float32]:
+    stack = np.asarray(array, dtype=np.float32)
+    if stack.ndim != 3 or stack.shape[0] != len(METRIC_BAND_NAMES):
+        msg = f"{context} must be an ({len(METRIC_BAND_NAMES)}, H, W) stack, got {stack.shape}"
+        raise ValueError(msg)
+    if not np.isfinite(stack).all():
+        msg = f"{context} must contain only finite values"
+        raise ValueError(msg)
+    return stack
+
+
+def _stack_batches(stacks: Sequence[NDArray[np.float32]], batch_size: int) -> list[torch.Tensor]:
+    batches: list[torch.Tensor] = []
+    for start in range(0, len(stacks), batch_size):
+        chunk = stacks[start : start + batch_size]
+        array = np.asarray(np.stack(chunk, axis=0), dtype=np.float32)
+        batches.append(torch.from_numpy(array))
+    return batches
+
+
+def _synthetic_ssl_stacks(
+    count: int,
+    *,
+    size: int,
+    resolution_m: float,
+    seed: int,
+) -> list[NDArray[np.float32]]:
+    stacks: list[NDArray[np.float32]] = []
+    for index in range(count):
+        dem = generate_synthetic_hill_dem(
+            size=size,
+            resolution_m=resolution_m,
+            seed=seed + index,
+        )
+        stacks.append(derive_fixed_metric_stack(dem, resolution_m))
+    return stacks
+
+
+def _class_index_for_feature(kind: FeatureKind) -> int:
+    mapping: dict[FeatureKind, str] = {
+        FeatureKind.STONE_RING: "enclosure",
+        FeatureKind.RECTANGULAR_COMPOUND: "compound",
+        FeatureKind.MOUND: "mound",
+        FeatureKind.LINEAR_CANAL: "linear_earthwork",
+    }
+    return CLASS_NAMES.index(mapping[kind])
+
+
+def _synthetic_training_sample(
+    index: int,
+    *,
+    size: int,
+    resolution_m: float,
+    seed: int,
+    positive: bool,
+    site_id: str,
+) -> SiteTileSample:
+    base_dem = generate_synthetic_hill_dem(
+        size=size,
+        resolution_m=resolution_m,
+        seed=seed + index,
+    )
+    if positive:
+        tile = inject_planted_features(
+            base_dem,
+            tile_id=f"synthetic_{index:03d}",
+            resolution_m=resolution_m,
+            density_stratum=">=5",
+            seed=seed + index,
+        )
+        stack = derive_fixed_metric_stack(
+            tile.dem_observed,
+            resolution_m,
+            support_pts_m2=tile.support_pts_m2,
+        )
+        fg_mask = np.zeros((size, size), dtype=np.float32)
+        class_mask = np.zeros((size, size), dtype=np.int64)
+        for feature in tile.features:
+            if not feature.is_positive:
+                continue
+            bbox = _feature_bbox(feature, resolution_m, (size, size))
+            x_min = max(0, math.floor(bbox[0]))
+            y_min = max(0, math.floor(bbox[1]))
+            x_max = min(size, math.ceil(bbox[2]))
+            y_max = min(size, math.ceil(bbox[3]))
+            if x_max <= x_min or y_max <= y_min:
+                continue
+            fg_mask[y_min:y_max, x_min:x_max] = 1.0
+            class_mask[y_min:y_max, x_min:x_max] = _class_index_for_feature(feature.kind)
+        dem = np.asarray(tile.dem_true, dtype=np.float64)
+    else:
+        stack = derive_fixed_metric_stack(base_dem, resolution_m)
+        fg_mask = np.zeros((size, size), dtype=np.float32)
+        class_mask = np.zeros((size, size), dtype=np.int64)
+        dem = np.asarray(base_dem, dtype=np.float64)
+    finite_dem = _fill_nonfinite(dem)
+    cfg = FixedMetricConfig()
+    slope_deg = float(np.mean(np.asarray(stack[6], dtype=np.float64) * cfg.slope_max_deg))
+    curvature = np.gradient(np.gradient(finite_dem, resolution_m, axis=0), resolution_m, axis=0)
+    return SiteTileSample(
+        sample_id=f"synthetic_{index:03d}",
+        site_id=site_id,
+        terrain=np.asarray(stack, dtype=np.float32),
+        fg_mask=fg_mask,
+        class_mask=class_mask,
+        mean_slope_deg=slope_deg,
+        mean_elevation_m=float(np.mean(finite_dem)),
+        curvature_std=float(np.std(curvature)),
+        is_positive=positive,
+        aerial=None,
+    )
+
+
+def _synthetic_train_fixture(
+    *,
+    size: int,
+    resolution_m: float,
+    seed: int,
+) -> tuple[list[SiteTileSample], list[SiteTileSample]]:
+    train_samples = [
+        _synthetic_training_sample(
+            0,
+            size=size,
+            resolution_m=resolution_m,
+            seed=seed,
+            positive=True,
+            site_id="train_site_a",
+        ),
+        _synthetic_training_sample(
+            1,
+            size=size,
+            resolution_m=resolution_m,
+            seed=seed,
+            positive=True,
+            site_id="train_site_b",
+        ),
+        _synthetic_training_sample(
+            2,
+            size=size,
+            resolution_m=resolution_m,
+            seed=seed,
+            positive=False,
+            site_id="train_site_c",
+        ),
+        _synthetic_training_sample(
+            3,
+            size=size,
+            resolution_m=resolution_m,
+            seed=seed,
+            positive=False,
+            site_id="train_site_d",
+        ),
+    ]
+    val_samples = [
+        _synthetic_training_sample(
+            10,
+            size=size,
+            resolution_m=resolution_m,
+            seed=seed,
+            positive=True,
+            site_id="val_site_a",
+        ),
+        _synthetic_training_sample(
+            11,
+            size=size,
+            resolution_m=resolution_m,
+            seed=seed,
+            positive=False,
+            site_id="val_site_b",
+        ),
+    ]
+    return train_samples, val_samples
+
+
+def _apply_topography_sampler(
+    samples: Sequence[SiteTileSample],
+    *,
+    seed: int,
+) -> list[SiteTileSample]:
+    positives = [sample for sample in samples if sample.is_positive]
+    negatives = [sample for sample in samples if not sample.is_positive]
+    if not positives or not negatives:
+        return list(samples)
+    sampler = TopographyMatchedSampler(positives, negatives, n_bins=4, seed=seed)
+    drawn = sampler.draw_negatives(max(len(positives), len(negatives)))
+    combined: list[SiteTileSample] = []
+    seen: set[str] = set()
+    for sample in [*positives, *drawn]:
+        if sample.sample_id in seen:
+            continue
+        seen.add(sample.sample_id)
+        combined.append(sample)
+    return combined
+
+
+def _as_mapping(value: object, *, context: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        msg = f"{context} must be a JSON object"
+        raise TypeError(msg)
+    return cast("dict[str, Any]", value)
+
+
+def _optional_str(mapping: Mapping[str, Any], key: str) -> str | None:
+    value = mapping.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        msg = f"{key!r} must be a non-empty string"
+        raise ValueError(msg)
+    return value
+
+
+def _require_str(mapping: Mapping[str, Any], key: str) -> str:
+    value = _optional_str(mapping, key)
+    if value is None:
+        msg = f"missing required string field {key!r}"
+        raise ValueError(msg)
+    return value
+
+
+def _optional_float(mapping: Mapping[str, Any], key: str, *, default: float) -> float:
+    value = mapping.get(key)
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        msg = f"{key!r} must be a finite number"
+        raise TypeError(msg)
+    number = float(value)
+    if not math.isfinite(number):
+        msg = f"{key!r} must be a finite number"
+        raise ValueError(msg)
+    return number
+
+
+def _optional_bool(mapping: Mapping[str, Any], key: str, *, default: bool) -> bool:
+    value = mapping.get(key)
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        msg = f"{key!r} must be a boolean"
+        raise TypeError(msg)
+    return value
+
+
+def _optional_path(mapping: Mapping[str, Any], key: str, *, base: Path) -> Path | None:
+    raw = _optional_str(mapping, key)
+    if raw is None:
+        return None
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        candidate = base / candidate
+    return candidate
+
+
+def _parse_vec2(value: object, *, name: str) -> tuple[float, float]:
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        msg = f"{name} must be a list of two numbers"
+        raise ValueError(msg)
+    items = cast("list[object] | tuple[object, ...]", value)
+    first, second = items[0], items[1]
+    if (
+        isinstance(first, bool)
+        or isinstance(second, bool)
+        or not isinstance(first, (int, float))
+        or not isinstance(second, (int, float))
+    ):
+        msg = f"{name} must contain numbers"
+        raise TypeError(msg)
+    return (float(first), float(second))
+
+
+def _parse_vec4(value: object, *, name: str) -> BoxPx:
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        msg = f"{name} must be a list of four numbers"
+        raise ValueError(msg)
+    items = cast("list[object] | tuple[object, ...]", value)
+    numbers: list[float] = []
+    for item in items:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            msg = f"{name} must contain numbers"
+            raise TypeError(msg)
+        numbers.append(float(item))
+    return (numbers[0], numbers[1], numbers[2], numbers[3])
+
+
+def _load_manifest_sample(entry: object, *, base: Path, index: int) -> SiteTileSample:
+    mapping = _as_mapping(entry, context=f"manifest sample {index}")
+    sample_id = _optional_str(mapping, "sample_id") or f"sample_{index:03d}"
+    site_id = _optional_str(mapping, "site_id") or f"site_{index:03d}"
+    terrain_path = _optional_path(mapping, "terrain", base=base)
+    if terrain_path is None:
+        msg = f"manifest sample {sample_id!r} requires a 'terrain' .npy path"
+        raise ValueError(msg)
+    terrain = _require_terrain_stack(
+        _load_npy_array(terrain_path, context="terrain"),
+        context=f"sample {sample_id!r} terrain",
+    )
+    height, width = int(terrain.shape[-2]), int(terrain.shape[-1])
+    fg_path = _optional_path(mapping, "fg_mask", base=base)
+    if fg_path is None:
+        fg_mask: NDArray[np.float32] = np.zeros((height, width), dtype=np.float32)
+    else:
+        fg_raw = np.asarray(_load_npy_array(fg_path, context="fg_mask"), dtype=np.float32)
+        if fg_raw.shape not in {(height, width), (1, height, width)}:
+            msg = (
+                f"sample {sample_id!r} fg_mask shape {fg_raw.shape} does not match "
+                f"terrain {(height, width)}"
+            )
+            raise ValueError(msg)
+        fg_mask = fg_raw
+    class_path = _optional_path(mapping, "class_mask", base=base)
+    if class_path is None:
+        class_mask: NDArray[np.int64] = np.zeros((height, width), dtype=np.int64)
+    else:
+        class_raw = np.asarray(_load_npy_array(class_path, context="class_mask"), dtype=np.int64)
+        if class_raw.shape not in {(height, width), (1, height, width)}:
+            msg = (
+                f"sample {sample_id!r} class_mask shape {class_raw.shape} does not match "
+                f"terrain {(height, width)}"
+            )
+            raise ValueError(msg)
+        class_mask = class_raw
+    aerial_path = _optional_path(mapping, "aerial", base=base)
+    aerial: NDArray[np.float32] | None = None
+    if aerial_path is not None:
+        aerial_raw = np.asarray(_load_npy_array(aerial_path, context="aerial"), dtype=np.float32)
+        if aerial_raw.ndim != 3 or aerial_raw.shape[-2:] != (height, width):
+            msg = (
+                f"sample {sample_id!r} aerial shape {aerial_raw.shape} does not match "
+                f"terrain {(height, width)}"
+            )
+            raise ValueError(msg)
+        aerial = aerial_raw
+    return SiteTileSample(
+        sample_id=sample_id,
+        site_id=site_id,
+        terrain=terrain,
+        fg_mask=fg_mask,
+        class_mask=class_mask,
+        mean_slope_deg=_optional_float(mapping, "mean_slope_deg", default=0.0),
+        mean_elevation_m=_optional_float(mapping, "mean_elevation_m", default=0.0),
+        curvature_std=_optional_float(mapping, "curvature_std", default=0.0),
+        is_positive=_optional_bool(mapping, "is_positive", default=False),
+        aerial=aerial,
+    )
+
+
+def _load_train_manifest(path: Path) -> tuple[list[SiteTileSample], list[SiteTileSample]]:
+    if not path.is_file():
+        msg = f"manifest not found: {path}"
+        raise typer.BadParameter(msg)
+    payload = read_json(path)
+    base = path.parent
+    train_entries: list[object] = []
+    val_entries: list[object] = []
+    if isinstance(payload, list):
+        for entry in payload:
+            mapping = _as_mapping(entry, context="manifest entry")
+            split = _require_str(mapping, "split")
+            if split == "train":
+                train_entries.append(mapping)
+            elif split == "val":
+                val_entries.append(mapping)
+            else:
+                msg = f"unsupported split {split!r}; expected 'train' or 'val'"
+                raise ValueError(msg)
+    elif isinstance(payload, dict):
+        mapping = cast("dict[str, Any]", payload)
+        raw_train = mapping.get("train")
+        raw_val = mapping.get("val")
+        if not isinstance(raw_train, list) or not isinstance(raw_val, list):
+            msg = "manifest object must contain 'train' and 'val' lists"
+            raise TypeError(msg)
+        train_entries = list(cast("list[object]", raw_train))
+        val_entries = list(cast("list[object]", raw_val))
+    else:
+        msg = "manifest must be a JSON object or list"
+        raise TypeError(msg)
+    train_samples = [
+        _load_manifest_sample(entry, base=base, index=index)
+        for index, entry in enumerate(train_entries)
+    ]
+    val_samples = [
+        _load_manifest_sample(entry, base=base, index=index)
+        for index, entry in enumerate(val_entries)
+    ]
+    return train_samples, val_samples
+
+
+def _cross_section_view(report: CrossSectionReport) -> _CrossSectionView:
+    return _CrossSectionView(
+        distances_m=np.asarray(report.distances_m, dtype=np.float64),
+        spokes_detrended_m=np.asarray(report.spokes_detrended_m, dtype=np.float64),
+        max_delta_z_m=float(report.max_delta_z_m),
+        closure_ratio=float(report.closure_ratio),
+    )
+
+
+def _render_candidate_plate(
+    *,
+    candidate_id: str,
+    dem: np.ndarray,
+    stack: NDArray[np.float32],
+    support_pts_m2: np.ndarray | None,
+    resolution_m: float,
+    center_yx: tuple[float, float],
+    radius_m: float,
+    candidate_bbox_yx: BoxPx | None,
+    plate_path: Path,
+) -> CrossSectionReport:
+    filled = _fill_nonfinite(dem)
+    report = measure_candidate_sections(filled, center_yx, radius_m, resolution_m)
+    pos, neg, _ = topographic_openness_and_svf(filled, resolution_m)
+    cfg = FixedMetricConfig()
+    slope_deg = np.asarray(stack[6], dtype=np.float64) * cfg.slope_max_deg
+    red_relief = render_chiba_red_relief(pos, neg, slope_deg, slope_max_deg=cfg.slope_max_deg)
+    hillshade = render_multi_hillshade(filled, resolution_m)
+    view = _cross_section_view(report)
+    render_six_panel_plate(
+        filled,
+        {"lrm": np.asarray(stack[1], dtype=np.float64)},
+        view,
+        support_pts_m2=support_pts_m2,
+        red_relief=red_relief,
+        hillshade=hillshade,
+        resolution_m=resolution_m,
+        title=candidate_id,
+        candidate_bbox_yx=candidate_bbox_yx,
+        out_path=plate_path,
+    )
+    return report
+
+
+def _synthetic_verdict(candidate_id: str) -> CriticVerdict:
+    scores: dict[str, float] = dict.fromkeys(HYPOTHESIS_NAMES, 0.05)
+    scores["archaeological_earthwork"] = 0.82
+    scores["natural_geology"] = 0.08
+    return CriticVerdict.model_validate(
+        {
+            "scores": scores,
+            "winning_hypothesis": "archaeological_earthwork",
+            "calibrated_arch_prob": 0.74,
+            "evidence_observations": [
+                f"{candidate_id}: closed circular LRM anomaly with coherent radial rim"
+            ],
+            "falsifying_check": "field survey reports no wall or compaction anomaly",
+            "backend": "synthetic",
+        }
+    )
+
+
+def _safe_name(value: str) -> str:
+    return "".join(
+        character if character.isalnum() or character in "-_." else "_" for character in value
+    )
+
+
+def _synthetic_sft_records(
+    destination: Path,
+    *,
+    size: int,
+    resolution_m: float,
+    seed: int,
+) -> list[dict[str, object]]:
+    base_dem = generate_synthetic_hill_dem(
+        size=size,
+        resolution_m=resolution_m,
+        seed=seed,
+    )
+    tile = inject_planted_features(
+        base_dem,
+        tile_id="sft_synthetic",
+        resolution_m=resolution_m,
+        density_stratum=">=5",
+        seed=seed,
+    )
+    height, width = int(tile.dem_true.shape[0]), int(tile.dem_true.shape[1])
+    positives = [feature for feature in tile.features if feature.is_positive]
+    if positives:
+        feature = positives[0]
+        center_yx = (float(feature.center_yx[0]), float(feature.center_yx[1]))
+        radius_m = max(float(feature.half_extent_m), 2.0 * resolution_m)
+        bbox_xy = _feature_bbox(feature, resolution_m, (height, width))
+        candidate_bbox_yx: BoxPx | None = (bbox_xy[1], bbox_xy[0], bbox_xy[3], bbox_xy[2])
+    else:
+        center_yx = (height / 2.0, width / 2.0)
+        radius_m = max(0.1 * min(height, width) * resolution_m, 2.0 * resolution_m)
+        candidate_bbox_yx = None
+    dem = np.asarray(tile.dem_true, dtype=np.float64)
+    stack = derive_fixed_metric_stack(dem, resolution_m, support_pts_m2=tile.support_pts_m2)
+    plate_path = destination / "plates" / "synthetic_plate.png"
+    _render_candidate_plate(
+        candidate_id="synthetic_plate",
+        dem=dem,
+        stack=stack,
+        support_pts_m2=np.asarray(tile.support_pts_m2, dtype=np.float64),
+        resolution_m=resolution_m,
+        center_yx=center_yx,
+        radius_m=radius_m,
+        candidate_bbox_yx=candidate_bbox_yx,
+        plate_path=plate_path,
+    )
+    verdict = _synthetic_verdict("synthetic_plate")
+    return [
+        {
+            "images": [str(plate_path)],
+            "verdict": verdict,
+            "context": "Synthetic planted tile offline smoke candidate",
+        }
+    ]
+
+
+def _resolve_image_paths(mapping: Mapping[str, Any], *, base: Path) -> list[str]:
+    for key in ("images", "plate_paths", "plate_path", "image_paths", "image"):
+        value = mapping.get(key)
+        if value is None:
+            continue
+        raw_items: list[object]
+        if isinstance(value, (str, Path)):
+            raw_items = [value]
+        elif isinstance(value, (list, tuple)):
+            raw_items = list(cast("list[object] | tuple[object, ...]", value))
+        else:
+            msg = f"{key!r} must be a path or list of paths"
+            raise TypeError(msg)
+        paths: list[str] = []
+        for item in raw_items:
+            if not isinstance(item, (str, Path)):
+                msg = f"{key!r} entries must be paths"
+                raise TypeError(msg)
+            candidate = Path(item)
+            if not candidate.is_absolute() and (base / candidate).is_file():
+                candidate = base / candidate
+            paths.append(str(candidate))
+        if paths:
+            return paths
+    msg = "manifest candidate must provide 'images' or 'dem'"
+    raise ValueError(msg)
+
+
+def _load_sft_dem(
+    mapping: Mapping[str, Any],
+    *,
+    base: Path,
+) -> tuple[NDArray[np.float64], float | None]:
+    raw_path = _optional_path(mapping, "dem", base=base)
+    if raw_path is None:
+        msg = "manifest candidate requires a 'dem' path when images are absent"
+        raise ValueError(msg)
+    if raw_path.suffix.lower() == ".npy":
+        array = np.asarray(_load_npy_array(raw_path, context="dem"), dtype=np.float64)
+        if array.ndim != 2 or array.size == 0:
+            msg = f"dem must be a non-empty 2-D array, got shape {array.shape}"
+            raise ValueError(msg)
+        return array, None
+    dem, resolution = _load_geotiff_dem(raw_path)
+    return dem, resolution
+
+
+def _manifest_sft_record(
+    entry: object,
+    *,
+    index: int,
+    base: Path,
+    destination: Path,
+    default_resolution_m: float,
+) -> dict[str, object]:
+    mapping = _as_mapping(entry, context=f"SFT candidate {index}")
+    candidate_id = _optional_str(mapping, "candidate_id") or f"candidate_{index:03d}"
+    verdict_raw = mapping.get("verdict", mapping.get("critic_verdict"))
+    if verdict_raw is None:
+        msg = f"candidate {candidate_id!r} requires a 'verdict'"
+        raise ValueError(msg)
+    verdict = CriticVerdict.model_validate(verdict_raw)
+    context = _optional_str(mapping, "context") or ""
+    if "images" in mapping or "plate_paths" in mapping or "plate_path" in mapping:
+        images = _resolve_image_paths(mapping, base=base)
+    else:
+        dem, file_resolution = _load_sft_dem(mapping, base=base)
+        resolution = _optional_float(
+            mapping,
+            "resolution_m",
+            default=default_resolution_m,
+        )
+        if "resolution_m" not in mapping and file_resolution is not None and file_resolution > 0.0:
+            resolution = file_resolution
+        filled = _fill_nonfinite(dem)
+        stack_path = _optional_path(mapping, "stack", base=base)
+        if stack_path is not None:
+            stack = _require_terrain_stack(
+                _load_npy_array(stack_path, context="stack"),
+                context=f"candidate {candidate_id!r} stack",
+            )
+            if stack.shape[-2:] != filled.shape:
+                msg = (
+                    f"candidate {candidate_id!r} stack shape {stack.shape[-2:]} does not match "
+                    f"dem shape {filled.shape}"
+                )
+                raise ValueError(msg)
+        else:
+            stack = derive_fixed_metric_stack(filled, resolution)
+        support_path = _optional_path(mapping, "support_pts_m2", base=base)
+        support: NDArray[np.float64] | None = None
+        if support_path is not None:
+            support_raw = np.asarray(
+                _load_npy_array(support_path, context="support_pts_m2"),
+                dtype=np.float64,
+            )
+            if support_raw.shape != filled.shape:
+                msg = (
+                    f"candidate {candidate_id!r} support shape {support_raw.shape} does not match "
+                    f"dem shape {filled.shape}"
+                )
+                raise ValueError(msg)
+            support = support_raw
+        height, width = filled.shape
+        center_raw = mapping.get("center_yx")
+        center_yx = (
+            _parse_vec2(center_raw, name="center_yx")
+            if center_raw is not None
+            else (height / 2.0, width / 2.0)
+        )
+        default_radius = max(0.1 * min(height, width) * resolution, 2.0 * resolution)
+        radius_m = _optional_float(mapping, "radius_m", default=default_radius)
+        bbox_raw = mapping.get("candidate_bbox_yx")
+        candidate_bbox_yx = (
+            _parse_vec4(bbox_raw, name="candidate_bbox_yx") if bbox_raw is not None else None
+        )
+        plate_path = destination / "plates" / f"{_safe_name(candidate_id)}.png"
+        _render_candidate_plate(
+            candidate_id=candidate_id,
+            dem=filled,
+            stack=stack,
+            support_pts_m2=support,
+            resolution_m=resolution,
+            center_yx=center_yx,
+            radius_m=radius_m,
+            candidate_bbox_yx=candidate_bbox_yx,
+            plate_path=plate_path,
+        )
+        images = [str(plate_path)]
+    record: dict[str, object] = {"images": images, "verdict": verdict}
+    if context:
+        record["context"] = context
+    return record
+
+
+def _sft_records_from_manifest(
+    manifest: Path,
+    *,
+    destination: Path,
+    default_resolution_m: float,
+) -> list[dict[str, object]]:
+    if not manifest.is_file():
+        msg = f"manifest not found: {manifest}"
+        raise typer.BadParameter(msg)
+    payload = read_json(manifest)
+    entries: list[object]
+    if isinstance(payload, list):
+        entries = list(cast("list[Any]", payload))
+    elif isinstance(payload, dict):
+        mapping = cast("dict[str, Any]", payload)
+        raw_entries = mapping.get("candidates", mapping.get("records"))
+        if not isinstance(raw_entries, list):
+            msg = "manifest object must contain a 'candidates' or 'records' list"
+            raise TypeError(msg)
+        entries = list(cast("list[object]", raw_entries))
+    else:
+        msg = "manifest must be a JSON object or list"
+        raise TypeError(msg)
+    return [
+        _manifest_sft_record(
+            entry,
+            index=index,
+            base=manifest.parent,
+            destination=destination,
+            default_resolution_m=default_resolution_m,
+        )
+        for index, entry in enumerate(entries)
+    ]
+
+
+def _geojson_feature_entry(feature: object, *, source: Path) -> dict[str, Any]:
+    feature_map = _as_mapping(feature, context=f"{source.name} feature")
+    props_raw = feature_map.get("properties")
+    entry: dict[str, Any] = (
+        dict(_as_mapping(props_raw, context=f"{source.name} feature properties"))
+        if props_raw is not None
+        else {}
+    )
+    geometry_raw = feature_map.get("geometry")
+    if geometry_raw is None:
+        return entry
+    geometry = _as_mapping(geometry_raw, context=f"{source.name} feature geometry")
+    if geometry.get("type") != "Point":
+        msg = f"{source.name} only Point geometries are supported"
+        raise ValueError(msg)
+    coordinates = geometry.get("coordinates")
+    if not isinstance(coordinates, (list, tuple)) or len(coordinates) < 2:
+        msg = f"{source.name} Point geometry requires [lon, lat] coordinates"
+        raise ValueError(msg)
+    coord_items = cast("list[object] | tuple[object, ...]", coordinates)
+    lon, lat = coord_items[0], coord_items[1]
+    if (
+        isinstance(lon, bool)
+        or isinstance(lat, bool)
+        or not isinstance(lon, (int, float))
+        or not isinstance(lat, (int, float))
+    ):
+        msg = f"{source.name} Point coordinates must be numbers"
+        raise TypeError(msg)
+    entry.setdefault("lon", float(lon))
+    entry.setdefault("lat", float(lat))
+    return entry
+
+
+def _iter_eval_entries(payload: object, *, source: Path) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return [
+            _as_mapping(item, context=f"{source.name} entry")
+            for item in cast("list[object]", payload)
+        ]
+    if not isinstance(payload, dict):
+        msg = f"evaluation input {source} must be a JSON object or list"
+        raise TypeError(msg)
+    mapping = cast("dict[str, Any]", payload)
+    features = mapping.get("features")
+    if mapping.get("type") == "FeatureCollection" or isinstance(features, list):
+        if not isinstance(features, list):
+            msg = f"{source.name} FeatureCollection requires a 'features' list"
+            raise TypeError(msg)
+        return [
+            _geojson_feature_entry(feature, source=source)
+            for feature in cast("list[object]", features)
+        ]
+    for key in ("items", "records", "detections", "references"):
+        value = mapping.get(key)
+        if isinstance(value, list):
+            return [
+                _as_mapping(item, context=f"{source.name} {key} entry")
+                for item in cast("list[object]", value)
+            ]
+    return [mapping]
+
+
+def _build_eval_records(payload: object, *, source: Path, kind: str) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for index, entry in enumerate(_iter_eval_entries(payload, source=source)):
+        record = dict(entry)
+        record.setdefault("item_id", f"{kind}_{index:03d}")
+        record.setdefault("site_id", "site")
+        if "lat" not in record or "lon" not in record:
+            msg = f"{source.name} {kind} entry {record['item_id']!r} requires lat and lon"
+            raise ValueError(msg)
+        if kind == "detection":
+            record.setdefault("score", 1.0)
+        else:
+            record.setdefault("radius_m", 10.0)
+        records.append(record)
+    return records
+
+
+@app.command("info")
+def info() -> None:
+    """Report runtime, device, PDAL, region, preserved labels, and optional VLM availability."""
+    device = resolve_device("auto")
+    pdal = find_pdal_binary()
+    region = load_region_config("us_southwest")
+    labels_path = _preserved_labels_path()
+    if labels_path is None:
+        label_summary = "not found"
+    else:
+        labels = load_preserved_southwest_labels(labels_path)
+        label_summary = f"{len(labels)} labels ({labels_path})"
+    mlx_vlm = "available" if importlib.util.find_spec("mlx_vlm") is not None else "unavailable"
+    mlx_tune = "available" if importlib.util.find_spec("mlx_tune") is not None else "unavailable"
+    table = Table(title="Earthmark v2 environment", show_header=False)
+    table.add_column("Item", style="bold")
+    table.add_column("Value")
+    region_summary = (
+        f"{region.region} | {region.name} | AOIs={len(region.aois)} | "
+        f"CRS={region.metric_crs} | resolution={region.resolution_m} m"
+    )
+    rows = (
+        ("Python", f"{platform.python_version()} ({sys.executable})"),
+        ("PyTorch", str(torch.__version__)),
+        ("Device", str(device)),
+        ("PDAL", pdal if pdal is not None else "not found"),
+        ("Region", region_summary),
+        ("Preserved labels", label_summary),
+        ("mlx_vlm", mlx_vlm),
+        ("mlx_tune", mlx_tune),
+    )
+    for item, value in rows:
+        table.add_row(item, value)
+    console.print(table)
+
+
+@app.command("terrain")
+def terrain_command(
+    *,
+    dem: Annotated[Path | None, typer.Option("--dem", help="Input GeoTIFF DEM path.")] = None,
+    synthetic: Annotated[
+        bool,
+        typer.Option("--synthetic", help="Generate a synthetic offline DEM tile."),
+    ] = False,
+    size: Annotated[int, typer.Option("--size", help="Synthetic tile size in pixels.")] = 512,
+    resolution_m: Annotated[
+        float | None,
+        typer.Option("--resolution-m", help="Pixel size in metres."),
+    ] = None,
+    seed: Annotated[int, typer.Option("--seed", help="Synthetic DEM seed.")] = 42,
+    radius_m: Annotated[
+        float,
+        typer.Option("--radius-m", help="Cross-section radius in metres."),
+    ] = 25.0,
+    out: Annotated[Path | None, typer.Option("--out", help="Output directory.")] = None,
+) -> None:
+    """Derive the fixed-metric relief stack, renders, and radial cross-section."""
+    if (dem is None) == (not synthetic):
+        msg = "provide exactly one of --dem or --synthetic"
+        raise typer.BadParameter(msg)
+    file_resolution: float | None = None
+    if dem is not None:
+        dem_array, file_resolution = _load_geotiff_dem(dem)
+        source = str(dem)
+    else:
+        fallback_resolution = 0.5 if resolution_m is None else resolution_m
+        dem_array = np.asarray(
+            generate_synthetic_hill_dem(
+                size=size,
+                resolution_m=fallback_resolution,
+                seed=seed,
+            ),
+            dtype=np.float64,
+        )
+        source = f"synthetic({size}x{size})"
+    if resolution_m is not None:
+        resolved_resolution = resolution_m
+    elif file_resolution is not None and file_resolution > 0.0:
+        resolved_resolution = file_resolution
+    else:
+        resolved_resolution = 0.5
+    if not math.isfinite(resolved_resolution) or resolved_resolution <= 0.0:
+        msg = f"resolution_m must be positive and finite, got {resolved_resolution}"
+        raise typer.BadParameter(msg)
+    stack = derive_fixed_metric_stack(dem_array, resolved_resolution)
+    pos_deg, neg_deg, _ = topographic_openness_and_svf(dem_array, resolved_resolution)
+    cfg = FixedMetricConfig()
+    slope_deg = np.asarray(stack[6], dtype=np.float64) * cfg.slope_max_deg
+    chiba = render_chiba_red_relief(
+        pos_deg,
+        neg_deg,
+        slope_deg,
+        slope_max_deg=cfg.slope_max_deg,
+    )
+    hillshade = render_multi_hillshade(dem_array, resolved_resolution)
+    height, width = dem_array.shape
+    cross_section = measure_candidate_sections(
+        dem_array,
+        (height / 2.0, width / 2.0),
+        radius_m,
+        resolved_resolution,
+    )
+    destination = out if out is not None else Path("runs_v2/terrain")
+    destination.mkdir(parents=True, exist_ok=True)
+    np.save(destination / "terrain_stack.npy", stack)
+    _write_rgb_png(destination / "chiba_red_relief.png", chiba)
+    _write_rgb_png(destination / "multi_hillshade.png", hillshade)
+    cross_summary = cross_section.summary_dict()
+    write_json(destination / "cross_section.json", cross_summary)
+    summary: dict[str, object] = {
+        "source": source,
+        "shape": [int(height), int(width)],
+        "resolution_m": resolved_resolution,
+        "band_names": list(METRIC_BAND_NAMES),
+        "radius_m": radius_m,
+        "cross_section": cross_summary,
+    }
+    write_json(destination / "terrain_summary.json", summary)
+    table = Table(title="Terrain relief outputs", show_header=False)
+    table.add_column("Item", style="bold")
+    table.add_column("Value")
+    table.add_row("Source", source)
+    table.add_row("Shape", f"{height}x{width}")
+    table.add_row("Resolution", f"{resolved_resolution} m")
+    table.add_row("Bands", ", ".join(METRIC_BAND_NAMES))
+    table.add_row("Output", str(destination))
+    table.add_row("max |dz|", f"{cross_section.max_delta_z_m:.3f} m")
+    console.print(table)
+
+
+@app.command("planted-bench")
+def planted_bench_command(
+    *,
+    tiles: Annotated[int, typer.Option("--tiles", help="Number of planted tiles.")] = 6,
+    size: Annotated[int, typer.Option("--size", help="Tile size in pixels.")] = 512,
+    resolution_m: Annotated[
+        float,
+        typer.Option("--resolution-m", help="Pixel size in metres."),
+    ] = 0.5,
+    seed: Annotated[int, typer.Option("--seed", help="Base random seed.")] = 42,
+    out: Annotated[Path | None, typer.Option("--out", help="Optional report directory.")] = None,
+) -> None:
+    """Run the planted calibration benchmark with fixed-metric relief and vetoes."""
+    if tiles <= 0:
+        msg = f"--tiles must be positive, got {tiles}"
+        raise typer.BadParameter(msg)
+    if not math.isfinite(resolution_m) or resolution_m <= 0.0:
+        msg = f"--resolution-m must be positive and finite, got {resolution_m}"
+        raise typer.BadParameter(msg)
+    adapted = _generate_planted_tiles(
+        tiles,
+        size=size,
+        resolution_m=resolution_m,
+        seed=seed,
+    )
+    report = run_planted_calibration(
+        adapted,
+        relief_fn=_planted_relief_fn,
+        veto_fn=_planted_veto_fn,
+    )
+    by_stratum: dict[str, dict[str, int | float]] = {}
+    for stratum_name, _, _ in DENSITY_STRATA:
+        subset = [tile for tile in adapted if tile.density_stratum == stratum_name]
+        if not subset:
+            continue
+        stratum_report = run_planted_calibration(
+            subset,
+            relief_fn=_planted_relief_fn,
+            veto_fn=_planted_veto_fn,
+        )
+        by_stratum[stratum_name] = _stratum_summary(stratum_report)
+    _print_report_table(report, by_stratum)
+    if out is not None:
+        payload = report.as_dict()
+        payload["settings"] = {
+            "tiles": tiles,
+            "size": size,
+            "resolution_m": resolution_m,
+            "seed": seed,
+        }
+        payload["by_stratum"] = by_stratum
+        write_json(out / "report.json", payload)
+        console.print(f"Wrote {out / 'report.json'}")
+
+
+def _ssl_stacks(
+    *,
+    data_dir: Path | None,
+    synthetic_tiles: int,
+    size: int,
+    resolution_m: float,
+    seed: int,
+) -> list[NDArray[np.float32]]:
+    if data_dir is None:
+        return _synthetic_ssl_stacks(
+            synthetic_tiles,
+            size=size,
+            resolution_m=resolution_m,
+            seed=seed,
+        )
+    if not data_dir.is_dir():
+        msg = f"data directory not found: {data_dir}"
+        raise typer.BadParameter(msg)
+    paths = sorted(data_dir.glob("*.npy"))
+    if not paths:
+        msg = f"no .npy terrain stacks found in {data_dir}"
+        raise typer.BadParameter(msg)
+    stacks: list[NDArray[np.float32]] = []
+    reference_shape: tuple[int, ...] | None = None
+    for path in paths:
+        stack = _require_terrain_stack(
+            _load_npy_array(path, context="terrain stack"),
+            context=str(path),
+        )
+        if reference_shape is None:
+            reference_shape = tuple(int(dimension) for dimension in stack.shape)
+        elif stack.shape != reference_shape:
+            msg = f"stack {path} shape {stack.shape} does not match {reference_shape}"
+            raise ValueError(msg)
+        stacks.append(stack)
+    return stacks
+
+
+@app.command("pretrain-ssl")
+def pretrain_ssl_command(
+    *,
+    data_dir: Annotated[
+        Path | None,
+        typer.Option("--data-dir", help="Directory of 8-band .npy terrain stacks."),
+    ] = None,
+    synthetic_tiles: Annotated[
+        int,
+        typer.Option("--synthetic-tiles", help="Generate N synthetic terrain tiles offline."),
+    ] = 0,
+    size: Annotated[int, typer.Option("--size", help="Synthetic tile size in pixels.")] = 128,
+    resolution_m: Annotated[
+        float,
+        typer.Option("--resolution-m", help="Pixel size in metres."),
+    ] = 0.5,
+    epochs: Annotated[int, typer.Option("--epochs", help="Training epochs.")] = 1,
+    batch_size: Annotated[int, typer.Option("--batch-size", help="Batch size.")] = 2,
+    backbone: Annotated[
+        str,
+        typer.Option("--backbone", help="Timm backbone name."),
+    ] = "resnet18",
+    embedding_dim: Annotated[
+        int,
+        typer.Option("--embedding-dim", help="DINO embedding dimension."),
+    ] = 16,
+    hidden_dim: Annotated[
+        int,
+        typer.Option("--hidden-dim", help="DINO head hidden dimension."),
+    ] = 32,
+    lr: Annotated[float, typer.Option("--lr", help="Learning rate.")] = 1e-3,
+    seed: Annotated[int, typer.Option("--seed", help="Random seed.")] = 42,
+    device: Annotated[str, typer.Option("--device", help="Device preference.")] = "auto",
+    out: Annotated[Path | None, typer.Option("--out", help="Output directory.")] = None,
+) -> None:
+    """Run local DINO-CV self-distillation over .npy terrain stacks or synthetic tiles."""
+    if data_dir is None and synthetic_tiles <= 0:
+        msg = "provide either --data-dir or a positive --synthetic-tiles count"
+        raise typer.BadParameter(msg)
+    if data_dir is not None and synthetic_tiles > 0:
+        msg = "provide only one of --data-dir or --synthetic-tiles"
+        raise typer.BadParameter(msg)
+    if epochs <= 0 or batch_size <= 0:
+        msg = "--epochs and --batch-size must be positive"
+        raise typer.BadParameter(msg)
+    if not math.isfinite(resolution_m) or resolution_m <= 0.0:
+        msg = f"--resolution-m must be positive and finite, got {resolution_m}"
+        raise typer.BadParameter(msg)
+    stacks = _ssl_stacks(
+        data_dir=data_dir,
+        synthetic_tiles=synthetic_tiles,
+        size=size,
+        resolution_m=resolution_m,
+        seed=seed,
+    )
+    batches = _stack_batches(stacks, batch_size)
+    torch.manual_seed(seed)
+    model = DinoCVModel(
+        backbone_name=backbone,
+        in_channels=len(METRIC_BAND_NAMES),
+        pretrained=False,
+        embedding_dim=embedding_dim,
+        hidden_dim=hidden_dim,
+    )
+    trainer = DinoCVTrainer(model, lr=lr, device=device)
+    losses = [float(trainer.train_epoch(batches)) for _ in range(epochs)]
+    destination = out if out is not None else Path("runs_v2/pretrain_ssl")
+    destination.mkdir(parents=True, exist_ok=True)
+    checkpoint = trainer.model.save_encoder(destination / "encoder.pt")
+    metrics: dict[str, object] = {
+        "backbone": backbone,
+        "device": str(trainer.device),
+        "epochs": epochs,
+        "tiles": len(stacks),
+        "batch_size": batch_size,
+        "losses": losses,
+        "final_loss": losses[-1],
+    }
+    write_json(destination / "metrics.json", metrics)
+    table = Table(title="DINO-CV pretraining", show_header=False)
+    table.add_column("Item", style="bold")
+    table.add_column("Value")
+    table.add_row("Tiles", str(len(stacks)))
+    table.add_row("Epochs", str(epochs))
+    table.add_row("Device", str(trainer.device))
+    table.add_row("Final loss", f"{losses[-1]:.4f}")
+    table.add_row("Checkpoint", str(checkpoint))
+    console.print(table)
+
+
+@app.command("train")
+def train_command(
+    *,
+    manifest: Annotated[
+        Path | None,
+        typer.Option("--manifest", help="Dataset manifest JSON path."),
+    ] = None,
+    synthetic: Annotated[
+        bool,
+        typer.Option("--synthetic", help="Run the offline synthetic smoke fixture."),
+    ] = False,
+    size: Annotated[int, typer.Option("--size", help="Synthetic tile size in pixels.")] = 64,
+    resolution_m: Annotated[
+        float,
+        typer.Option("--resolution-m", help="Pixel size in metres."),
+    ] = 0.5,
+    epochs: Annotated[int, typer.Option("--epochs", help="Training epochs.")] = 1,
+    batch_size: Annotated[int, typer.Option("--batch-size", help="Batch size.")] = 2,
+    backbone: Annotated[str, typer.Option("--backbone", help="Timm backbone name.")] = "resnet18",
+    hidden_dim: Annotated[int, typer.Option("--hidden-dim", help="FPN hidden dimension.")] = 16,
+    lr: Annotated[float, typer.Option("--lr", help="Learning rate.")] = 1e-3,
+    seed: Annotated[int, typer.Option("--seed", help="Random seed.")] = 42,
+    device: Annotated[str, typer.Option("--device", help="Device preference.")] = "auto",
+    out: Annotated[Path | None, typer.Option("--out", help="Output directory.")] = None,
+) -> None:
+    """Train the dual-stream proposer with site-disjoint splits and topography matching."""
+    if (manifest is None) == (not synthetic):
+        msg = "provide exactly one of --manifest or --synthetic"
+        raise typer.BadParameter(msg)
+    if epochs <= 0 or batch_size <= 0:
+        msg = "--epochs and --batch-size must be positive"
+        raise typer.BadParameter(msg)
+    if not math.isfinite(resolution_m) or resolution_m <= 0.0:
+        msg = f"--resolution-m must be positive and finite, got {resolution_m}"
+        raise typer.BadParameter(msg)
+    if synthetic:
+        train_samples, val_samples = _synthetic_train_fixture(
+            size=size,
+            resolution_m=resolution_m,
+            seed=seed,
+        )
+    else:
+        assert manifest is not None
+        train_samples, val_samples = _load_train_manifest(manifest)
+    train_samples = _apply_topography_sampler(train_samples, seed=seed)
+    assert_site_disjoint(train_samples, val_samples)
+    has_aerial = any(sample.aerial is not None for sample in [*train_samples, *val_samples])
+    torch.manual_seed(seed)
+    model = DualStreamProposer(
+        terrain_backbone=backbone,
+        aerial_backbone=backbone if has_aerial else None,
+        pretrained=False,
+        hidden_dim=hidden_dim,
+    )
+    destination = out if out is not None else Path("runs_v2/train")
+    destination.mkdir(parents=True, exist_ok=True)
+    metrics = train_proposer(
+        model,
+        train_samples,
+        val_samples,
+        epochs=epochs,
+        batch_size=batch_size,
+        lr=lr,
+        device=device,
+        seed=seed,
+        save_path=destination / "proposer.pt",
+    )
+    history: dict[str, object] = {
+        "metrics": metrics,
+        "epochs": epochs,
+        "train_samples": len(train_samples),
+        "val_samples": len(val_samples),
+        "backbone": backbone,
+        "aerial": has_aerial,
+    }
+    write_json(destination / "history.json", history)
+    table = Table(title="Proposer training", show_header=False)
+    table.add_column("Item", style="bold")
+    table.add_column("Value")
+    table.add_row("Train samples", str(len(train_samples)))
+    table.add_row("Val samples", str(len(val_samples)))
+    table.add_row("Train loss", f"{metrics['train_loss']:.4f}")
+    table.add_row("Val loss", f"{metrics['val_loss']:.4f}")
+    table.add_row("Best val loss", f"{metrics['best_val_loss']:.4f}")
+    table.add_row("Checkpoint", str(destination / "proposer.pt"))
+    console.print(table)
+
+
+@app.command("export-vlm-sft")
+def export_vlm_sft_command(
+    *,
+    manifest: Annotated[
+        Path | None,
+        typer.Option("--manifest", help="Candidate/verdict manifest JSON path."),
+    ] = None,
+    synthetic: Annotated[
+        bool,
+        typer.Option("--synthetic", help="Run an offline synthetic smoke export."),
+    ] = False,
+    size: Annotated[int, typer.Option("--size", help="Synthetic tile size in pixels.")] = 128,
+    resolution_m: Annotated[
+        float,
+        typer.Option("--resolution-m", help="Pixel size in metres."),
+    ] = 0.5,
+    seed: Annotated[int, typer.Option("--seed", help="Synthetic seed.")] = 42,
+    out: Annotated[Path | None, typer.Option("--out", help="Output directory.")] = None,
+) -> None:
+    """Render six-panel critic plates and export mlx-tune/Unsloth multimodal JSONL."""
+    if (manifest is None) == (not synthetic):
+        msg = "provide exactly one of --manifest or --synthetic"
+        raise typer.BadParameter(msg)
+    if not math.isfinite(resolution_m) or resolution_m <= 0.0:
+        msg = f"--resolution-m must be positive and finite, got {resolution_m}"
+        raise typer.BadParameter(msg)
+    destination = out if out is not None else Path("runs_v2/vlm_sft")
+    if synthetic:
+        records = _synthetic_sft_records(
+            destination,
+            size=size,
+            resolution_m=resolution_m,
+            seed=seed,
+        )
+    else:
+        assert manifest is not None
+        records = _sft_records_from_manifest(
+            manifest,
+            destination=destination,
+            default_resolution_m=resolution_m,
+        )
+    if not records:
+        msg = "no candidate records available for SFT export"
+        raise ValueError(msg)
+    out_jsonl = destination / "dataset.jsonl"
+    count = export_unsloth_mlx_sft_dataset(records, out_jsonl)
+    table = Table(title="VLM SFT export", show_header=False)
+    table.add_column("Item", style="bold")
+    table.add_column("Value")
+    table.add_row("Records", str(count))
+    table.add_row("JSONL", str(out_jsonl))
+    table.add_row("Plates", str(destination / "plates"))
+    console.print(table)
+
+
+@app.command("eval")
+def eval_command(
+    *,
+    pred: Annotated[Path, typer.Option("--pred", help="Predicted detections GeoJSON/JSON.")],
+    ref: Annotated[Path, typer.Option("--ref", help="Reference labels GeoJSON/JSON.")],
+    out: Annotated[Path | None, typer.Option("--out", help="Output directory.")] = None,
+    area_km2: Annotated[float, typer.Option("--area-km2", help="Evaluated area.")] = 1.0,
+    resolution_m: Annotated[
+        float,
+        typer.Option("--resolution-m", help="Pixel size in metres."),
+    ] = 0.5,
+    iou_threshold: Annotated[
+        float,
+        typer.Option("--iou-threshold", help="Minimum IoU for a match."),
+    ] = 0.3,
+    bootstrap_iters: Annotated[
+        int,
+        typer.Option("--bootstrap-iters", help="Site bootstrap iterations."),
+    ] = 500,
+    seed: Annotated[int, typer.Option("--seed", help="Bootstrap seed.")] = 42,
+) -> None:
+    """Evaluate predicted detections against reference labels at site level."""
+    for path, label in ((pred, "--pred"), (ref, "--ref")):
+        if not path.is_file():
+            msg = f"{label} file not found: {path}"
+            raise typer.BadParameter(msg)
+    reference_records = _build_eval_records(
+        read_json(ref),
+        source=ref,
+        kind="reference",
+    )
+    detection_records = _build_eval_records(
+        read_json(pred),
+        source=pred,
+        kind="detection",
+    )
+    references = [ReferenceItem.model_validate(record) for record in reference_records]
+    detections = [DetectionItem.model_validate(record) for record in detection_records]
+    report = evaluate_site_detections(
+        references,
+        detections,
+        area_km2=area_km2,
+        resolution_m=resolution_m,
+        iou_threshold=iou_threshold,
+        bootstrap_iters=bootstrap_iters,
+        seed=seed,
+    )
+    destination = out if out is not None else Path("runs_v2/eval")
+    write_json(destination / "site_eval.json", report.model_dump(mode="json"))
+    table = Table(title="Site evaluation")
+    table.add_column("Metric")
+    table.add_column("Value", justify="right")
+    table.add_row("References", str(report.n_references))
+    table.add_row("Detections", str(report.n_detections))
+    table.add_row("Matched", str(report.n_matched))
+    table.add_row("Recall", f"{report.recall:.4f}")
+    table.add_row("Precision", f"{report.precision:.4f}")
+    table.add_row("FP / km^2", f"{report.fp_per_km2:.4f}")
+    table.add_row("Precision@10", f"{report.precision_at_10:.4f}")
+    table.add_row("Output", str(destination / "site_eval.json"))
+    console.print(table)
