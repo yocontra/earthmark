@@ -1,3 +1,3 @@
-"""Open LiDAR candidate detector for ancestral earthworks."""
+"""Earthmark: physics-first detection of ancestral earthworks in the US Southwest."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

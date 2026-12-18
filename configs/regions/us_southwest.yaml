@@ -1,0 +1,129 @@
+region: us_southwest
+name: "US Southwest D1 (Arizona & Four Corners)"
+metric_crs: EPSG:32612
+resolution_m: 0.5
+bounds: [-114.82, 31.33, -107.0, 37.2]
+max_cache_gb: 4.0
+aois:
+  # Held-out test sites: public, site-disjoint from training and validation.
+  circlestone:
+    center: [33.4775, -111.1343]
+    buffer_m: 1200
+    role: test
+    sensitivity: public
+    project: AZ_NorthCentral_B23
+  cane_spring:
+    center: [33.546686, -111.049225]
+    buffer_m: 1200
+    role: test
+    sensitivity: public
+    project: AZ_NorthCentral_B23
+  chaco_bonito:
+    center: [36.0604, -107.9616]
+    buffer_m: 1200
+    role: test
+    sensitivity: public
+  aztec_ruins:
+    center: [36.8369, -107.9999]
+    buffer_m: 1200
+    role: test
+    sensitivity: public
+
+  # Validation sites.
+  casa_grande:
+    center: [32.9962, -111.5326]
+    buffer_m: 1200
+    role: val
+    sensitivity: public
+  tuzigoot:
+    center: [34.7706, -112.0264]
+    buffer_m: 1200
+    role: val
+    sensitivity: public
+  sears_kay:
+    center: [33.9, -111.85]
+    buffer_m: 1200
+    role: val
+    sensitivity: public
+
+  # Training sites (public coordinates preserved from v1 az_hires).
+  perry_mesa:
+    bbox: [-112.035861, 34.191017, -112.014139, 34.208983]
+    role: train
+    sensitivity: public
+  wupatki_pueblo:
+    bbox: [-111.477621, 35.553908, -111.466579, 35.562892]
+    role: train
+    sensitivity: public
+  citadel:
+    bbox: [-111.472222, 35.562208, -111.461178, 35.571192]
+    role: train
+    sensitivity: public
+  wukoki:
+    bbox: [-111.47692, 35.535208, -111.46588, 35.544192]
+    role: train
+    sensitivity: public
+  lomaki:
+    bbox: [-111.472223, 35.578808, -111.461177, 35.587792]
+    role: train
+    sensitivity: public
+  pueblo_grande:
+    bbox: [-111.990766, 33.441017, -111.969234, 33.458983]
+    role: train
+    sensitivity: public
+  besh_ba_gowah:
+    bbox: [-110.751377, 33.350508, -110.740623, 33.359492]
+    role: train
+    sensitivity: public
+  kinishba:
+    bbox: [-110.059406, 33.809508, -110.048594, 33.818492]
+    role: train
+    sensitivity: public
+  montezuma_well:
+    bbox: [-111.75766, 34.644708, -111.74674, 34.653692]
+    role: train
+    sensitivity: public
+  elden_pueblo:
+    bbox: [-111.568299, 35.223108, -111.557301, 35.232092]
+    role: train
+    sensitivity: public
+  homolovi:
+    bbox: [-110.655485, 35.027208, -110.644515, 35.036192]
+    role: train
+    sensitivity: public
+
+  # Negative controls: public landforms and land uses without known sites.
+  neg_lava_east:
+    bbox: [-111.598548, 35.591017, -111.576452, 35.608983]
+    role: negative_control
+    sensitivity: public
+  neg_mesa_rim:
+    center: [35.88, -111.62]
+    buffer_m: 1200
+    role: negative_control
+    sensitivity: public
+  neg_canyon_bench:
+    center: [36.05, -112.12]
+    buffer_m: 1200
+    role: negative_control
+    sensitivity: public
+  neg_ag_east:
+    bbox: [-114.560678, 32.716017, -114.539322, 32.733983]
+    role: negative_control
+    sensitivity: public
+  neg_mining:
+    bbox: [-109.740721, 33.071017, -109.719279, 33.088983]
+    role: negative_control
+    sensitivity: public
+  neg_modern_earthworks:
+    bbox: [-112.370753, 33.331017, -112.349247, 33.348983]
+    role: negative_control
+    sensitivity: public
+  neg_urban_phx:
+    bbox: [-112.09, 33.43, -112.05, 33.46]
+    role: negative_control
+    sensitivity: public
+  neg_forest_east:
+    bbox: [-112.161175, 36.491017, -112.138825, 36.508983]
+    role: negative_control
+    sensitivity: public

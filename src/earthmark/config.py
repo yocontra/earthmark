@@ -1,50 +1,94 @@
-"""Async config loading with validated, strongly typed models."""
+"""Strongly typed configuration models for Earthmark v2."""
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal, Self
 
-import anyio
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from earthmark.types import BBox, LatLon, Sensitivity
+from earthmark.geo import BBox, LatLon
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_DIR = ROOT / "configs"
+REGION_DIR = CONFIG_DIR / "regions"
+
+_NAME_PATTERN = re.compile(r"^[a-z0-9_]+$")
+
+type AoiRole = Literal["train", "val", "test", "negative_control"]
+type SensitivityLevel = Literal["public", "restricted", "sensitive"]
+type DeviceKind = Literal["auto", "cpu", "cuda", "mps"]
+
+RELIEF_BANDS: tuple[str, ...] = (
+    "dem",
+    "slope",
+    "hillshade",
+    "svf",
+    "positive_openness",
+    "negative_openness",
+    "slrm",
+    "local_relief",
+)
 
 
 class FrozenModel(BaseModel):
+    """Base model that forbids unknown fields and mutation."""
+
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
-AoiRole = Literal[
-    "train",
-    "validation",
-    "sample",
-    "heldout",
-    "train_negative",
-    "city_test",
-    "city_negative",
-    "negative_control",
-    # Legacy pilot roles; mapped onto the hi-res roles by labels.role_fold().
-    "test",
-    "test_extra",
-    "negative",
-]
+def _validate_bbox(bounds: BBox, *, label: str) -> None:
+    lon_min, lat_min, lon_max, lat_max = bounds
+    if lon_min >= lon_max:
+        msg = f"{label} longitude bounds must be increasing: {bounds}"
+        raise ValueError(msg)
+    if lat_min >= lat_max:
+        msg = f"{label} latitude bounds must be increasing: {bounds}"
+        raise ValueError(msg)
+    if lon_min < -180.0 or lon_max > 180.0:
+        msg = f"{label} longitude out of range: {bounds}"
+        raise ValueError(msg)
+    if lat_min < -90.0 or lat_max > 90.0:
+        msg = f"{label} latitude out of range: {bounds}"
+        raise ValueError(msg)
 
 
-class AoiConfig(FrozenModel):
+class AoiSpec(FrozenModel):
+    """One public site or negative-control area of interest."""
+
     center: LatLon | None = None
     bbox: BBox | None = None
-    buffer_m: int = Field(default=1500, ge=100, le=50_000)
+    buffer_m: float = Field(default=1200.0, gt=0.0, le=50_000.0)
     role: AoiRole
-    sensitivity: Sensitivity = "public"
+    sensitivity: SensitivityLevel = "public"
     project: str = ""
+    notes: str = ""
+
+    @field_validator("center")
+    @classmethod
+    def validate_center(cls, value: LatLon | None) -> LatLon | None:
+        if value is None:
+            return None
+        lat, lon = value
+        if not -90.0 <= lat <= 90.0:
+            msg = f"center latitude out of range: {lat}"
+            raise ValueError(msg)
+        if not -180.0 <= lon <= 180.0:
+            msg = f"center longitude out of range: {lon}"
+            raise ValueError(msg)
+        return value
+
+    @field_validator("bbox")
+    @classmethod
+    def validate_bbox(cls, value: BBox | None) -> BBox | None:
+        if value is not None:
+            _validate_bbox(value, label="AOI bbox")
+        return value
 
     @model_validator(mode="after")
-    def exactly_one_extent(self) -> AoiConfig:
+    def exactly_one_extent(self) -> Self:
         if (self.center is None) == (self.bbox is None):
             msg = "AOI must define exactly one of center or bbox"
             raise ValueError(msg)
@@ -52,152 +96,160 @@ class AoiConfig(FrozenModel):
 
 
 class RegionConfig(FrozenModel):
-    region: str
-    name: str
-    state: str
+    """Region metadata and curated, role-labelled AOIs."""
+
+    region: str = Field(min_length=1, pattern=r"^[a-z0-9_]+$")
+    name: str = Field(min_length=1)
+    metric_crs: str = Field(min_length=1)
+    resolution_m: float = Field(default=0.5, gt=0.0)
     bounds: BBox
-    aois: dict[str, AoiConfig]
-    test_sites: tuple[str, ...] = ()
-    seed_coordinates: dict[str, LatLon] = Field(default_factory=dict)
-    resolution_m: float = 1.0
-    data_root: str = "data"
-    metric_crs: str | None = None
-    source: str = "3dep"
+    max_cache_gb: float = Field(default=4.0, gt=0.0)
+    aois: dict[str, AoiSpec] = Field(min_length=1)
+
+    @field_validator("bounds")
+    @classmethod
+    def validate_bounds(cls, value: BBox) -> BBox:
+        _validate_bbox(value, label="region bounds")
+        return value
+
+    @model_validator(mode="after")
+    def validate_aois(self) -> Self:
+        lon_min, lat_min, lon_max, lat_max = self.bounds
+        for name, aoi in self.aois.items():
+            if _NAME_PATTERN.fullmatch(name) is None:
+                msg = f"AOI name must be a lowercase identifier: {name!r}"
+                raise ValueError(msg)
+            if aoi.center is not None:
+                lat, lon = aoi.center
+                if not (lat_min <= lat <= lat_max and lon_min <= lon <= lon_max):
+                    msg = f"AOI {name!r} center lies outside region bounds"
+                    raise ValueError(msg)
+            elif aoi.bbox is not None:
+                bbox_lon_min, bbox_lat_min, bbox_lon_max, bbox_lat_max = aoi.bbox
+                inside = (
+                    lon_min <= bbox_lon_min
+                    and bbox_lon_max <= lon_max
+                    and lat_min <= bbox_lat_min
+                    and bbox_lat_max <= lat_max
+                )
+                if not inside:
+                    msg = f"AOI {name!r} bbox lies outside region bounds"
+                    raise ValueError(msg)
+        return self
+
+    def aoi(self, name: str) -> AoiSpec:
+        """Return one AOI by name."""
+        try:
+            return self.aois[name]
+        except KeyError:
+            msg = f"unknown AOI {name!r} in region {self.region!r}"
+            raise KeyError(msg) from None
+
+    def aois_for_role(self, role: AoiRole) -> dict[str, AoiSpec]:
+        """Return all AOIs assigned to a role, keyed by name."""
+        return {name: aoi for name, aoi in self.aois.items() if aoi.role == role}
+
+    def role_names(self, role: AoiRole) -> tuple[str, ...]:
+        """Return AOI names assigned to a role in config order."""
+        return tuple(name for name, aoi in self.aois.items() if aoi.role == role)
 
 
-class PatchConfig(FrozenModel):
-    size: int = 112
-    in_channels: int = 3
-    encoder: str = "resnet18"
-    positive_per_feature: int = 10
-    negative_per_feature: int = 25
-    batch_size: int = 64
-    epochs: int = 10
-    lr: float = 1e-4
+class ReliefConfig(FrozenModel):
+    """Fixed-metric relief derivations and cross-section geometry."""
+
+    resolution_m: float = Field(default=0.5, gt=0.0)
+    bands: tuple[str, ...] = Field(default=RELIEF_BANDS, min_length=1)
+    hillshade_azimuth_deg: float = Field(default=315.0, ge=0.0, lt=360.0)
+    hillshade_altitude_deg: float = Field(default=45.0, gt=0.0, le=90.0)
+    svf_radius_m: float = Field(default=5.0, gt=0.0)
+    openness_radius_m: float = Field(default=5.0, gt=0.0)
+    slrm_radius_m: float = Field(default=5.0, gt=0.0)
+    local_relief_radius_m: float = Field(default=10.0, gt=0.0)
+    cross_section_length_m: float = Field(default=200.0, gt=0.0)
+
+    @field_validator("bands")
+    @classmethod
+    def validate_bands(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if len(set(value)) != len(value):
+            msg = "relief bands must be unique"
+            raise ValueError(msg)
+        return value
 
 
-class UnetConfig(FrozenModel):
-    size: int = 512
-    in_channels: int = 3
-    encoder: str = "efficientnet-b0"
-    batch_size: int = 8
-    epochs: int = 30
-    lr: float = 1e-4
-    weight_decay: float = 1e-4
-    patience: int = 8
-    pos_weight: float = 10.0
-    loss: str = "bce_dice"
+class VetoConfig(FrozenModel):
+    """Deterministic physics and GIS veto thresholds."""
+
+    max_slope_deg: float = Field(default=25.0, ge=0.0, le=90.0)
+    min_elevation_m: float = 300.0
+    max_elevation_m: float = 4_500.0
+    max_urban_fraction: float = Field(default=0.2, ge=0.0, le=1.0)
+    max_water_fraction: float = Field(default=0.2, ge=0.0, le=1.0)
+    water_buffer_m: float = Field(default=30.0, ge=0.0)
+    road_buffer_m: float = Field(default=15.0, ge=0.0)
+    mining_buffer_m: float = Field(default=100.0, ge=0.0)
+    min_distance_to_known_site_m: float = Field(default=50.0, ge=0.0)
+    min_area_m2: float = Field(default=100.0, gt=0.0)
+    max_area_m2: float = Field(default=100_000.0, gt=0.0)
+    require_public_land: bool = False
+
+    @model_validator(mode="after")
+    def validate_ranges(self) -> Self:
+        if self.min_elevation_m >= self.max_elevation_m:
+            msg = "min_elevation_m must be below max_elevation_m"
+            raise ValueError(msg)
+        if self.min_area_m2 >= self.max_area_m2:
+            msg = "min_area_m2 must be below max_area_m2"
+            raise ValueError(msg)
+        return self
 
 
-class SslConfig(FrozenModel):
-    enabled: bool = False
-    method: str = "dino"
-    epochs: int = 100
-    tiles: int = 0
-    size: int = 256
+class ProposerConfig(FrozenModel):
+    """Candidate proposal tiling and scoring parameters."""
+
+    tile_size: int = Field(default=512, gt=0)
+    tile_stride: int = Field(default=256, gt=0)
+    top_k: int = Field(default=100, gt=0)
+    score_threshold: float = Field(default=0.05, ge=0.0, le=1.0)
+    nms_radius_m: float = Field(default=25.0, ge=0.0)
+    batch_size: int = Field(default=8, gt=0)
+    embedding_dim: int = Field(default=768, gt=0)
+    hard_negative_ratio: float = Field(default=3.0, gt=0.0)
+    device: DeviceKind = "auto"
+
+    @model_validator(mode="after")
+    def validate_tiling(self) -> Self:
+        if self.tile_stride > self.tile_size:
+            msg = "tile_stride must not exceed tile_size"
+            raise ValueError(msg)
+        return self
 
 
-class GateConfig(FrozenModel):
-    recall: float = 0.6
-    precision: float = 0.3
-    fp_per_km2: float = 2.0
-    screening_ratio: float = 20.0
-    rank1_precision: float = 0.5
-    sample_iou_min: float = 0.50
-    sample_bbox_center_max_m: float = 5.0
-    sample_bbox_corner_max_m: float = 10.0
-    sample_bbox_iou_min: float = 0.60
-    sample_boundary_p95_m: float = 5.0
-    sample_max_ordinal_rank: int = 3
-    sample_max_density_per_km2: float = 1.0
-    city_max_density_per_km2: float = 0.2
-    city_top20_max_plausible: int = 1
-    negative_min_aois: int = 8
-    negative_max_fp_per_km2: float = 0.5
-    heldout_min_features: int = 50
-    heldout_min_sites: int = 20
-    heldout_min_site_recall: float = 0.80
-    heldout_max_fp_per_km2: float = 0.5
-    heldout_bbox_pass_fraction: float = 0.90
-    global_zero_shot_min_recall: float = 0.30
-    global_few_shot_min_recall: float = 0.70
-    global_bbox_pass_fraction: float = 0.80
-    global_max_fp_per_km2: float = 0.5
+class PipelineConfig(FrozenModel):
+    """End-to-end pipeline configuration composing region and stage settings."""
+
+    region: RegionConfig
+    relief: ReliefConfig = Field(default_factory=ReliefConfig)
+    vetoes: VetoConfig = Field(default_factory=VetoConfig)
+    proposer: ProposerConfig = Field(default_factory=ProposerConfig)
+    seed: int = Field(default=42, ge=0)
+    data_root: str = "data_v2"
+    runs_root: str = "runs_v2"
 
 
-class TrainConfig(FrozenModel):
-    seed: int = 42
-    stack_bands: tuple[str, ...] = (
-        "dem",
-        "slrm_5m",
-        "svf_5m",
-        "positive_openness_5m",
-        "slope",
-        "hillshade_315",
-    )
-    patch: PatchConfig = PatchConfig()
-    unet: UnetConfig = UnetConfig()
-    ssl: SslConfig = SslConfig()
-    gates: GateConfig = GateConfig()
+def _resolve_region_path(name_or_path: str | Path) -> Path:
+    candidate = Path(name_or_path)
+    if candidate.is_file():
+        return candidate
+    if candidate.suffix == ".yaml":
+        candidate = candidate.with_suffix("")
+    return REGION_DIR / f"{candidate.name}.yaml"
 
 
-class EvalConfig(FrozenModel):
-    match_min_m: float = 15.0
-    match_diameter_factor: float = 0.5
-    bootstrap: int = 1000
-    bootstrap_seed: int = 42
-    thresholds: tuple[float, ...] = (0.3, 0.5, 0.7)
-
-
-class WebConfig(FrozenModel):
-    site_name: str = "LiDAR Archaeology"
-    public_url: str = ""
-    satellite_service: str = (
-        "https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/export"
-    )
-    attribution: str = "USGS The National Map: Orthoimagery"
-
-
-async def read_yaml(path: Path) -> dict[str, Any]:
-    text = await anyio.Path(path).read_text(encoding="utf-8")
-    parsed = yaml.safe_load(text)
-    if not isinstance(parsed, dict):
-        msg = f"expected mapping in {path}"
+def load_region_config(name_or_path: str | Path = "us_southwest") -> RegionConfig:
+    """Load and validate a region configuration from YAML."""
+    path = _resolve_region_path(name_or_path)
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        msg = f"expected a mapping in region config {path}"
         raise TypeError(msg)
-    return parsed
-
-
-def _resolve(name: str, *, region: bool = False) -> Path:
-    path = Path(name)
-    if path.is_file():
-        return path
-    if region:
-        return CONFIG_DIR / "regions" / f"{name}.yaml"
-    return CONFIG_DIR / (name if name.endswith(".yaml") else f"{name}.yaml")
-
-
-async def load_region(region: str = "az") -> RegionConfig:
-    return RegionConfig.model_validate(await read_yaml(_resolve(region, region=True)))
-
-
-async def load_train(path: str = "train_az") -> TrainConfig:
-    return TrainConfig.model_validate(await read_yaml(_resolve(path)))
-
-
-async def load_eval(path: str = "eval") -> EvalConfig:
-    return EvalConfig.model_validate(await read_yaml(_resolve(path)))
-
-
-async def load_web(path: str = "web") -> WebConfig:
-    return WebConfig.model_validate(await read_yaml(_resolve(path)))
-
-
-async def load_web_config() -> WebConfig:
-    path = CONFIG_DIR / "web.yaml"
-    if path.is_file():
-        return await load_web(str(path))
-    return WebConfig()
-
-
-def project_path(*parts: str) -> Path:
-    return ROOT.joinpath(*parts)
+    return RegionConfig.model_validate(raw)

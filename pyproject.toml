@@ -1,19 +1,16 @@
 [project]
 name = "earthmark"
-version = "0.1.0"
-description = "Open LiDAR candidate detector for ancestral earthworks in the US Southwest"
+version = "0.2.0"
+description = "Physics-first detection of ancestral earthworks in the US Southwest"
 readme = "README.md"
 requires-python = ">=3.15"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{ name = "earthmark contributors" }]
 dependencies = [
-  "aiofiles>=24.1",
-  "albumentations>=1.4",
   "anyio>=4.6",
   "geopandas>=1.0",
   "httpx>=0.27",
-  "jinja2>=3.1",
   "matplotlib>=3.9",
   "numpy>=2.0",
   "opencv-python-headless>=4.10",
@@ -28,22 +25,19 @@ dependencies = [
   "scikit-image>=0.24",
   "scikit-learn>=1.5",
   "scipy>=1.12",
-  "segmentation-models-pytorch>=0.4",
   "shapely>=2.0",
   "tenacity>=9",
   "timm>=1.0",
   "torch>=2.5",
   "torchvision>=0.20",
+  "transformers>=4.56",
   "typer>=0.12",
-  "fastapi>=0.165.0",
-  "uvicorn>=0.54.0",
 ]
 
 [project.optional-dependencies]
-frontier = [
+vlm = [
   "mlx-vlm>=0.1; sys_platform == 'darwin' and platform_machine == 'arm64'",
-  "segment-anything>=1.0",
-  "transformers>=4.56",
+  "mlx-tune>=0.1; sys_platform == 'darwin' and platform_machine == 'arm64'",
 ]
 
 [dependency-groups]
@@ -67,9 +61,6 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/earthmark"]
 
-[tool.uv]
-required-version = ">=0.13"
-
 # --- Testing ---------------------------------------------------------------
 
 [tool.pytest.ini_options]
@@ -81,57 +72,53 @@ asyncio_default_fixture_loop_scope = "function"
 [tool.coverage.run]
 branch = true
 source = ["earthmark"]
-omit = ["*/__main__.py"]
 
 [tool.coverage.report]
 show_missing = true
 skip_covered = true
-exclude_also = [
-  "if TYPE_CHECKING:",
-  "if typing.TYPE_CHECKING:",
-  "if __name__ == .__main__.:",
-  "raise NotImplementedError",
-  "@abstractmethod",
-]
 
 # --- Ruff ------------------------------------------------------------------
 
 [tool.ruff]
 target-version = "py315"
 line-length = 100
-src = ["src", "tests", "web", "scripts"]
-extend-exclude = ["data", "data_hires", "runs", "runs_general", "review", "review_hires", "review_site", "web/dist"]
+src = ["src", "tests"]
+extend-exclude = ["data", "data_v2", "runs", "runs_v2", "paper"]
 
 [tool.ruff.lint]
 preview = true
 select = ["ALL"]
 ignore = [
   # Formatter owns these.
-  "missing-trailing-comma", "single-line-implicit-string-concatenation",
-  # Missing docstrings are not mandated; present docstrings still follow Google style.
-  "undocumented-public-module", "undocumented-public-class", "undocumented-public-method",
-  "undocumented-public-function", "undocumented-public-package", "undocumented-magic-method",
-  "undocumented-public-nested-class", "undocumented-public-init",
-  "DOC",  # pydoclint sections are not mandated
+  "missing-trailing-comma",
+  "single-line-implicit-string-concatenation",
+  # Documentation is not mandated; present docstrings still follow Google style.
+  "DOC",
+  "undocumented-public-module",
+  "undocumented-public-class",
+  "undocumented-public-method",
+  "undocumented-public-function",
+  "undocumented-public-package",
+  "undocumented-public-nested-class",
+  "undocumented-public-init",
   # Repository conventions.
-  "missing-copyright-notice",  # no copyright headers
-  "magic-value-comparison",  # domain constants read clearer inline
-  "complex-structure", "too-many-return-statements", "too-many-branches", "too-many-arguments",
-  "too-many-locals", "too-many-statements", "too-many-positional-arguments",
-  "too-many-nested-blocks",  # scientific pipelines branch heavily
-  "import-outside-top-level",  # deliberate lazy imports keep torch/rasterio off the CLI path
-  "assert",  # asserts double as invariants outside tests
-  "any-type",  # Any is confined to numpy/torch boundaries
-  "raise-vanilla-args",  # inline raise messages are the house style
-  "too-many-statements-in-try-clause",  # long try bodies are clearer than scattered blocks
-  "lazy-import-mismatch",  # Python 3.15 lazy imports change import-time semantics; keep imports eager
-  "banned-import-alias",  # torch/scipy idioms use F, io-style aliases
+  "missing-copyright-notice",
+  "magic-value-comparison",
+  "any-type",
+  "assert",
+  "raise-vanilla-args",
+  # Scientific pipeline models branch heavily.
+  "too-many-return-statements",
+  "too-many-branches",
+  "too-many-arguments",
+  "too-many-locals",
+  "too-many-statements",
+  "too-many-positional-arguments",
+  "too-many-nested-blocks",
 ]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S", "ARG", "FBT", "private-member-access", "float-equality-comparison"]
-"scripts/**" = ["print", "implicit-namespace-package"]
-"web/**" = ["print", "implicit-namespace-package"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["earthmark"]
@@ -145,7 +132,6 @@ runtime-evaluated-base-classes = ["pydantic.BaseModel"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "parents"
-# Python 3.15 lazy imports change import-time semantics; keep every import eager.
 
 [tool.ruff.lint.flake8-annotations]
 suppress-none-returning = true
@@ -166,17 +152,17 @@ root = ["src", "."]
 return-type-inference = "always"
 respect-type-ignore-comments = false
 # mlx is macOS-arm64-only; CI still type-checks the same code paths.
-allowed-unresolved-imports = ["mlx", "mlx.**", "mlx_vlm", "mlx_vlm.**"]
+allowed-unresolved-imports = ["mlx", "mlx.**", "mlx_vlm", "mlx_vlm.**", "mlx_tune", "mlx_tune.**"]
 strict-equality-semantics = true
 strict-generic-narrowing = true
 
 [tool.ty.rules]
 all = "error"
-# Preview rule; uv already enforces direct dependencies.
+# uv already enforces direct dependencies.
 missing-direct-dependency = "ignore"
 
 [tool.ty.src]
-include = ["src", "tests", "scripts", "web"]
+include = ["src", "tests"]
 
 [tool.ty.terminal]
 output-format = "concise"

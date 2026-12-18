@@ -1,4 +1,0 @@
-site_name: "Earthmark"
-public_url: ""
-satellite_service: "https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/export"
-attribution: "USGS The National Map: Orthoimagery"

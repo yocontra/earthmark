@@ -14,11 +14,13 @@ paper/figures/examples/
 sites.parquet
 .DS_Store
 __pycache__/
-.venv/
+.venv
 *.egg-info/
 data_hires/
 runs_general/
 review_hires/
+data_v2/
+runs_v2/
 
 # Tooling caches
 .pytest_cache/

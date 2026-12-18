@@ -45,18 +45,18 @@ repos:
     hooks:
       - id: ty
         name: ty check
-        entry: uv run --extra frontier ty check
+        entry: .venv/bin/ty check
         language: system
         types: [python]
         pass_filenames: false
       - id: no-lazy-imports
         name: no Python 3.15 lazy imports
-        entry: bash -c "! grep -rnE '^[[:space:]]*lazy[[:space:]]+(import|from)[[:space:]]' --include='*.py' src tests scripts web"
+        entry: bash -c "! grep -rnE '^[[:space:]]*lazy[[:space:]]+(import|from)[[:space:]]' --include='*.py' src tests"
         language: system
         pass_filenames: false
       - id: pytest
         name: pytest
-        entry: uv run --extra frontier pytest -q
+        entry: bash -c "PYTHONPATH=src .venv/bin/pytest -q"
         language: system
         pass_filenames: false
         stages: [pre-push]
