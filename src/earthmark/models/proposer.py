@@ -1,0 +1,455 @@
+"""Dual-stream terrain/aerial proposer with gated fusion and box decoding."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, NamedTuple, cast, override
+
+import numpy as np
+import torch
+from scipy import ndimage
+from torch import Tensor, nn
+from torch.nn import functional
+
+from earthmark.models.dino_cv import TERRAIN_CHANNELS, TerrainEncoder
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+CLASS_NAMES: tuple[str, ...] = (
+    "background",
+    "enclosure",
+    "compound",
+    "mound",
+    "linear_earthwork",
+)
+AERIAL_CHANNELS = 4
+AERIAL_DROPOUT = 0.30
+DINOV3_SAT493M_BACKBONE = "vit_large_patch16_dinov3.sat493m"
+
+
+@dataclass(frozen=True, slots=True)
+class ProposerBox:
+    """One decoded enclosure candidate in tile pixel coordinates."""
+
+    bbox_yx: tuple[float, float, float, float]
+    center_yx: tuple[float, float]
+    radius_m: float
+    score: float
+    class_name: str
+    area_m2: float
+
+
+class ProposerOutput(NamedTuple):
+    """Foreground and class logits produced by the proposer head."""
+
+    fg_logits: Tensor
+    class_logits: Tensor
+
+
+def _nearest_level_index(
+    target_size: tuple[int, int],
+    source_sizes: Sequence[tuple[int, int]],
+) -> int:
+    target_h, target_w = target_size
+    best_index = 0
+    best_distance = math.inf
+    for index, (source_h, source_w) in enumerate(source_sizes):
+        distance = abs(math.log(max(target_h, 1) / max(source_h, 1))) + abs(
+            math.log(max(target_w, 1) / max(source_w, 1))
+        )
+        if distance < best_distance:
+            best_distance = distance
+            best_index = index
+    return best_index
+
+
+class DualStreamProposer(nn.Module):
+    """Terrain plus optional aerial encoder with spatial gated fusion and top-down FPN."""
+
+    def __init__(
+        self,
+        terrain_backbone: str = "convnext_small",
+        aerial_backbone: str | None = "resnet18",
+        *,
+        in_channels: int = TERRAIN_CHANNELS,
+        aerial_channels: int = AERIAL_CHANNELS,
+        pretrained: bool = False,
+        num_classes: int = len(CLASS_NAMES),
+        hidden_dim: int = 128,
+        aerial_dropout: float = AERIAL_DROPOUT,
+    ) -> None:
+        super().__init__()
+        if hidden_dim <= 0:
+            msg = f"hidden_dim must be positive, got {hidden_dim}"
+            raise ValueError(msg)
+        if num_classes <= 0:
+            msg = f"num_classes must be positive, got {num_classes}"
+            raise ValueError(msg)
+        if not 0.0 <= aerial_dropout <= 1.0:
+            msg = f"aerial_dropout must be in [0, 1], got {aerial_dropout}"
+            raise ValueError(msg)
+        self.terrain_backbone = terrain_backbone
+        self.aerial_backbone = aerial_backbone
+        self.in_channels = in_channels
+        self.aerial_channels = aerial_channels
+        self.num_classes = num_classes
+        self.hidden_dim = hidden_dim
+        self.aerial_dropout = aerial_dropout
+        self.terrain_encoder = TerrainEncoder(
+            terrain_backbone,
+            in_channels=in_channels,
+            pretrained=pretrained,
+        )
+        self.terrain_channels: tuple[int, ...] = self.terrain_encoder.out_channels
+        self.aerial_encoder: TerrainEncoder | None = None
+        self.aerial_channels_list: tuple[int, ...] = ()
+        if aerial_backbone is not None:
+            aerial_encoder = TerrainEncoder(
+                aerial_backbone,
+                in_channels=aerial_channels,
+                pretrained=pretrained,
+            )
+            self.aerial_encoder = aerial_encoder
+            self.aerial_channels_list = aerial_encoder.out_channels
+        self.terrain_lateral = nn.ModuleList(
+            nn.Conv2d(channels, hidden_dim, kernel_size=1) for channels in self.terrain_channels
+        )
+        self.aerial_lateral = nn.ModuleList(
+            nn.Conv2d(channels, hidden_dim, kernel_size=1) for channels in self.aerial_channels_list
+        )
+        self.fusion_gates = nn.ModuleList(
+            nn.Sequential(
+                nn.Conv2d(2 * hidden_dim, hidden_dim, kernel_size=3, padding=1),
+                nn.GELU(),
+                nn.Conv2d(hidden_dim, hidden_dim, kernel_size=1),
+            )
+            for _ in self.terrain_channels
+        )
+        self.smooth = nn.ModuleList(
+            nn.Conv2d(hidden_dim, hidden_dim, kernel_size=3, padding=1)
+            for _ in self.terrain_channels
+        )
+        self.head = nn.Sequential(
+            nn.Conv2d(hidden_dim, hidden_dim, kernel_size=3, padding=1),
+            nn.GELU(),
+        )
+        self.fg_head = nn.Conv2d(hidden_dim, 1, kernel_size=1)
+        self.class_head = nn.Conv2d(hidden_dim, num_classes, kernel_size=1)
+
+    @property
+    def has_aerial(self) -> bool:
+        """Whether an aerial stream backbone was constructed."""
+        return self.aerial_encoder is not None
+
+    def _encode_aerial(self, terrain: Tensor, aerial: Tensor | None) -> list[Tensor] | None:
+        if self.aerial_encoder is None or aerial is None:
+            return None
+        if aerial.ndim != 4:
+            msg = f"aerial batch must be 4D, got shape {tuple(aerial.shape)}"
+            raise ValueError(msg)
+        if aerial.shape[1] != self.aerial_channels:
+            msg = f"expected {self.aerial_channels} aerial channels, got {aerial.shape[1]}"
+            raise ValueError(msg)
+        aerial_features = self.aerial_encoder.forward_features(aerial)
+        aerial_projected = [
+            cast("Tensor", conv(feature))
+            for conv, feature in zip(self.aerial_lateral, aerial_features, strict=True)
+        ]
+        if self.training and self.aerial_dropout > 0.0:
+            batch = terrain.shape[0]
+            keep = (torch.rand(batch, 1, 1, 1, device=terrain.device) >= self.aerial_dropout).to(
+                dtype=terrain.dtype
+            )
+            aerial_projected = [projected * keep for projected in aerial_projected]
+        return aerial_projected
+
+    def _fuse_levels(
+        self,
+        terrain_features: Sequence[Tensor],
+        aerial_projected: Sequence[Tensor] | None,
+    ) -> list[Tensor]:
+        aerial_sizes = (
+            [(projected.shape[-2], projected.shape[-1]) for projected in aerial_projected]
+            if aerial_projected is not None
+            else []
+        )
+        fused_levels: list[Tensor] = []
+        for index, terrain_feature in enumerate(terrain_features):
+            terrain_projected = cast("Tensor", self.terrain_lateral[index](terrain_feature))
+            if aerial_projected is None or not aerial_sizes:
+                fused_levels.append(terrain_projected)
+                continue
+            aerial_index = _nearest_level_index(
+                (terrain_projected.shape[-2], terrain_projected.shape[-1]),
+                aerial_sizes,
+            )
+            aerial_feature = aerial_projected[aerial_index]
+            if aerial_feature.shape[-2:] != terrain_projected.shape[-2:]:
+                aerial_feature = functional.interpolate(
+                    aerial_feature,
+                    size=terrain_projected.shape[-2:],
+                    mode="bilinear",
+                    align_corners=False,
+                )
+            gate_logits = self.fusion_gates[index](
+                torch.cat([terrain_projected, aerial_feature], dim=1)
+            )
+            gate = torch.sigmoid(cast("Tensor", gate_logits))
+            fused_levels.append(gate * terrain_projected + (1.0 - gate) * aerial_feature)
+        return fused_levels
+
+    def _top_down(self, fused_levels: Sequence[Tensor]) -> Tensor:
+        top = fused_levels[-1]
+        for level_index in range(len(fused_levels) - 2, -1, -1):
+            level = fused_levels[level_index]
+            top = functional.interpolate(
+                top,
+                size=level.shape[-2:],
+                mode="bilinear",
+                align_corners=False,
+            )
+            top = cast("Tensor", self.smooth[level_index](top + level))
+        return cast("Tensor", self.head(top))
+
+    @override
+    def forward(self, terrain: Tensor, aerial: Tensor | None = None) -> ProposerOutput:
+        """Run terrain (and optional aerial) tiles through the proposer."""
+        if terrain.ndim != 4:
+            msg = f"terrain batch must be 4D, got shape {tuple(terrain.shape)}"
+            raise ValueError(msg)
+        if terrain.shape[1] != self.in_channels:
+            msg = f"expected {self.in_channels} terrain channels, got {terrain.shape[1]}"
+            raise ValueError(msg)
+        input_size = (terrain.shape[-2], terrain.shape[-1])
+        terrain_features = self.terrain_encoder.forward_features(terrain)
+        aerial_projected = self._encode_aerial(terrain, aerial)
+        features = self._top_down(self._fuse_levels(terrain_features, aerial_projected))
+        fg_logits = cast("Tensor", self.fg_head(features))
+        class_logits = cast("Tensor", self.class_head(features))
+        if (fg_logits.shape[-2], fg_logits.shape[-1]) != input_size:
+            fg_logits = functional.interpolate(
+                fg_logits,
+                size=input_size,
+                mode="bilinear",
+                align_corners=False,
+            )
+            class_logits = functional.interpolate(
+                class_logits,
+                size=input_size,
+                mode="bilinear",
+                align_corners=False,
+            )
+        return ProposerOutput(fg_logits=fg_logits, class_logits=class_logits)
+
+
+def proposer_loss(
+    fg_logits: Tensor,
+    class_logits: Tensor,
+    fg_mask: Tensor,
+    class_mask: Tensor,
+    *,
+    pos_weight: float = 6.0,
+    dice_weight: float = 1.0,
+    ce_weight: float = 1.0,
+) -> Tensor:
+    """Weighted BCE plus soft Dice foreground loss plus multi-class cross entropy."""
+    if pos_weight <= 0.0:
+        msg = f"pos_weight must be positive, got {pos_weight}"
+        raise ValueError(msg)
+    target = fg_mask.to(dtype=fg_logits.dtype)
+    if target.ndim == fg_logits.ndim - 1:
+        target = target.unsqueeze(1)
+    if fg_logits.ndim != 4 or target.ndim != 4:
+        msg = "foreground logits and mask must be 4D (B, 1, H, W)"
+        raise ValueError(msg)
+    if fg_logits.shape[-2:] != target.shape[-2:]:
+        fg_logits = functional.interpolate(
+            fg_logits,
+            size=target.shape[-2:],
+            mode="bilinear",
+            align_corners=False,
+        )
+    weight = torch.tensor(pos_weight, device=fg_logits.device, dtype=fg_logits.dtype)
+    bce = functional.binary_cross_entropy_with_logits(fg_logits, target, pos_weight=weight)
+    probabilities = torch.sigmoid(fg_logits)
+    intersection = (probabilities * target).sum(dim=(-2, -1))
+    denominator = probabilities.sum(dim=(-2, -1)) + target.sum(dim=(-2, -1))
+    dice = (1.0 - (2.0 * intersection + 1.0) / (denominator + 1.0)).mean()
+    labels = class_mask.to(dtype=torch.long)
+    if labels.ndim == class_logits.ndim:
+        labels = labels.squeeze(1)
+    if labels.ndim != 3 or class_logits.ndim != 4:
+        msg = "class logits and mask must be 4D logits and 3D labels"
+        raise ValueError(msg)
+    if class_logits.shape[-2:] != labels.shape[-2:]:
+        class_logits = functional.interpolate(
+            class_logits,
+            size=labels.shape[-2:],
+            mode="bilinear",
+            align_corners=False,
+        )
+    ce = functional.cross_entropy(class_logits, labels)
+    return bce + dice_weight * dice + ce_weight * ce
+
+
+def _to_numpy(value: Tensor | np.ndarray) -> np.ndarray:
+    if isinstance(value, Tensor):
+        return value.detach().cpu().numpy()
+    return np.asarray(value)
+
+
+def _squeeze_probability_map(fg_prob: Tensor | np.ndarray) -> np.ndarray:
+    array = _to_numpy(fg_prob)
+    while array.ndim > 2 and array.shape[0] == 1:
+        array = array[0]
+    if array.ndim != 2:
+        msg = f"fg_prob must be 2D or leading-singleton 3D/4D, got shape {array.shape}"
+        raise ValueError(msg)
+    return array.astype(np.float64, copy=False)
+
+
+def _prepare_class_map(
+    class_logits: Tensor | np.ndarray | None,
+    spatial_shape: tuple[int, int],
+) -> np.ndarray | None:
+    if class_logits is None:
+        return None
+    array = _to_numpy(class_logits)
+    while array.ndim > 3 and array.shape[0] == 1:
+        array = array[0]
+    if array.ndim == 2:
+        if array.shape != spatial_shape:
+            msg = f"class map shape {array.shape} does not match fg_prob shape {spatial_shape}"
+            raise ValueError(msg)
+        return array.astype(np.int64, copy=False)
+    if array.ndim != 3:
+        msg = f"class_logits must be 3D (C, H, W), got shape {array.shape}"
+        raise ValueError(msg)
+    if array.shape[-2:] != spatial_shape:
+        msg = (
+            f"class_logits spatial shape {array.shape[-2:]} does not match "
+            f"fg_prob shape {spatial_shape}"
+        )
+        raise ValueError(msg)
+    return array.astype(np.float64, copy=False)
+
+
+def _validate_decode_args(
+    *,
+    resolution_m: float,
+    threshold: float,
+    min_area_m2: float,
+    max_area_m2: float,
+) -> None:
+    if resolution_m <= 0.0:
+        msg = f"resolution_m must be positive, got {resolution_m}"
+        raise ValueError(msg)
+    if not 0.0 <= threshold <= 1.0:
+        msg = f"threshold must be in [0, 1], got {threshold}"
+        raise ValueError(msg)
+    if min_area_m2 < 0.0 or max_area_m2 < min_area_m2:
+        msg = f"invalid area bounds: [{min_area_m2}, {max_area_m2}]"
+        raise ValueError(msg)
+
+
+def _component_class_name(class_map: np.ndarray | None, component: np.ndarray) -> str:
+    if class_map is None:
+        return CLASS_NAMES[1]
+    if class_map.ndim == 2:
+        values = class_map[component]
+        counts = np.bincount(values)
+        class_index = int(np.argmax(counts))
+    else:
+        means = class_map[:, component].mean(axis=1)
+        class_index = int(np.argmax(means))
+    return CLASS_NAMES[class_index] if class_index < len(CLASS_NAMES) else CLASS_NAMES[1]
+
+
+def _component_box(
+    probability: np.ndarray,
+    labels: np.ndarray,
+    rows: np.ndarray,
+    columns: np.ndarray,
+    class_map: np.ndarray | None,
+    label_index: int,
+    *,
+    resolution_m: float,
+    min_area_m2: float,
+    max_area_m2: float,
+) -> ProposerBox | None:
+    component = labels == label_index
+    pixel_count = int(component.sum())
+    if pixel_count == 0:
+        return None
+    area_m2 = pixel_count * resolution_m * resolution_m
+    if area_m2 < min_area_m2 or area_m2 > max_area_m2:
+        return None
+    ys, xs = np.nonzero(component)
+    y_min = int(ys.min())
+    y_max = int(ys.max()) + 1
+    x_min = int(xs.min())
+    x_max = int(xs.max()) + 1
+    weights = probability * component
+    weight_sum = float(weights.sum())
+    if weight_sum > 0.0:
+        center_y = float((weights * rows).sum() / weight_sum)
+        center_x = float((weights * columns).sum() / weight_sum)
+    else:
+        center_y = (y_min + y_max - 1) / 2.0
+        center_x = (x_min + x_max - 1) / 2.0
+    return ProposerBox(
+        bbox_yx=(float(y_min), float(x_min), float(y_max), float(x_max)),
+        center_yx=(center_y, center_x),
+        radius_m=math.sqrt(area_m2 / math.pi),
+        score=float(probability[component].mean()),
+        class_name=_component_class_name(class_map, component),
+        area_m2=float(area_m2),
+    )
+
+
+def decode_enclosures(
+    fg_prob: Tensor | np.ndarray,
+    class_logits: Tensor | np.ndarray | None = None,
+    *,
+    resolution_m: float = 0.5,
+    threshold: float = 0.45,
+    min_area_m2: float = 30.0,
+    max_area_m2: float = 20_000.0,
+) -> list[ProposerBox]:
+    """Decode connected foreground components into scored ProposerBox candidates."""
+    _validate_decode_args(
+        resolution_m=resolution_m,
+        threshold=threshold,
+        min_area_m2=min_area_m2,
+        max_area_m2=max_area_m2,
+    )
+    probability = _squeeze_probability_map(fg_prob)
+    class_map = _prepare_class_map(class_logits, (probability.shape[0], probability.shape[1]))
+    binary = probability >= threshold
+    structure = np.ones((3, 3), dtype=np.int8)
+    label_result = cast("tuple[np.ndarray, int]", ndimage.label(binary, structure=structure))
+    labels, component_count = label_result
+    if component_count == 0:
+        return []
+    height, width = probability.shape
+    rows = np.arange(height, dtype=np.float64)[:, None]
+    columns = np.arange(width, dtype=np.float64)[None, :]
+    boxes: list[ProposerBox] = []
+    for label_index in range(1, int(component_count) + 1):
+        box = _component_box(
+            probability,
+            labels,
+            rows,
+            columns,
+            class_map,
+            label_index,
+            resolution_m=resolution_m,
+            min_area_m2=min_area_m2,
+            max_area_m2=max_area_m2,
+        )
+        if box is not None:
+            boxes.append(box)
+    boxes.sort(key=lambda box: (-box.score, box.bbox_yx))
+    return boxes

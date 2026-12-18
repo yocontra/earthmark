@@ -1,0 +1,435 @@
+"""Offline unit tests for Earthmark v2 device, DINO-CV, proposer, and trainer modules."""
+
+from __future__ import annotations
+
+import math
+from typing import TYPE_CHECKING
+
+import numpy as np
+import pytest
+import torch
+
+from earthmark.models import (
+    CLASS_NAMES,
+    DinoCVModel,
+    DinoCVTrainer,
+    DualStreamProposer,
+    HardNegativeBank,
+    SiteTileSample,
+    TerrainEncoder,
+    TopographyMatchedSampler,
+    assert_site_disjoint,
+    decode_enclosures,
+    make_terrain_cross_views,
+    proposer_loss,
+    resolve_device,
+    train_proposer,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+NUM_BANDS = 8
+BAND_HILLSHADE = 2
+BAND_SVF = 3
+BAND_POS_OPEN = 4
+BAND_SLRM = 6
+BAND_LOCAL_RELIEF = 7
+
+
+def _terrain_stack(height: int = 32, width: int = 32) -> torch.Tensor:
+    generator = torch.Generator().manual_seed(11)
+    channels = torch.arange(1, NUM_BANDS + 1, dtype=torch.float32).view(NUM_BANDS, 1, 1)
+    return torch.rand(NUM_BANDS, height, width, generator=generator) * channels + 0.25
+
+
+def _sample(
+    sample_id: str,
+    site_id: str,
+    *,
+    positive: bool,
+    slope: float = 5.0,
+    elevation: float = 1500.0,
+    curvature: float = 0.1,
+    fg_pixels: int = 0,
+    class_value: int = 0,
+    tile: int = 8,
+    with_aerial: bool = False,
+) -> SiteTileSample:
+    terrain = torch.zeros(NUM_BANDS, tile, tile, dtype=torch.float32)
+    fg_mask = torch.zeros(1, tile, tile, dtype=torch.float32)
+    if fg_pixels > 0:
+        count = min(fg_pixels, tile * tile)
+        fg_mask.view(-1)[:count] = 1.0
+    class_mask = torch.zeros(tile, tile, dtype=torch.long)
+    if fg_pixels > 0:
+        class_mask.view(-1)[: min(fg_pixels, tile * tile)] = class_value
+    aerial = torch.zeros(4, tile, tile, dtype=torch.float32) if with_aerial else None
+    return SiteTileSample(
+        sample_id=sample_id,
+        site_id=site_id,
+        terrain=terrain,
+        fg_mask=fg_mask,
+        class_mask=class_mask,
+        mean_slope_deg=slope,
+        mean_elevation_m=elevation,
+        curvature_std=curvature,
+        is_positive=positive,
+        aerial=aerial,
+    )
+
+
+def _tiny_proposer(*, aerial_backbone: str | None = "resnet18") -> DualStreamProposer:
+    return DualStreamProposer(
+        terrain_backbone="resnet18",
+        aerial_backbone=aerial_backbone,
+        pretrained=False,
+        hidden_dim=16,
+        aerial_dropout=0.30,
+    )
+
+
+def test_resolve_device_explicit_and_auto() -> None:
+    """Explicit cpu is honored and auto tokens resolve to a real device."""
+    assert resolve_device("cpu").type == "cpu"
+    assert resolve_device(" CPU ").type == "cpu"
+    auto_kind = resolve_device("auto").type
+    assert auto_kind in {"cpu", "mps", "cuda"}
+    assert resolve_device(None).type == auto_kind
+    assert resolve_device("").type == auto_kind
+
+
+def test_cross_views_zero_disjoint_bands_and_keep_support() -> None:
+    """Cross views zero complementary band groups while keeping hillshade support."""
+    torch.manual_seed(0)
+    stack = _terrain_stack().unsqueeze(0)
+    view_a, view_b = make_terrain_cross_views(stack, noise_std=0.05)
+    assert view_a.shape == stack.shape
+    assert view_b.shape == stack.shape
+    for band in (0, 1, 5):
+        assert torch.count_nonzero(view_a[:, band]) == 0
+    for band in (BAND_SVF, BAND_POS_OPEN, BAND_SLRM, BAND_LOCAL_RELIEF):
+        assert torch.count_nonzero(view_b[:, band]) == 0
+    assert torch.count_nonzero(view_a[:, BAND_HILLSHADE]) > 0
+    assert torch.count_nonzero(view_b[:, BAND_HILLSHADE]) > 0
+    assert torch.count_nonzero(view_a[:, BAND_POS_OPEN]) > 0
+    assert torch.count_nonzero(view_b[:, 0]) > 0
+    assert torch.isfinite(view_a).all()
+    assert torch.isfinite(view_b).all()
+
+
+def test_cross_views_reject_bad_shape() -> None:
+    """Cross-view builder requires eight floating bands."""
+    with pytest.raises(ValueError, match="terrain stack"):
+        make_terrain_cross_views(torch.zeros(4, 8, 8))
+    with pytest.raises(ValueError, match="bands"):
+        make_terrain_cross_views(torch.zeros(1, 7, 8, 8))
+
+
+def test_terrain_encoder_stem_adaptation_and_gradient_flow() -> None:
+    """Adapted stem receives gradients and no early layer is frozen."""
+    torch.manual_seed(0)
+    encoder = TerrainEncoder(backbone_name="resnet18", in_channels=8, pretrained=False)
+    stem = encoder.stem_conv
+    assert stem.in_channels == 8
+    assert torch.allclose(
+        stem.weight[:, :1].expand_as(stem.weight),
+        stem.weight,
+    )
+    assert all(parameter.requires_grad for parameter in encoder.parameters())
+    features = encoder.forward_features(torch.randn(2, 8, 64, 64))
+    assert len(features) >= 2
+    encoder(torch.randn(2, 8, 64, 64)).sum().backward()
+    assert stem.weight.grad is not None
+    assert float(stem.weight.grad.abs().sum()) > 0.0
+    early_grads = {
+        name: parameter.grad
+        for name, parameter in encoder.named_parameters()
+        if ("layer1" in name or "conv1" in name) and parameter.grad is not None
+    }
+    assert early_grads
+    assert any(float(grad.abs().sum()) > 0.0 for grad in early_grads.values())
+
+
+def test_dino_cv_model_loss_ema_and_save_encoder(tmp_path: Path) -> None:
+    """DINO student-teacher model computes finite loss and saves student encoder."""
+    torch.manual_seed(0)
+    model = DinoCVModel(
+        backbone_name="resnet18",
+        in_channels=8,
+        embedding_dim=16,
+        hidden_dim=32,
+    )
+    stack = torch.randn(2, 8, 64, 64)
+    view_a, view_b = make_terrain_cross_views(stack)
+    student_a = model(view_a)
+    student_b = model(view_b)
+    teacher_a = model.teacher_forward(view_a)
+    teacher_b = model.teacher_forward(view_b)
+    assert student_a.shape == (2, 16)
+    assert not teacher_a.requires_grad
+    loss = 0.5 * (model.dino_loss(student_a, teacher_b) + model.dino_loss(student_b, teacher_a))
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert model.student.stem_conv.weight.grad is not None
+    assert all(parameter.grad is None for parameter in model.teacher.parameters())
+    model.update_teacher()
+    path = model.save_encoder(tmp_path / "encoder.pt")
+    assert path.is_file()
+    assert path.stat().st_size > 0
+    saved = torch.load(path, map_location="cpu", weights_only=True)
+    assert isinstance(saved, dict)
+
+
+def test_dino_cv_trainer_one_epoch_cpu() -> None:
+    """Local DINO-CV trainer runs one epoch on CPU with finite loss."""
+    torch.manual_seed(0)
+    model = DinoCVModel(
+        backbone_name="resnet18",
+        in_channels=8,
+        embedding_dim=16,
+        hidden_dim=32,
+    )
+    trainer = DinoCVTrainer(model, lr=1e-3, device="cpu")
+    loss = trainer.train_epoch([torch.randn(2, 8, 64, 64)])
+    assert math.isfinite(loss)
+
+
+def test_dual_stream_proposer_forward_dual_and_terrain_only() -> None:
+    """Proposer supports terrain+aerial and terrain-only forward paths."""
+    torch.manual_seed(0)
+    model = _tiny_proposer()
+    model.eval()
+    terrain = torch.randn(2, 8, 64, 64)
+    aerial = torch.randn(2, 4, 64, 64)
+    output = model(terrain, aerial)
+    assert output.fg_logits.shape == (2, 1, 64, 64)
+    assert output.class_logits.shape == (2, len(CLASS_NAMES), 64, 64)
+    assert torch.isfinite(output.fg_logits).all()
+    assert torch.isfinite(output.class_logits).all()
+    fg_logits, class_logits = output
+    assert fg_logits.shape == (2, 1, 64, 64)
+    assert class_logits.shape == (2, len(CLASS_NAMES), 64, 64)
+    missing_aerial = model(terrain, None)
+    assert torch.isfinite(missing_aerial.fg_logits).all()
+    terrain_only = _tiny_proposer(aerial_backbone=None)
+    terrain_only.eval()
+    terrain_output = terrain_only(terrain)
+    assert not terrain_only.has_aerial
+    assert terrain_output.fg_logits.shape == (2, 1, 64, 64)
+    assert terrain_output.class_logits.shape == (2, len(CLASS_NAMES), 64, 64)
+    assert torch.isfinite(terrain_output.class_logits).all()
+
+
+def test_dual_stream_modality_dropout() -> None:
+    """Training-time aerial dropout with p=1 ignores aerial input entirely."""
+    torch.manual_seed(1)
+    model = DualStreamProposer(
+        terrain_backbone="resnet18",
+        aerial_backbone="resnet18",
+        pretrained=False,
+        hidden_dim=16,
+        aerial_dropout=1.0,
+    )
+    model.train()
+    terrain = torch.randn(2, 8, 64, 64)
+    aerial_one = torch.randn(2, 4, 64, 64)
+    aerial_two = torch.randn(2, 4, 64, 64) * 5.0 + 3.0
+    output_one = model(terrain, aerial_one)
+    output_two = model(terrain, aerial_two)
+    assert torch.allclose(output_one.fg_logits, output_two.fg_logits, atol=1e-6)
+    assert torch.allclose(output_one.class_logits, output_two.class_logits, atol=1e-6)
+    model.aerial_dropout = 0.30
+    partial = model(terrain, aerial_one)
+    assert torch.isfinite(partial.fg_logits).all()
+
+
+def test_proposer_loss_finite_and_backpropagates() -> None:
+    """Weighted BCE+Dice+CE loss is finite and updates both heads."""
+    torch.manual_seed(0)
+    fg_logits = torch.randn(2, 1, 16, 16, requires_grad=True)
+    class_logits = torch.randn(2, len(CLASS_NAMES), 16, 16, requires_grad=True)
+    fg_mask = (torch.rand(2, 1, 16, 16) > 0.7).to(dtype=torch.float32)
+    class_mask = torch.zeros(2, 16, 16, dtype=torch.long)
+    loss = proposer_loss(fg_logits, class_logits, fg_mask, class_mask)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert fg_logits.grad is not None
+    assert class_logits.grad is not None
+    assert torch.isfinite(fg_logits.grad).all()
+    assert torch.isfinite(class_logits.grad).all()
+
+
+def test_decode_enclosures_filters_area_and_picks_class() -> None:
+    """Enclosure decoder filters components by area and averages class logits."""
+    probability = np.zeros((48, 48), dtype=np.float32)
+    probability[4:24, 4:24] = 0.9
+    probability[40:41, 40:41] = 0.95
+    class_logits = np.full((len(CLASS_NAMES), 48, 48), -5.0, dtype=np.float32)
+    class_logits[2, 4:24, 4:24] = 5.0
+    boxes = decode_enclosures(
+        probability,
+        class_logits,
+        resolution_m=0.5,
+        threshold=0.45,
+        min_area_m2=30.0,
+        max_area_m2=20_000.0,
+    )
+    assert len(boxes) == 1
+    box = boxes[0]
+    assert box.bbox_yx == (4.0, 4.0, 24.0, 24.0)
+    assert box.center_yx == pytest.approx((13.5, 13.5))
+    assert box.radius_m == pytest.approx(math.sqrt(100.0 / math.pi))
+    assert box.score == pytest.approx(0.9)
+    assert box.class_name == "compound"
+    assert box.area_m2 == pytest.approx(100.0)
+
+
+def test_decode_enclosures_accepts_tensor_and_default_class() -> None:
+    """Torch probability maps decode with default enclosure class."""
+    probability = torch.zeros(1, 16, 16, dtype=torch.float32)
+    probability[0, 2:12, 2:12] = 0.8
+    boxes = decode_enclosures(probability, resolution_m=1.0, min_area_m2=30.0)
+    assert len(boxes) == 1
+    assert boxes[0].class_name == "enclosure"
+    assert boxes[0].area_m2 == pytest.approx(100.0)
+
+
+def test_assert_site_disjoint_rejects_overlap() -> None:
+    """Site leakage across train/val/test raises ValueError."""
+    train = [
+        _sample("a", "site_1", positive=True),
+        _sample("b", "site_2", positive=False),
+    ]
+    val = [_sample("c", "site_2", positive=False)]
+    test = [_sample("d", "site_1", positive=False)]
+    with pytest.raises(ValueError, match="site_id leakage"):
+        assert_site_disjoint(train, val)
+    with pytest.raises(ValueError, match="site_id leakage"):
+        assert_site_disjoint(train, [_sample("e", "site_3", positive=False)], test)
+    assert_site_disjoint(
+        train,
+        [_sample("f", "site_3", positive=False)],
+        [_sample("g", "site_4", positive=False)],
+    )
+
+
+def test_topography_matched_sampler_selects_matching_slope_bin() -> None:
+    """Topography sampler draws matching-slope negatives instead of canyon-rim spikes."""
+    positives = [
+        _sample("p1", "s1", positive=True, slope=2.0),
+        _sample("p2", "s2", positive=True, slope=2.0),
+    ]
+    negatives = [
+        _sample("n_match_1", "s3", positive=False, slope=2.0),
+        _sample("n_match_2", "s4", positive=False, slope=2.1),
+        _sample("n_rim_1", "s5", positive=False, slope=45.0),
+        _sample("n_rim_2", "s6", positive=False, slope=44.0),
+    ]
+    sampler = TopographyMatchedSampler(positives, negatives, n_bins=4, seed=0)
+    assert sampler.bin_of(positives[0]) == sampler.bin_of(negatives[0])
+    drawn = sampler.draw_negatives(20)
+    assert len(drawn) == 20
+    assert all(sample.mean_slope_deg < 10.0 for sample in drawn)
+
+
+def test_topography_matched_sampler_uses_nearest_bin_fallback() -> None:
+    """Missing positive bins fall back to the nearest occupied Manhattan bin."""
+    positives = [_sample("p", "s1", positive=True, slope=0.0)]
+    negatives = [
+        _sample("near", "s2", positive=False, slope=5.0),
+        _sample("far", "s3", positive=False, slope=100.0),
+    ]
+    sampler = TopographyMatchedSampler(positives, negatives, n_bins=4, seed=0)
+    positive_bin = sampler.bin_of(positives[0])
+    near_bin = sampler.bin_of(negatives[0])
+    assert positive_bin not in sampler.bin_counts
+    assert sampler.nearest_bin(positive_bin) == near_bin
+    drawn = sampler.draw_negatives(10)
+    assert drawn
+    assert all(sample.sample_id == "near" for sample in drawn)
+
+
+def test_hard_negative_bank_rejects_positives_and_draws_wide_area() -> None:
+    """Hard-negative bank rejects positives and can draw wide-area false positives."""
+    positive = _sample("pos", "s1", positive=True, fg_pixels=10)
+    with pytest.raises(ValueError, match="rejects positive"):
+        HardNegativeBank([positive])
+    bank = HardNegativeBank(seed=0, min_wide_area_px=64)
+    with pytest.raises(ValueError, match="rejects positive"):
+        bank.add(positive)
+    small = _sample("small", "s2", positive=False, fg_pixels=4, tile=16)
+    wide = _sample("wide", "s3", positive=False, fg_pixels=100, tile=16)
+    bank.extend([small, wide])
+    assert len(bank) == 2
+    drawn = bank.draw(5)
+    assert len(drawn) == 5
+    assert all(not sample.is_positive for sample in drawn)
+    wide_drawn = bank.draw_wide_area(5)
+    assert len(wide_drawn) == 5
+    assert all(sample.sample_id == "wide" for sample in wide_drawn)
+
+
+def test_train_proposer_one_epoch_cpu_and_site_leakage_guard(tmp_path: Path) -> None:
+    """One-epoch CPU proposer training returns finite losses and rejects site leakage."""
+    torch.manual_seed(0)
+    model = DualStreamProposer(
+        terrain_backbone="resnet18",
+        aerial_backbone="resnet18",
+        pretrained=False,
+        hidden_dim=8,
+        aerial_dropout=0.30,
+    )
+    train_samples = [
+        _sample(
+            "tr1",
+            "site_a",
+            positive=True,
+            slope=5.0,
+            fg_pixels=16,
+            class_value=1,
+            tile=64,
+            with_aerial=True,
+        ),
+        _sample(
+            "tr2",
+            "site_b",
+            positive=False,
+            slope=25.0,
+            fg_pixels=4,
+            tile=64,
+        ),
+    ]
+    val_samples = [
+        _sample(
+            "va1",
+            "site_c",
+            positive=True,
+            slope=6.0,
+            fg_pixels=16,
+            class_value=1,
+            tile=64,
+            with_aerial=True,
+        ),
+    ]
+    save_path = tmp_path / "best.pt"
+    metrics = train_proposer(
+        model,
+        train_samples,
+        val_samples,
+        epochs=1,
+        batch_size=2,
+        grad_accum_steps=2,
+        device="cpu",
+        seed=0,
+        save_path=save_path,
+    )
+    assert math.isfinite(metrics["train_loss"])
+    assert math.isfinite(metrics["val_loss"])
+    assert math.isfinite(metrics["best_val_loss"])
+    assert metrics["steps"] >= 1.0
+    assert save_path.is_file()
+    leak_train = [_sample("l1", "site_shared", positive=True)]
+    leak_val = [_sample("l2", "site_shared", positive=False)]
+    with pytest.raises(ValueError, match="site_id leakage"):
+        train_proposer(model, leak_train, leak_val, epochs=1, device="cpu")
