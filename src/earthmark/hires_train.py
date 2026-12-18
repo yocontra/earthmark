@@ -10,7 +10,6 @@ candidate-density cap, then frozen for every evaluator.
 from __future__ import annotations
 
 import json
-import logging
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,6 +27,8 @@ from earthmark.hires import (
     aoi_bbox,
     bbox_metrics,
     metric_crs_for,
+    prepare_stack,
+    stack_paths,
     write_thresholds,
 )
 from earthmark.hires_eval import _checkpoints
@@ -41,13 +42,9 @@ if TYPE_CHECKING:
 
     from earthmark.config import RegionConfig, TrainConfig
 
-LOGGER = logging.getLogger(__name__)
-
 MASK_THRESHOLDS: Final[tuple[float, ...]] = tuple(round(0.20 + 0.05 * i, 2) for i in range(13))
 SCORE_THRESHOLDS: Final[tuple[float, ...]] = tuple(round(0.30 + 0.05 * i, 2) for i in range(13))
-DEFAULT_MASK: Final[float] = 0.5
 DEFAULT_PATCH: Final[float] = 0.5
-DEFAULT_SCORE: Final[float] = 0.5
 DEFAULT_UNET_MIN: Final[float] = 0.3
 MAX_DENSITY_PER_KM2: Final[float] = 1.0
 
@@ -186,19 +183,8 @@ def select_thresholds(
     """Grid-search mask/score thresholds on fold 1; density <= 1/km2."""
     references = _validation_references(labels_gpkg)
     if not references:
-        thresholds = Thresholds(
-            patch=DEFAULT_PATCH,
-            mask=DEFAULT_MASK,
-            unet_min=DEFAULT_UNET_MIN,
-            score=DEFAULT_SCORE,
-            objective="unselected (no fold-1 validation polygons)",
-            fold=-1,
-            n=0,
-            created_at=datetime.now(UTC).isoformat(),
-        )
-        write_thresholds(run_dir, thresholds)
-        LOGGER.warning("no fold-1 labels; thresholds are unselected defaults")
-        return thresholds
+        msg = "no fold-1 validation polygons; cannot select thresholds"
+        raise TrainGateError(msg)
     patch_ckpt, unet_ckpt = _checkpoints(run_dir)
     device_obj = resolve_device(device)
     from earthmark.infer import _checkpoint_config
@@ -237,19 +223,6 @@ def select_thresholds(
         msg = "no validation AOIs configured"
         raise TrainGateError(msg)
     aoi = validation_aois[0]
-    path = data_root / "derived" / aoi / "stack_az315.tif"
-    if not path.exists():
-        path = data_root / "derived" / aoi / "stack.tif"
-    stack, transform, crs, resolution = read_stack(path)
-    probability = predict_unet_aoi(
-        unet_model,
-        [stack],
-        device=device_obj,
-        window_px=unet_size,
-        stride_m=stride_m,
-        resolution_m=resolution,
-        flip=True,
-    )
     bbox = aoi_bbox(cfg, aoi)
     references = {
         name: geometry
@@ -260,9 +233,23 @@ def select_thresholds(
     if not references:
         msg = f"no validation polygons inside {aoi}"
         raise TrainGateError(msg)
+    stack_files = stack_paths(cfg, aoi, data_root=data_root, resolution=cfg.resolution_m)
+    stack, transform, crs, resolution = read_stack(stack_files[0])
+    stack = prepare_stack(stack)
+    stacks = [stack, *(prepare_stack(read_stack(path)[0]) for path in stack_files[1:])]
+    probability = predict_unet_aoi(
+        unet_model,
+        stacks,
+        device=device_obj,
+        window_px=unet_size,
+        stride_m=stride_m,
+        resolution_m=resolution,
+        flip=len(stacks) == 1,
+    )
     best: tuple[float, Thresholds] | None = None
     area = aoi_area_km2(cfg, aoi)
-    metric_crs = metric_crs_for(cfg, -111.0, 34.0)
+    centroid = next(iter(references.values())).centroid
+    metric_crs = metric_crs_for(cfg, centroid.x, centroid.y)
     for mask in MASK_THRESHOLDS:
         for score in SCORE_THRESHOLDS:
             thresholds = Thresholds(

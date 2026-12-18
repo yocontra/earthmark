@@ -15,8 +15,7 @@ from __future__ import annotations
 import json
 import math
 import time
-from pathlib import Path
-from typing import Any, Final, override
+from typing import TYPE_CHECKING, Any, Final, override
 
 import geopandas as gpd
 import numpy as np
@@ -26,7 +25,7 @@ from torch.utils.data import DataLoader
 
 from earthmark.frontier.crop_audit import STATUS_EXISTING_LABELS, STATUS_VERIFIED, load_crop_audit
 from earthmark.frontier.instance_data import InstancePatchDataset, instance_stats_digest
-from earthmark.frontier.instance_train import filter_training_tiles
+from earthmark.frontier.instance_train import clean_synthetic_tiles, filter_training_tiles
 from earthmark.frontier.small_structure import (
     ARCH_NAME,
     DEFAULT_THRESHOLDS,
@@ -34,6 +33,9 @@ from earthmark.frontier.small_structure import (
     small_structure_loss,
 )
 from earthmark.model import resolve_device
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 FOLD0_HOLDOUT: Final[tuple[str, ...]] = (
     "perry_mesa_s1",
@@ -58,26 +60,13 @@ def _synthetic_paths(synthetic_dir: Path, blocked: set[str]) -> list[Path]:
 
     The synthetic builder draws real backgrounds from ``data_hires/derived``.
     A tile can therefore leak held-out Perry Mesa terrain even when its own
-    filename (``synthetic_017``) says nothing about the source.  Read the
-    manifest and filter by every path component of the source DEM.
+    filename (``synthetic_017``) says nothing about the source.  The manifest
+    is required; filter by every path component of the source DEM.
     """
-    manifest_path = synthetic_dir.parent / "instance_synthetic_manifest.json"
-    if not manifest_path.is_file():
-        return [
-            path
-            for path in sorted(synthetic_dir.glob("*.npz"))
-            if not _forbidden(path.stem, blocked)
-        ]
-    records = json.loads(manifest_path.read_text(encoding="utf-8")).get("records", [])
-    allowed: list[Path] = []
-    for record in records:
-        source = str(record.get("source", ""))
-        if any(_forbidden(part, blocked) for part in Path(source).parts):
-            continue
-        path = synthetic_dir / str(record.get("tile", ""))
-        if path.is_file():
-            allowed.append(path)
-    return sorted(set(allowed))
+    return clean_synthetic_tiles(
+        synthetic_dir,
+        is_forbidden=lambda part: _forbidden(part, blocked),
+    )
 
 
 def collect_fold0_tiles(
@@ -550,7 +539,9 @@ def train_small_structure_fold0(
             for parameter in getattr(model.encoder, f"stages_{index}").parameters():
                 parameter.requires_grad_(requires_grad=False)
     start_step = 0
-    if resume is not None and resume.is_file():
+    if resume is not None:
+        if not resume.is_file():
+            raise FileNotFoundError(resume)
         checkpoint = torch.load(resume, map_location=dev, weights_only=False)
         model.load_state_dict(checkpoint["model"])
         start_step = int(checkpoint.get("step", 0))
@@ -732,7 +723,9 @@ def train_small_structure_fold0(
     if best_step == 0:
         torch.save(final_payload, out_dir / "best.pt")
     else:
-        model.load_state_dict(torch.load(out_dir / "best.pt", map_location=dev)["model"])
+        model.load_state_dict(
+            torch.load(out_dir / "best.pt", map_location=dev, weights_only=False)["model"]
+        )
         model.to(dev)
 
     thresholds = select_thresholds(model, val_paths, device=str(dev))

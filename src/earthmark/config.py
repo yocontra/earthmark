@@ -63,7 +63,6 @@ class RegionConfig(FrozenModel):
     data_root: str = "data"
     metric_crs: str | None = None
     source: str = "3dep"
-    strata: tuple[str, ...] = ()
 
 
 class PatchConfig(FrozenModel):
@@ -88,16 +87,12 @@ class UnetConfig(FrozenModel):
     patience: int = 8
     pos_weight: float = 10.0
     loss: str = "bce_dice"
-    sigma_manual: float = 6.0
-    sigma_weak: float = 20.0
 
 
 class SslConfig(FrozenModel):
     enabled: bool = False
     method: str = "dino"
     epochs: int = 100
-    gpu: str = ""
-    exclude_buffer_m: float = 520.0
     tiles: int = 0
     size: int = 256
 
@@ -157,7 +152,6 @@ class EvalConfig(FrozenModel):
 class WebConfig(FrozenModel):
     site_name: str = "LiDAR Archaeology"
     public_url: str = ""
-    image_size: int = 1024
     satellite_service: str = (
         "https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/export"
     )

@@ -19,13 +19,17 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 from scipy import stats
+from scipy.optimize import linear_sum_assignment
 from shapely import wkt
 from shapely.geometry import Point, box
 
 from earthmark.hires import (
-    AZIMUTHS,
     CITY_MAX_DENSITY_PER_KM2,
     CITY_TOP20_MAX_PLAUSIBLE,
+    GLOBAL_BBOX_PASS_FRACTION,
+    GLOBAL_FEW_SHOT_MIN_RECALL,
+    GLOBAL_MAX_FP_PER_KM2,
+    GLOBAL_ZERO_SHOT_MIN_RECALL,
     HELDOUT_BBOX_CENTER_MAX_M,
     HELDOUT_BBOX_CORNER_MAX_M,
     HELDOUT_BBOX_PASS_FRACTION,
@@ -37,12 +41,16 @@ from earthmark.hires import (
     NEGATIVE_MIN_AOIS,
     SAMPLE_FEATURES,
     SAMPLE_MAX_DENSITY_PER_KM2,
+    HiresError,
     Thresholds,
+    aoi_area_km2,
     aoi_bbox,
     bbox_metrics,
     metric_crs_for,
+    prepare_stack,
     read_thresholds,
     score_sample,
+    stack_paths,
 )
 from earthmark.infer import predict_unet_aoi, read_stack, segment_components, write_candidates
 from earthmark.model import load_patch, load_unet, resolve_device
@@ -109,34 +117,39 @@ def _checkpoints(run_dir: Path) -> tuple[Path, Path]:
     raise EvalGateError(msg)
 
 
-def _stack_paths(cfg: RegionConfig, aoi: str, *, data_root: Path, resolution: float) -> list[Path]:
-    if cfg.aois[aoi].role == "city_test" or resolution >= 1.0:
-        azimuths = (AZIMUTHS[-1],)
-    else:
-        azimuths = AZIMUTHS
-    paths = []
-    for azimuth in azimuths:
-        path = data_root / "derived" / aoi / f"stack_az{azimuth}.tif"
-        if path.exists():
-            paths.append(path)
-    fallback = data_root / "derived" / aoi / "stack.tif"
-    if not paths and fallback.exists():
-        paths = [fallback]
-    if not paths:
-        msg = f"missing terrain stack for {aoi}"
-        raise EvalGateError(msg)
-    return paths
+def verify_frozen_labels(path: Path) -> gpd.GeoDataFrame:
+    """Load a frozen label GeoPackage and verify its recorded content hash.
 
+    ``labels.freeze_label_subset`` stores the digest of the feature records in
+    the ``sha256`` column. Evaluators must reject a missing, missing-column, or
+    modified frozen label file instead of silently scoring new geometry.
+    """
+    if not path.exists():
+        msg = f"frozen labels not found: {path}"
+        raise HiresError(msg)
+    frame = _load_frame(path)
+    if "sha256" not in frame.columns:
+        msg = f"frozen labels missing sha256 column: {path}"
+        raise HiresError(msg)
+    stored = {
+        str(value).strip()
+        for value in frame["sha256"].tolist()
+        if not pd.isna(value) and str(value).strip()
+    }
+    if not stored:
+        msg = f"frozen labels missing recorded sha256 value: {path}"
+        raise HiresError(msg)
+    if len(stored) != 1:
+        msg = f"frozen labels rows have inconsistent sha256 values: {path}"
+        raise HiresError(msg)
+    recorded = stored.pop()
+    from earthmark.labels import _sha256_frame
 
-def _aoi_area_km2(cfg: RegionConfig, aoi: str) -> float:
-    bbox = aoi_bbox(cfg, aoi)
-    lat = (bbox[1] + bbox[3]) / 2.0
-    lon = (bbox[0] + bbox[2]) / 2.0
-    from earthmark.hires import project_geometry
-
-    crs = metric_crs_for(cfg, lon, lat)
-    projected = project_geometry(box(*bbox), crs)
-    return float(projected.area / 1_000_000.0)
+    recomputed = _sha256_frame(frame)
+    if recorded != recomputed:
+        msg = f"frozen label hash mismatch: {path} recorded={recorded} recomputed={recomputed}"
+        raise HiresError(msg)
+    return frame
 
 
 def _resolve_device(device: str | None) -> torch.device:
@@ -186,9 +199,10 @@ def infer_aoi_candidates(
         encoder=unet_encoder,
         in_channels=_checkpoint_channels(unet_ckpt, fallback=6),
     )
-    paths = _stack_paths(cfg, aoi, data_root=data_root, resolution=resolution)
+    paths = stack_paths(cfg, aoi, data_root=data_root, resolution=resolution)
     stack, transform, crs, actual_resolution = read_stack(paths[0])
-    stacks = [stack, *(read_stack(path)[0] for path in paths[1:])]
+    stack = prepare_stack(stack)
+    stacks = [stack, *(prepare_stack(read_stack(path)[0]) for path in paths[1:])]
     probability = predict_unet_aoi(
         unet,
         stacks,
@@ -238,7 +252,7 @@ def infer_aoi_candidates(
     return AoiCandidates(
         aoi=aoi,
         candidates=tuple(candidates),
-        area_km2=_aoi_area_km2(cfg, aoi),
+        area_km2=aoi_area_km2(cfg, aoi),
         probability_path=prob_path,
     )
 
@@ -279,12 +293,9 @@ def sample_evaluation(
     unet_window_px: int = 1024,
 ) -> dict[str, object]:
     """Score the four sample features with one-to-one bbox assignment."""
-    thresholds = read_thresholds(run_dir)
     labels = label_gpkg or (data_root / "labels" / "sample_frozen.gpkg")
-    if not labels.exists():
-        msg = f"frozen sample labels not found: {labels}"
-        raise EvalGateError(msg)
-    frame = _load_frame(labels)
+    frame = verify_frozen_labels(labels)
+    thresholds = read_thresholds(run_dir)
     references = _sample_references(frame)
     per_aoi: dict[str, AoiCandidates] = {}
     for name in references:
@@ -389,7 +400,7 @@ def city_evaluation(
             unet_window_px=unet_window_px,
         )
         bbox = aoi_bbox(cfg, aoi)
-        total_area = _aoi_area_km2(cfg, aoi)
+        total_area = aoi_area_km2(cfg, aoi)
         masked_area = total_area
         candidates = list(entry.candidates)
         if known_points:
@@ -532,10 +543,20 @@ def negative_evaluation(
     return payload
 
 
-def _heldout_references(frame: gpd.GeoDataFrame) -> dict[str, BaseGeometry]:
+def _references_in_aois(
+    cfg: RegionConfig,
+    frame: gpd.GeoDataFrame,
+    aois: Sequence[str],
+) -> dict[str, BaseGeometry]:
+    """Keep only reference features whose representative point lies in ``aois``."""
     refs: dict[str, BaseGeometry] = {}
     for _, row in frame.iterrows():
-        refs[str(row.get("feature_id"))] = cast("BaseGeometry", wkt.loads(row.geometry.wkt))
+        point = row.geometry.representative_point()
+        for aoi in aois:
+            bbox = aoi_bbox(cfg, aoi)
+            if bbox[0] <= point.x <= bbox[2] and bbox[1] <= point.y <= bbox[3]:
+                refs[str(row["feature_id"])] = cast("BaseGeometry", wkt.loads(row.geometry.wkt))
+                break
     return refs
 
 
@@ -552,12 +573,9 @@ def heldout_evaluation(
     device: str | None = None,
 ) -> dict[str, object]:
     """One frozen held-out evaluation with site-cluster bootstrap."""
-    thresholds = read_thresholds(run_dir)
     labels = data_root / "labels" / "heldout_frozen.gpkg"
-    if not labels.exists():
-        msg = f"heldout labels not found: {labels}"
-        raise EvalGateError(msg)
-    frame = _load_frame(labels)
+    frame = verify_frozen_labels(labels)
+    thresholds = read_thresholds(run_dir)
     pilot = len(frame) < HELDOUT_MIN_FEATURES or frame["site_id"].nunique() < HELDOUT_MIN_SITES
     # Heldout AOIs are the configured AOIs whose role is heldout; each must
     # contain only heldout features.
@@ -565,16 +583,7 @@ def heldout_evaluation(
     if not held_aois:
         msg = "no heldout AOIs configured"
         raise EvalGateError(msg)
-    references: dict[str, BaseGeometry] = {}
-    feature_aoi: dict[str, str] = {}
-    for _, row in frame.iterrows():
-        point = row.geometry.representative_point()
-        for aoi in held_aois:
-            bbox = aoi_bbox(cfg, aoi)
-            if bbox[0] <= point.x <= bbox[2] and bbox[1] <= point.y <= bbox[3]:
-                references[str(row["feature_id"])] = wkt.loads(row.geometry.wkt)
-                feature_aoi[str(row["feature_id"])] = aoi
-                break
+    references = _references_in_aois(cfg, frame, held_aois)
     candidates: list[Candidate] = []
     area = 0.0
     for aoi in held_aois:
@@ -590,10 +599,11 @@ def heldout_evaluation(
         )
         candidates.extend(entry.candidates)
         area += entry.area_km2
-    metric_crs = metric_crs_for(cfg, -111.0, 34.0)
+    centroid = next(iter(references.values())).centroid if references else None
+    metric_crs = (
+        metric_crs_for(cfg, centroid.x, centroid.y) if centroid is not None else "EPSG:4326"
+    )
     # One-to-one IoU assignment.
-    from scipy.optimize import linear_sum_assignment
-
     names = list(references)
     ious = np.zeros((len(names), len(candidates)), dtype=np.float64)
     for row, name in enumerate(names):
@@ -675,7 +685,13 @@ async def cross_region_evaluation(
     *,
     regions: Sequence[str] = ("mx_maya", "us_co", "us_ak"),
 ) -> dict[str, object]:
-    """Zero-shot audit for Mexico/Colorado/Alaska; missing labels are a blocker."""
+    """Diagnostic zero-shot audit for Mexico/Colorado/Alaska.
+
+    References are restricted to features inside heldout AOIs. Zero-shot recall,
+    bbox pass fraction, and FP density are compared with the GLOBAL_* gates.
+    The transfer gate itself requires 20-shot fine-tune labels, which are not
+    present, so each region remains failed and ``passes`` is always false.
+    """
     from earthmark.config import load_region
 
     results: dict[str, object] = {}
@@ -684,13 +700,14 @@ async def cross_region_evaluation(
         data_root = Path(cfg.data_root)
         labels = data_root / "labels" / "heldout_frozen.gpkg"
         held_aois = [name for name, aoi in cfg.aois.items() if aoi.role == "heldout"]
-        missing_stacks = [
-            name
-            for name in held_aois
-            if not (data_root / "derived" / name / "stack.tif").exists()
-            and not (data_root / "derived" / name / "stack_az315.tif").exists()
-        ]
-        if not labels.exists() or missing_stacks:
+        frame = verify_frozen_labels(labels) if labels.exists() else None
+        missing_stacks: list[str] = []
+        for name in held_aois:
+            try:
+                stack_paths(cfg, name, data_root=data_root, resolution=cfg.resolution_m)
+            except HiresError:
+                missing_stacks.append(name)
+        if frame is None or missing_stacks:
             results[region] = {
                 "blocked": True,
                 "reason": "missing regional heldout labels or terrain",
@@ -700,8 +717,15 @@ async def cross_region_evaluation(
             continue
 
         thresholds = read_thresholds(run_dir)
-        frame = _load_frame(labels)
-        references = _heldout_references(frame)
+        references = _references_in_aois(cfg, frame, held_aois)
+        if not references:
+            results[region] = {
+                "blocked": True,
+                "reason": "no heldout reference features inside heldout AOIs",
+                "labels": str(labels),
+                "missing_stacks": [],
+            }
+            continue
         candidates: list[Candidate] = []
         area = 0.0
         for aoi in held_aois:
@@ -716,30 +740,64 @@ async def cross_region_evaluation(
             )
             candidates.extend(entry.candidates)
             area += entry.area_km2
-        metric_crs = metric_crs_for(cfg, -111.0, 34.0)
-        report = score_sample(
-            references,
-            candidates,
-            metric_crs=metric_crs,
-            aoi_area_km2=area,
+        centroid = next(iter(references.values())).centroid
+        metric_crs = metric_crs_for(cfg, centroid.x, centroid.y)
+        names = list(references)
+        ious = np.zeros((len(names), len(candidates)), dtype=np.float64)
+        for row, name in enumerate(names):
+            for col, candidate in enumerate(candidates):
+                ious[row, col] = bbox_metrics(
+                    _candidate_polygon(candidate), references[name], metric_crs=metric_crs
+                ).polygon_iou
+        rows, cols = linear_sum_assignment(-ious)
+        matched = [(row, col) for row, col in zip(rows, cols, strict=True) if ious[row, col] > 0.0]
+        bbox_passes = 0
+        for row, col in matched:
+            metrics = bbox_metrics(
+                _candidate_polygon(candidates[col]),
+                references[names[row]],
+                metric_crs=metric_crs,
+            )
+            if (
+                metrics.center_error_m <= HELDOUT_BBOX_CENTER_MAX_M
+                and metrics.max_corner_error_m <= HELDOUT_BBOX_CORNER_MAX_M
+            ):
+                bbox_passes += 1
+        zero_shot_recall = len(matched) / max(len(names), 1)
+        bbox_pass_fraction = bbox_passes / len(matched) if matched else 0.0
+        fp = max(0, len(candidates) - len(matched))
+        fp_density = fp / area if area > 0 else math.inf
+        zero_shot_passes = (
+            zero_shot_recall >= GLOBAL_ZERO_SHOT_MIN_RECALL
+            and bbox_pass_fraction >= GLOBAL_BBOX_PASS_FRACTION
+            and fp_density <= GLOBAL_MAX_FP_PER_KM2
         )
         results[region] = {
             "blocked": False,
-            "features": len(references),
-            "hits": report.hit_count,
-            "bbox_passes": report.bbox_pass_count,
-            "density_per_km2": report.density_per_km2,
-            "zero_shot_recall": report.hit_count / max(len(references), 1),
-            "few_shot": False,
+            "features": len(names),
+            "matches": len(matched),
+            "candidates": len(candidates),
+            "area_km2": area,
+            "zero_shot_recall": zero_shot_recall,
+            "bbox_pass_fraction": bbox_pass_fraction,
+            "fp_per_km2": fp_density,
+            "zero_shot_passes": zero_shot_passes,
+            "few_shot_supported": False,
+            "few_shot_recall": None,
+            "few_shot_min_recall": GLOBAL_FEW_SHOT_MIN_RECALL,
+            "few_shot_passes": False,
+            "passes": False,
         }
     payload = {
         "created_at": datetime.now(UTC).isoformat(),
         "regions": results,
         "passes": False,
         "note": (
-            "zero-shot is diagnostic; 20-shot fine-tune labels are required for the transfer gate"
+            "zero-shot diagnostics use GLOBAL_* gates; 20-shot fine-tune labels are "
+            "absent, so the cross-region transfer gate fails"
         ),
     }
+    run_dir.mkdir(parents=True, exist_ok=True)  # ruff: ignore[blocking-path-method-in-async-function]
     (run_dir / "cross_region.json").write_text(
         json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )

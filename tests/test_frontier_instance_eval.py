@@ -278,6 +278,16 @@ def test_synthetic_filter_drops_fold0_source_terrain(tmp_path: Path) -> None:
     assert [path.name for path in selected] == ["synthetic_000.npz"]
 
 
+def test_synthetic_filter_requires_manifest(tmp_path: Path) -> None:
+    from earthmark.frontier.small_structure_train import _synthetic_paths  # ruff: ignore[import-private-name]
+
+    synthetic_dir = tmp_path / "instance_synthetic"
+    synthetic_dir.mkdir()
+    (synthetic_dir / "synthetic_000.npz").write_bytes(b"stub")
+    with pytest.raises(FileNotFoundError, match="instance_synthetic_manifest"):
+        _synthetic_paths(synthetic_dir, set())
+
+
 def test_fold0_split_excludes_inner_validation_and_dedupes(tmp_path: Path) -> None:
     from earthmark.frontier.small_structure_train import _split_fit_val  # ruff: ignore[import-private-name]
 

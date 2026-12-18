@@ -61,11 +61,14 @@ Rejected or inapplicable alternatives:
 
 ### Legacy crop defect
 
-`scripts/make_crops.py` requests a 1024 px square from a lon/lat bbox whose
-degree sides are unequal (a 120 m square is ~1.2:1 in degrees at Arizona
-latitudes). ArcGIS expands the latitude side to square the bbox in degrees, so
-the stored PNGs cover **1.20-1.23x more ground N-S than their JSON bounds
-claim**, with anisotropic pixels (~0.117 m E-W, ~0.141 m N-S at 33.5°).
+Before the aspect-preservation fix, `scripts/make_crops.py` requested a 1024 px
+square from a lon/lat bbox whose degree sides were unequal (a 120 m square is
+~1.2:1 in degrees at Arizona latitudes). ArcGIS expanded the latitude side to
+square the bbox in degrees, so the stored legacy PNGs cover **1.20-1.23x more
+ground N-S than their JSON bounds claim**, with anisotropic pixels (~0.117 m
+E-W, ~0.141 m N-S at 33.5°). The current script passes
+`adjustAspectRatio=false` and records `aspect_preserved: true`; the legacy
+files remain only as the comparison baseline below.
 
 Consequences:
 
@@ -423,9 +426,9 @@ uv run python scripts/fetch_hires_naip.py --aoi circlestone --only-missing
 ```
 
 `--service USGSNAIPPlus` switches the mosaic; the default is
-`USGSNAIPImagery`. The script retries transient HTTP 502s with 2/4/8/16 s
-backoff and writes `runs/hires/source_audit/sat_naip/metrics.json` after every
-run.
+`USGSNAIPImagery`. The script retries failed export responses (non-200 status
+or a non-image body) with 2/4/8/16 s backoff and writes
+`runs/hires/source_audit/sat_naip/metrics.json` after every run.
 
 ### Honesty rules applied
 

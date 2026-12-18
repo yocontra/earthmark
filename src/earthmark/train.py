@@ -79,6 +79,7 @@ LOVASZ_DICE_WEIGHT: Final = 0.4
 LOVASZ_LOSS_WEIGHT: Final = 0.2
 DICE_NUMERATOR: Final = 2.0
 CHANNEL_DROPOUT: Final = 0.1
+SUPPORTED_UNET_LOSSES: Final = ("bce_dice", "focal", "dice", "bce_dice_lovasz")
 
 
 class TrainingDataError(RuntimeError):
@@ -681,6 +682,11 @@ def _unet_criterion(
             )
 
         return criterion
+
+    if cfg.unet.loss != "bce_dice":
+        supported = ", ".join(SUPPORTED_UNET_LOSSES)
+        msg = f"unsupported unet.loss {cfg.unet.loss!r}; supported values: {supported}"
+        raise ValueError(msg)
 
     def criterion(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         return cast(

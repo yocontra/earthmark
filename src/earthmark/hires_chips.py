@@ -26,13 +26,10 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 from affine import Affine
-from pyproj import Transformer
 from rasterio.features import rasterize
-from shapely import transform as shapely_transform_coords
 from shapely.geometry import Point, box
 
 from earthmark.chips import _crop, _open_stack, _Stack, _valid_mask
-from earthmark.geo import bbox_around
 from earthmark.hires import (
     AZIMUTHS,
     CHIP_FOLD_BUFFER_M,
@@ -40,6 +37,8 @@ from earthmark.hires import (
     PATCH_INPUT_PX,
     UNET_FOV_M,
     UNET_INPUT_PX,
+    aoi_bbox,
+    project_geometry,
 )
 
 if TYPE_CHECKING:
@@ -145,16 +144,6 @@ def _stack_path(derived_dir: Path, aoi: str, azimuth: int) -> Path:
     if direct.exists():
         return direct
     return derived_dir / aoi / "stack.tif"
-
-
-def _project(geometry: BaseGeometry, crs: str) -> BaseGeometry:
-    transformer = Transformer.from_crs("EPSG:4326", crs, always_xy=True)
-
-    def _fn(coords: np.ndarray) -> np.ndarray:
-        xs, ys = transformer.transform(coords[:, 0], coords[:, 1])
-        return np.column_stack([xs, ys])
-
-    return cast("BaseGeometry", shapely_transform_coords(geometry, _fn))
 
 
 def _contains(geometry: BaseGeometry, lon: float, lat: float) -> bool:
@@ -296,7 +285,7 @@ def _foreign_mask_hit(
     for label in labels:
         if label.split == split or label.split < 0:
             continue
-        projected = _project(label.geometry, stack.crs)
+        projected = project_geometry(label.geometry, stack.crs)
         if window.intersects(projected):
             return True
     return False
@@ -312,7 +301,7 @@ def _near_eval_fold(
     for label in labels:
         if label.split not in {0, 1}:
             continue
-        projected = _project(label.geometry, stack.crs)
+        projected = project_geometry(label.geometry, stack.crs)
         if window.distance(projected) < buffer_m:
             return True
     return False
@@ -337,17 +326,8 @@ def _build_patches_sync(
         if label.split < 0:
             continue
         point = label.geometry.representative_point()
-        for name, aoi in cfg.aois.items():
-            center = aoi.center
-            bbox = (
-                aoi.bbox
-                if aoi.bbox is not None
-                else bbox_around(center[0], center[1], aoi.buffer_m)
-                if center is not None
-                else None
-            )
-            if bbox is None:
-                continue
+        for name in cfg.aois:
+            bbox = aoi_bbox(cfg, name)
             if bbox[0] <= point.x <= bbox[2] and bbox[1] <= point.y <= bbox[3]:
                 by_aoi.setdefault(name, []).append(label)
                 break
@@ -366,12 +346,14 @@ def _build_patches_sync(
             dropped.extend(label.feature_id for label in aoi_labels)
             continue
         stack = _open_stack(aoi_name, stack_file)
-        projected_labels = [(_project(label.geometry, stack.crs), label.split) for label in labels]
+        projected_labels = [
+            (project_geometry(label.geometry, stack.crs), label.split) for label in labels
+        ]
         eval_geometries = [geometry for geometry, split in projected_labels if split in {0, 1}]
         fov = min(PATCH_FOV_M, PATCH_INPUT_PX * abs(stack.transform.a))
         for label in aoi_labels:
             points = _sample_points_in_polygon(
-                _project(label.geometry, stack.crs), positive_per_feature, rng
+                project_geometry(label.geometry, stack.crs), positive_per_feature, rng
             )
             made = 0
             for lon_native, lat_native in points:
@@ -386,7 +368,7 @@ def _build_patches_sync(
                 col = round(col_f - fov / (2 * abs(stack.transform.a)))
                 mask = _polygon_mask(
                     stack,
-                    [_project(label.geometry, stack.crs)],
+                    [project_geometry(label.geometry, stack.crs)],
                     row,
                     col,
                     round(fov / abs(stack.transform.a)),
@@ -543,7 +525,7 @@ def _negative_crop(
     if pixels >= stack.width or pixels >= stack.height:
         return None
     projected = projected or [
-        (_project(label.geometry, stack.crs), label.split) for label in labels
+        (project_geometry(label.geometry, stack.crs), label.split) for label in labels
     ]
     eval_geometries = eval_geometries or [
         geometry for geometry, split in projected if split in {0, 1}
@@ -659,16 +641,7 @@ def _build_chips_sync(
             continue
         stack = _open_stack(aoi_name, stack_path)
         aoi_labels = []
-        center = aoi.center
-        bbox = (
-            aoi.bbox
-            if aoi.bbox is not None
-            else bbox_around(center[0], center[1], aoi.buffer_m)
-            if center is not None
-            else None
-        )
-        if bbox is None:
-            continue
+        bbox = aoi_bbox(cfg, aoi_name)
         for label in labels:
             point = label.geometry.representative_point()
             if bbox[0] <= point.x <= bbox[2] and bbox[1] <= point.y <= bbox[3]:
@@ -677,7 +650,7 @@ def _build_chips_sync(
             continue
         geometry_by_fold: dict[int, list[BaseGeometry]] = {}
         for label in aoi_labels:
-            projected = _project(label.geometry, stack.crs)
+            projected = project_geometry(label.geometry, stack.crs)
             geometry_by_fold.setdefault(label.split, []).append(projected)
         pixel = round(UNET_FOV_M / abs(stack.transform.a))
         step = max(1, stride)

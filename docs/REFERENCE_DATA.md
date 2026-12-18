@@ -55,16 +55,14 @@ manifest is reported as `[manifest_invalid]`.
 
 ## Labeler export safety
 
-**The labeler export destination must not be `data_hires/labels/human.gpkg`.**
-That file is frozen oracle data. The labeler's canonical export also writes the
-paired `data_hires/labels/human.geojson`, which is protected for the same
-reason.
+**The labeler export destination must not be `data_hires/labels/human.gpkg`
+or `data_hires/labels/human.geojson`.** Both files are frozen oracle data.
 
-Reviewed labels belong in a separate file:
-
-```text
-data_hires/labels/reviewed_labels.gpkg
-```
+The labeler's canonical export writes only
+`data_hires/labels/reviewed_labels.gpkg` after calling `assert_safe_export`.
+`GET /api/export.geojson` writes that GeoPackage and streams the current
+review labels as an in-memory GeoJSON FeatureCollection in the HTTP response;
+it never writes `human.geojson` or `human.gpkg`.
 
 Export code must call the guard before writing:
 

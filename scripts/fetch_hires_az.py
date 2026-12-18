@@ -52,6 +52,7 @@ OUT_DIR = ROOT / "data_hires" / "sat_hi" / "az"
 AUDIT_DIR = ROOT / "runs" / "hires" / "source_audit" / "sat_az"
 USER_AGENT = "earthmark-hires/1.0"
 MAX_TOTAL_BYTES = 3 * 1024**3  # operator disk cap for this ticket
+BBOX_TOL_DEG = 1e-7
 
 PRIORITY_AOIS = ("circlestone", "cane_spring", "queen_valley", "tuzigoot")
 EXTRA_AOIS = (
@@ -658,7 +659,10 @@ def _compare_aoi_sync(aoi: str, rec: JsonDict, probe: JsonDict, old_extent: Json
         "current_stored_pixels": int(cur_d.size),
         "old_png_actual_bounds_4326": old_extent["bbox"],
         "old_png_json_bounds_4326": old_extent["json_bbox"],
-        "old_png_bbox_matches_json": False,
+        "old_png_bbox_matches_json": all(
+            abs(float(actual) - float(declared)) <= BBOX_TOL_DEG
+            for actual, declared in zip(old_extent["bbox"], old_extent["json_bbox"], strict=True)
+        ),
         "old_png_anisotropy": round(
             ((old_extent["bbox"][3] - old_extent["bbox"][1]) * 111320)
             / (
@@ -928,10 +932,6 @@ def _fmt(v: object, nd: int = 3, dash: str = "-") -> str:
 
 
 def _write_report(rows: list[JsonDict], comp: JsonDict) -> None:
-    by_key: dict[str, JsonDict] = {}
-    for row in rows:
-        by_key.setdefault(row["probe"], row)
-
     lines: list[str] = []
     lines.extend(
         (
@@ -952,7 +952,7 @@ def _write_report(rows: list[JsonDict], comp: JsonDict) -> None:
             "",
             (
                 "It is still a real fidelity correction. The legacy `make_crops.py` export "
-                "requests a square 1024 px image from a lon/lat bbox whose degree sides are "
+                "requested a square 1024 px image from a lon/lat bbox whose degree sides were "
                 "unequal. ArcGIS expands the latitude side, so the stored PNGs cover "
                 "**1.20-1.23x more ground N-S than their JSON bounds claim** and have "
                 "anisotropic pixels (~0.117 m E-W, ~0.141 m N-S at 33.5 deg). Labels mapped "
@@ -1073,6 +1073,57 @@ def _write_report(rows: list[JsonDict], comp: JsonDict) -> None:
             "esri_world_imagery",
         ]
     )
+    lines.extend(
+        (
+            "",
+            (
+                "Coverage, GSD and verdict values above are operator conclusions across all "
+                "eight AOIs. The measured rows from this run (`source_probe.json`) are "
+                "summarized below; a probe marked with a single AOI was only sampled there."
+            ),
+            "",
+            "| Probe | AOIs measured | HTTP/status | Measurement notes |",
+            "|---|---|---|---|",
+        )
+    )
+    measured: dict[str, list[JsonDict]] = {}
+    for row in rows:
+        measured.setdefault(str(row.get("probe", "")), []).append(row)
+    for probe in PROBES:
+        probe_rows = measured.get(probe.key, [])
+        if not probe_rows:
+            lines.append(f"| {probe.key} | - | not probed this run | - |")
+            continue
+        aois_txt = ", ".join(sorted({str(r.get("aoi", "")) for r in probe_rows}))
+        http_vals = sorted({str(r["http"]) for r in probe_rows if r.get("http") is not None})
+        status_parts = [f"http={'/'.join(http_vals)}"] if http_vals else []
+        errors = sorted({str(r["error"]) for r in probe_rows if r.get("error")})
+        if errors:
+            status_parts.append("errors=" + "; ".join(errors)[:80])
+        decisions = sorted(
+            {str(r["decision"]) for r in probe_rows if r.get("decision") is not None}
+        )
+        if decisions:
+            status_parts.append("decision=" + ",".join(decisions))
+        note_parts: list[str] = []
+        gsds = sorted(
+            {str(r["native_gsd_m"]) for r in probe_rows if r.get("native_gsd_m") is not None}
+        )
+        if gsds:
+            note_parts.append("gsd=" + "/".join(gsds))
+        if any("covered" in r for r in probe_rows):
+            covered = sum(1 for r in probe_rows if r.get("covered") is True)
+            note_parts.append(f"covered={covered}/{len(probe_rows)}")
+        for key in ("max_cache_res_m", "matched", "unique_fraction_at_4x", "covered_coarse"):
+            vals = sorted({str(r[key]) for r in probe_rows if r.get(key) is not None})
+            if vals:
+                note_parts.append(f"{key}=" + "/".join(vals))
+        if not note_parts and probe.note:
+            note_parts.append(probe.note)
+        lines.append(
+            f"| {probe.key} | {aois_txt or '-'} | "
+            f"{'; '.join(status_parts) or '-'} | {'; '.join(note_parts) or '-'} |"
+        )
     lines.append("")
     total_mb = (
         sum(p.stat().st_size for p in OUT_DIR.rglob("*") if p.is_file()) / 1e6

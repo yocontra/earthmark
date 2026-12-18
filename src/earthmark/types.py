@@ -44,7 +44,6 @@ class LidarTile(DomainModel):
     quality_level: str = ""
     synthetic_fraction: float | None = None
     class2_fraction: float | None = None
-    point_density: float | None = None
 
 
 class Site(DomainModel):

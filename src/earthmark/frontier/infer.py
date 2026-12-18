@@ -121,7 +121,7 @@ def candidate_proposals(
             image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
             if image.shape[:2] != (1024, 1024):
                 image = cv2.resize(image, (1024, 1024), interpolation=cv2.INTER_AREA)
-            naip_items = sam_image_candidates(image)
+            naip_items = sam_image_candidates(image, resolution_m=resolution_m)
     if naip_items:
         # NAIP high-resolution masks already cover small Arizona structures;
         # skip the second full-resolution SAM pass and edge morphology.
@@ -129,7 +129,7 @@ def candidate_proposals(
         morphology_items = []
         sam_backend = "sam_naip"
     else:
-        sam_items, sam_backend = sam_candidates(views)
+        sam_items, sam_backend = sam_candidates(views, resolution_m=resolution_m)
         morphology_items = morphology_candidates(views, resolution_m=resolution_m)
     merged = merge_candidates([localizer_items, sam_items, naip_items, morphology_items])
     if not merged:

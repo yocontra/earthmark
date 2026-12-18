@@ -23,7 +23,6 @@ from scipy.optimize import linear_sum_assignment
 from shapely import transform as shapely_transform_coords
 from shapely import wkt
 from shapely.geometry import MultiPolygon, Polygon, box
-from shapely.ops import unary_union
 
 from earthmark.geo import bbox_around
 
@@ -64,19 +63,12 @@ GLOBAL_FEW_SHOT_MIN_RECALL: Final[float] = 0.70
 GLOBAL_BBOX_PASS_FRACTION: Final[float] = 0.80
 GLOBAL_MAX_FP_PER_KM2: Final[float] = 0.5
 FIELD_MIN_CONFIRMED: Final[int] = 10
+FIELD_MIN_VISITED: Final[int] = 50
 PATCH_FOV_M: Final[float] = 112.0
 UNET_FOV_M: Final[float] = 512.0
 PATCH_INPUT_PX: Final[int] = 224
 UNET_INPUT_PX: Final[int] = 1024
 HIRES_RESOLUTION_M: Final[float] = 0.5
-STACK_BANDS: Final[tuple[str, ...]] = (
-    "dem",
-    "slrm_5m",
-    "svf_5m",
-    "positive_openness_5m",
-    "slope",
-    "hillshade_315",
-)
 AZIMUTHS: Final[tuple[int, ...]] = (45, 135, 225, 315)
 CHIP_FOLD_BUFFER_M: Final[float] = 520.0
 COMPONENT_MIN_AREA_M2: Final[float] = 5.0
@@ -94,15 +86,6 @@ LEGACY_ROLE_MAP: Final[dict[str, str]] = {
     "test_extra": "sample",
     "negative": "negative_control",
 }
-FOLD_COUNT: Final[int] = 5
-FOLD_ROLES: Final[dict[int, str]] = {
-    0: "sample",
-    1: "validation",
-    2: "train",
-    3: "train",
-    4: "train",
-}
-
 #: Canonical gate values mirrored into GateConfig and configs/train_az_hires.yaml.
 GATE_TOLERANCE: Final[float] = 1e-9
 GATE_CONSTANTS: Final[dict[str, float | int]] = {
@@ -210,15 +193,44 @@ def project_geometry(
     return cast("BaseGeometry", shapely_transform_coords(geometry, _fn))
 
 
-def filled_outer_footprint(geometry: BaseGeometry) -> BaseGeometry:
-    """Return the filled outer footprint of a polygon or polygon collection."""
-    if isinstance(geometry, Polygon):
-        return geometry if geometry.is_valid else cast("BaseGeometry", geometry.buffer(0))
-    if isinstance(geometry, MultiPolygon):
-        merged = unary_union(list(geometry.geoms))
-        return filled_outer_footprint(merged)
-    msg = f"reference must be polygonal, got {geometry.geom_type}"
-    raise HiresError(msg)
+def prepare_stack(stack: np.ndarray) -> np.ndarray:
+    """Clamp a raw terrain stack and replace nodata/invalid cells with zero.
+
+    Training clips every chip to [0, 1] with NaN/inf mapped to finite values,
+    and the patch path uses the model's own ``_prepare_stack``. Inference and
+    threshold selection must apply the same transform before calling either
+    network.
+    """
+    from earthmark.model import _prepare_stack
+
+    clean, _valid = _prepare_stack(stack)
+    return clean
+
+
+def stack_paths(
+    cfg: RegionConfig,
+    aoi: str,
+    *,
+    data_root: Path,
+    resolution: float,
+) -> list[Path]:
+    """Return the terrain stacks an AOI evaluation should average over."""
+    if cfg.aois[aoi].role == "city_test" or resolution >= 1.0:
+        azimuths = (AZIMUTHS[-1],)
+    else:
+        azimuths = AZIMUTHS
+    paths = []
+    for azimuth in azimuths:
+        path = data_root / "derived" / aoi / f"stack_az{azimuth}.tif"
+        if path.exists():
+            paths.append(path)
+    fallback = data_root / "derived" / aoi / "stack.tif"
+    if not paths and fallback.exists():
+        paths = [fallback]
+    if not paths:
+        msg = f"missing terrain stack for {aoi}"
+        raise HiresError(msg)
+    return paths
 
 
 # --------------------------------------------------------------------------
@@ -561,6 +573,8 @@ def score_sample(
 
 @dataclass(frozen=True, slots=True)
 class Thresholds:
+    # patch/unet_min remain in the frozen JSON schema for artifact compatibility
+    # even though segmentation currently gates on mask and score only.
     patch: float
     mask: float
     unet_min: float
@@ -624,11 +638,17 @@ def read_thresholds(run_dir: Path, *, expected_sha: str | None = None) -> Thresh
         msg = f"malformed thresholds at {path}: {exc}"
         raise ThresholdError(msg) from exc
     recorded = str(payload.get("sha256", ""))
-    if recorded and recorded != thresholds.sha256:
+    if not recorded:
+        msg = f"thresholds missing sha256: {path}"
+        raise ThresholdError(msg)
+    if recorded != thresholds.sha256:
         msg = f"thresholds were modified after freezing: {path}"
         raise ThresholdError(msg)
     if expected_sha not in {None, ""} and expected_sha != thresholds.sha256:
         msg = f"thresholds sha256 mismatch for {path}"
+        raise ThresholdError(msg)
+    if thresholds.fold < 0 or thresholds.n <= 0:
+        msg = f"thresholds are unselected (fold={thresholds.fold}, n={thresholds.n}): {path}"
         raise ThresholdError(msg)
     return thresholds
 

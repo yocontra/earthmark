@@ -18,6 +18,7 @@ import rasterio
 from rasterio.transform import from_bounds
 
 from earthmark.config import AoiConfig, load_region
+from earthmark.geo import bbox_around
 from earthmark.net import gather_limited, get_bytes, make_client
 from earthmark.terrain import build_terrain
 
@@ -38,10 +39,7 @@ def _bbox(aoi: AoiConfig) -> tuple[float, float, float, float]:
         msg = f"AOI has neither bbox nor center: {aoi.role}"
         raise ValueError(msg)
     lat, lon = aoi.center
-    radius = float(aoi.buffer_m)
-    dlat = radius / 111_320.0
-    dlon = radius / (111_320.0 * max(math.cos(math.radians(float(lat))), 1e-6))
-    return (float(lon) - dlon, float(lat) - dlat, float(lon) + dlon, float(lat) + dlat)
+    return bbox_around(float(lat), float(lon), float(aoi.buffer_m))
 
 
 async def _fetch_dem(

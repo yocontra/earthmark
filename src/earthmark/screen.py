@@ -41,8 +41,7 @@ from earthmark.model import (
     UNET_LOW_THRESHOLD,
     ContextUNet,
     PatchClassifier,
-    load_patch,
-    load_unet,
+    load_checkpoint_models,
     predict_patch_grid,
     resolve_device,
 )
@@ -83,8 +82,53 @@ def _safe_name(value: str) -> str:
     return cleaned or "tile"
 
 
+def _checkpoint_fingerprint(path: Path) -> dict[str, object]:
+    try:
+        stat = path.stat()
+    except OSError:
+        return {"path": str(path), "size": None, "mtime": None}
+    return {
+        "path": str(path),
+        "size": int(stat.st_size),
+        "mtime": float(stat.st_mtime),
+    }
+
+
+def _run_fingerprint(
+    cfg: RegionConfig,
+    *,
+    patch_ckpt: Path,
+    unet_ckpt: Path,
+    stride_coarse: int,
+    stride_fine: int,
+    threshold: float,
+    coarse_threshold: float,
+    unet_min: float,
+    max_refine: int,
+) -> dict[str, object]:
+    return {
+        "region": cfg.region,
+        "stride_coarse": stride_coarse,
+        "stride_fine": stride_fine,
+        "threshold": float(threshold),
+        "coarse_threshold": float(coarse_threshold),
+        "unet_min": float(unet_min),
+        "max_refine": int(max_refine),
+        "model_run_id": f"{patch_ckpt.parent.name}+{unet_ckpt.parent.name}",
+        "checkpoints": {
+            "patch": _checkpoint_fingerprint(patch_ckpt),
+            "unet": _checkpoint_fingerprint(unet_ckpt),
+        },
+    }
+
+
 def _load_manifest(
-    path: Path, *, cfg: RegionConfig, stride_coarse: int, stride_fine: int
+    path: Path,
+    *,
+    cfg: RegionConfig,
+    stride_coarse: int,
+    stride_fine: int,
+    run_fingerprint: dict[str, object],
 ) -> dict[str, object]:
     if path.exists():
         try:
@@ -98,6 +142,7 @@ def _load_manifest(
                 and manifest.get("region") == cfg.region
                 and manifest.get("stride_coarse") == stride_coarse
                 and manifest.get("stride_fine") == stride_fine
+                and manifest.get("run_fingerprint") == run_fingerprint
             ):
                 tiles = manifest.get("tiles")
                 if not isinstance(tiles, dict):
@@ -109,6 +154,7 @@ def _load_manifest(
         "region": cfg.region,
         "stride_coarse": stride_coarse,
         "stride_fine": stride_fine,
+        "run_fingerprint": run_fingerprint,
         "created_at": datetime.now(UTC).isoformat(),
         "tiles": {},
     }
@@ -354,8 +400,23 @@ def _screen_sync(
     grids_dir = out.parent / "grids"
     tiles_dir.mkdir(parents=True, exist_ok=True)
     grids_dir.mkdir(parents=True, exist_ok=True)
+    run_fingerprint = _run_fingerprint(
+        cfg,
+        patch_ckpt=patch_ckpt,
+        unet_ckpt=unet_ckpt,
+        stride_coarse=stride_coarse,
+        stride_fine=stride_fine,
+        threshold=threshold,
+        coarse_threshold=coarse_threshold,
+        unet_min=unet_min,
+        max_refine=max_refine,
+    )
     manifest = _load_manifest(
-        manifest_path, cfg=cfg, stride_coarse=stride_coarse, stride_fine=stride_fine
+        manifest_path,
+        cfg=cfg,
+        stride_coarse=stride_coarse,
+        stride_fine=stride_fine,
+        run_fingerprint=run_fingerprint,
     )
     entries_raw = manifest.get("tiles")
     entries: dict[str, object] = (
@@ -366,12 +427,12 @@ def _screen_sync(
     manifest["tiles"] = entries
 
     device_obj = resolve_device(device)
-    from earthmark.infer import _checkpoint_channels
-
-    patch_channels = _checkpoint_channels(patch_ckpt, fallback=6)
-    unet_channels = _checkpoint_channels(unet_ckpt, fallback=6)
-    patch = load_patch(patch_ckpt, device_obj, in_channels=patch_channels)
-    unet = load_unet(unet_ckpt, device_obj, in_channels=unet_channels)
+    patch, unet = load_checkpoint_models(
+        patch_ckpt,
+        unet_ckpt,
+        device_obj,
+        fallback_channels=6,
+    )
     model_run_id = f"{patch_ckpt.parent.name}+{unet_ckpt.parent.name}"
     LOGGER.info(
         "screening %d tiles on %s (coarse=%d m fine=%d m)",

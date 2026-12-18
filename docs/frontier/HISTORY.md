@@ -349,7 +349,7 @@ LiDAR detector is required before a discovery claim is defensible.
 ### Geometric ring detector (2026-12-07)
 
 `scripts/geometric_site_detector.py` uses Hough-circle proposals on LRM and
-hillshade, scored by radial-gradient support and signed coherence, with a 8–30 m
+hillshade, scored by radial-gradient support and signed coherence, with a 8–60 m
 radius prior. It recovers the known Circlestone radius (`17.7 m` vs `17.5 m`
 truth) and Queen Valley/Cane Spring at `12.9–13.9 m`. It is not separable on
 score alone: blind-spot natural terrain reached `0.445`, above Circlestone

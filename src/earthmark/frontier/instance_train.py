@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import time
-from pathlib import Path  # ruff: ignore[typing-only-standard-library-import]
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 import numpy as np
@@ -18,6 +19,11 @@ from earthmark.frontier.crop_audit import (
     filter_audited_crops,
     load_crop_audit,
 )
+from earthmark.frontier.evaluate_instance import (
+    load_split,
+    split_holdout_crops,
+    split_inner_val_sites,
+)
 from earthmark.frontier.instance_data import InstancePatchDataset, instance_stats_digest
 from earthmark.frontier.instance_model import (
     DEFAULT_THRESHOLDS,
@@ -27,12 +33,61 @@ from earthmark.frontier.instance_model import (
 from earthmark.model import resolve_device
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
 GRAD_ACCUM: Final[int] = 1
 FROZEN_SAMPLE_CROPS: Final[frozenset[str]] = frozenset(
     {"circlestone", "cane_spring", "queen_valley"}
 )
+
+
+def _stem_blocked(stem: str, blocked: set[str]) -> bool:
+    if stem in blocked:
+        return True
+    return any(
+        stem.startswith(f"{entry}_") or entry.startswith(f"{stem}_") for entry in blocked if entry
+    )
+
+
+def clean_synthetic_tiles(
+    synthetic_dir: Path,
+    *,
+    is_forbidden: Callable[[str], bool],
+    manifest_path: Path | None = None,
+) -> list[Path]:
+    """Return synthetic tiles whose source terrain is allowed by the manifest.
+
+    The synthetic builder draws real backgrounds from ``data_hires/derived``.
+    A tile can therefore leak held-out or sample terrain even when its own
+    filename (``synthetic_017``) says nothing about the source. The manifest is
+    required; filter by every path component of the source DEM.
+    """
+    manifest = manifest_path or synthetic_dir.parent / "instance_synthetic_manifest.json"
+    if not manifest.is_file():
+        raise FileNotFoundError(manifest)
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        msg = f"synthetic manifest must be a JSON object: {manifest}"
+        raise TypeError(msg)
+    records = payload.get("records")
+    if not isinstance(records, list):
+        msg = f"synthetic manifest records must be a list: {manifest}"
+        raise TypeError(msg)
+    allowed: list[Path] = []
+    for record in records:
+        if not isinstance(record, dict):
+            msg = f"synthetic manifest record must be an object: {manifest}"
+            raise TypeError(msg)
+        source = str(record.get("source", ""))
+        if any(is_forbidden(part) for part in Path(source).parts if part):
+            continue
+        tile = str(record.get("tile", ""))
+        if not tile or Path(tile).name != tile:
+            continue
+        path = synthetic_dir / tile
+        if path.is_file():
+            allowed.append(path)
+    return sorted(set(allowed))
 
 
 def filter_training_tiles(
@@ -127,19 +182,27 @@ def train_instance_localizer(
         msg = f"unsupported instance domain {domain!r}"
         raise ValueError(msg)
     tile_dir = instance_dir or (manifest.parent / "raw" / "arizona" / "instance_tiles")
-    blocked = set(exclude or ())
+    blocked = set(exclude or ()) | set(FROZEN_SAMPLE_CROPS)
+    split_payload = load_split(split_path) if split_path is not None else None
+    if split_payload is not None:
+        blocked |= split_holdout_crops(split_payload)
     statuses = load_crop_audit(manifest.resolve().parents[2])
     allow = set(allow_crops or ())
     synthetic_paths: list[Path] = []
     if include_synthetic:
-        synthetic_paths = [
-            path for path in sorted(tile_dir.glob("synthetic_*.npz")) if path.stem not in blocked
-        ]
+        synthetic_dir = tile_dir.parent / "instance_synthetic"
+        synthetic_paths = clean_synthetic_tiles(
+            synthetic_dir,
+            is_forbidden=lambda part: part in FROZEN_SAMPLE_CROPS or _stem_blocked(part, blocked),
+        )
+        if not synthetic_paths:
+            msg = f"no clean synthetic instance tiles in {synthetic_dir}"
+            raise FileNotFoundError(msg)
     paths = filter_training_tiles(
         (
             path
             for path in tile_dir.glob("*.npz")
-            if path.stem not in blocked and not path.stem.startswith("synthetic_")
+            if not _stem_blocked(path.stem, blocked) and not path.stem.startswith("synthetic_")
         ),
         statuses=statuses,
         allow=allow,
@@ -160,13 +223,7 @@ def train_instance_localizer(
         }
 
         def _bootstrap_blocked(path: Path) -> bool:
-            stem = path.stem
-            if stem in FROZEN_SAMPLE_CROPS:
-                return True
-            for crop in blocked:
-                if stem == crop or stem.startswith(f"{crop}_") or crop.startswith(f"{stem}_"):
-                    return True
-            return False
+            return _stem_blocked(path.stem, blocked)
 
         boot_train_paths = [
             path
@@ -174,11 +231,17 @@ def train_instance_localizer(
             if not _bootstrap_blocked(path) and statuses.get(path.stem) in eligible_bootstrap
         ]
         training_paths.extend(boot_train_paths)
-    if split_path is not None and not split_path.is_file():
-        raise FileNotFoundError(split_path)
-    val_site = inner_val_site or (
-        training_paths[-1].stem if len(training_paths) > 1 else training_paths[0].stem
-    )
+    if inner_val_site is not None:
+        val_site = inner_val_site
+    else:
+        derived = split_inner_val_sites(split_payload) if split_payload is not None else set()
+        if len(derived) != 1:
+            detail = (
+                "no inner-validation sites" if not derived else f"ambiguous sites {sorted(derived)}"
+            )
+            msg = f"inner_val_site is required; split provides {detail}"
+            raise ValueError(msg)
+        val_site = next(iter(derived))
     val_paths = [path for path in training_paths if path.stem == val_site]
     fit_paths = [path for path in training_paths if path.stem != val_site]
     if not val_paths:
@@ -197,8 +260,10 @@ def train_instance_localizer(
     model = build_instance_localizer(pretrained=pretrained).to(dev)
     resumed_step = 0
     resumed_history: list[dict[str, float]] = []
-    if resume_path is not None and resume_path.is_file():
-        checkpoint = torch.load(resume_path, map_location=dev)
+    if resume_path is not None:
+        if not resume_path.is_file():
+            raise FileNotFoundError(resume_path)
+        checkpoint = torch.load(resume_path, map_location=dev, weights_only=False)
         state = checkpoint.get("model", checkpoint)
         model.load_state_dict(state)
         resumed_step = int(checkpoint.get("step", 0))
@@ -247,12 +312,7 @@ def train_instance_localizer(
         lambda step: (
             min(1.0, (step + 1) / warmup)
             * 0.5
-            * (
-                1.0
-                + __import__("math").cos(
-                    __import__("math").pi * min(step, max_steps) / max(max_steps, 1)
-                )
-            )
+            * (1.0 + math.cos(math.pi * min(step, max_steps) / max(max_steps, 1)))
         ),
     )
     if resumed_step > 0:
@@ -366,7 +426,7 @@ def train_instance_localizer(
             out_dir / "best.pt",
         )
     if best_step > 0:
-        best_checkpoint = torch.load(out_dir / "best.pt", map_location=dev)
+        best_checkpoint = torch.load(out_dir / "best.pt", map_location=dev, weights_only=False)
         model.load_state_dict(best_checkpoint["model"])
         model.to(dev)
     thresholds = select_instance_thresholds(model, val_paths, device=str(dev))

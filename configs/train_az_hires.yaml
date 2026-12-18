@@ -20,14 +20,8 @@ unet:
   patience: 5
   pos_weight: 1000
   loss: bce_dice_lovasz
-  sigma_manual: 3.0
-  sigma_weak: 10.0
 ssl:
   enabled: false
-  method: dino
-  epochs: 100
-  gpu: 2xa100
-  exclude_buffer_m: 520
 gates:
   sample_iou_min: 0.50
   sample_bbox_center_max_m: 5.0

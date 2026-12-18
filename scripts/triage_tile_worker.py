@@ -17,13 +17,13 @@ import torch  # ruff: ignore[module-import-not-at-top-of-file]
 
 from train_site_detector import _model  # ruff: ignore[module-import-not-at-top-of-file]
 from triage_candidates import (  # ruff: ignore[module-import-not-at-top-of-file]
+    CANDIDATES,
+    MODEL,
     STATS,
-    _bbox_around,
-    _view,
+    triage_tile,
 )
 
-TILES = ROOT / "runs/statewide"
-MODEL = ROOT / "runs/osm_sites/site_detector.pt"
+TILES = CANDIDATES
 
 
 def main() -> None:
@@ -58,48 +58,16 @@ def main() -> None:
             ):
                 continue
         candidates = json.loads(path.read_text(encoding="utf-8"))
-        candidates.sort(key=lambda row: -float(row["probability"]))
-        records: list[dict[str, object]] = []
-        seen: set[tuple[int, int]] = set()
-        for candidate in candidates[: args.top]:
-            lon0, lat0, lon1, lat1 = [float(v) for v in candidate["bbox_lonlat"]]
-            lon, lat = (lon0 + lon1) / 2, (lat0 + lat1) / 2
-            key = (round(lat * 2000), round(lon * 2000))
-            if key in seen:
-                continue
-            seen.add(key)
-            try:
-                probability, box, orientation, ndvi = _view(
-                    _bbox_around(lon, lat, 150.0),
-                    device=device,
-                    model=model,
-                    stats=stats,
-                )
-            except Exception as exc:  # ruff: ignore[blind-except]
-                records.append(
-                    {
-                        "tile": path.stem,
-                        "error": type(exc).__name__,
-                        "center_lon": lon,
-                        "center_lat": lat,
-                    }
-                )
-                continue
-            rejected = probability < args.min_probability or orientation > args.max_orientation
-            records.append(
-                {
-                    "tile": path.stem,
-                    "source_probability": float(candidate["probability"]),
-                    "naip_probability": round(probability, 6),
-                    "naip_bbox": box,
-                    "orientation_contrast": round(orientation, 4),
-                    "ndvi": round(ndvi, 4),
-                    "center_lon": lon,
-                    "center_lat": lat,
-                    "bbox_lonlat": candidate["bbox_lonlat"],
-                    "field_rejected": bool(rejected),
-                }
-            )
+        records = triage_tile(
+            candidates,
+            tile=path.stem,
+            top=args.top,
+            device=device,
+            model=model,
+            stats=stats,
+            min_probability=args.min_probability,
+            max_orientation=args.max_orientation,
+        )
         tmp = out.with_suffix(".tmp")
         tmp.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
         tmp.replace(out)

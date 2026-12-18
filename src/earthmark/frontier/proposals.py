@@ -69,6 +69,8 @@ def _make_candidate(
     polygon, bbox = _polygon_from_mask(binary)
     if polygon is None:
         return None
+    payload = dict(meta or {})
+    payload["resolution_m"] = float(resolution_m)
     return Candidate(
         candidate_id=f"{source}-{index:04d}",
         mask=binary,
@@ -77,7 +79,7 @@ def _make_candidate(
         score=float(max(0.0, min(1.0, score))),
         source=source,
         area_m2=area_m2,
-        meta=dict(meta or {}),
+        meta=payload,
     )
 
 
@@ -115,6 +117,7 @@ def sam_candidates(
     *,
     checkpoint: Path = SAM_CHECKPOINT,
     points_per_side: int = 16,
+    resolution_m: float = 0.5,
 ) -> tuple[list[Candidate], str]:
     """Automatic SAM ViT-B masks; explicit unavailable fallback."""
     if not checkpoint.is_file():
@@ -159,7 +162,7 @@ def sam_candidates(
             mask=np.asarray(segment["segmentation"], dtype=np.uint8),
             score=float(segment.get("predicted_iou", 0.0)),
             source="sam",
-            resolution_m=0.5,
+            resolution_m=resolution_m,
             index=index,
             meta={
                 "stability_score": float(segment.get("stability_score", 0.0)),
@@ -176,6 +179,7 @@ def sam_image_candidates(
     *,
     checkpoint: Path = SAM_CHECKPOINT,
     source: str = "sam_naip",
+    resolution_m: float = 0.5,
 ) -> list[Candidate]:
     """Run SAM on an existing RGB image, preserving native mask resolution."""
     if not checkpoint.is_file():
@@ -206,7 +210,7 @@ def sam_image_candidates(
             mask=np.asarray(segment["segmentation"], dtype=np.uint8),
             score=float(segment.get("predicted_iou", 0.0)),
             source=source,
-            resolution_m=0.5,
+            resolution_m=resolution_m,
             index=index,
             meta={
                 "stability_score": float(segment.get("stability_score", 0.0)),
@@ -418,15 +422,20 @@ def candidate_features(
     values = np.asarray(probability, dtype=np.float32)
     local_values = values[mask] if np.any(mask) else np.asarray([0.0], dtype=np.float32)
     x0, y0, x1, y1 = candidate.bbox
-    perimeter = float(candidate.polygon.length) * 0.5
-    bbox_area = max(float(x1 - x0) * float(y1 - y0), 1.0) * 0.25
+    resolution_m = float(getattr(candidate, "meta", {}).get("resolution_m", 0.5))
+    pixel_area_m2 = resolution_m * resolution_m
+    perimeter = float(candidate.polygon.length) * resolution_m
+    bbox_area = max(float(x1 - x0) * float(y1 - y0), 1.0) * pixel_area_m2
     geometry = {
         "area_m2": candidate.area_m2,
         "perimeter_m": perimeter,
         "circularity": float(4.0 * np.pi * candidate.area_m2 / max(perimeter**2, 1e-6)),
         "rectangularity": float(min(1.0, candidate.area_m2 / max(bbox_area, 1e-6))),
         "solidity": float(
-            min(1.0, candidate.area_m2 / max(candidate.polygon.convex_hull.area * 0.25, 1e-6))
+            min(
+                1.0,
+                candidate.area_m2 / max(candidate.polygon.convex_hull.area * pixel_area_m2, 1e-6),
+            )
         ),
         "aspect": max(float(x1 - x0), float(y1 - y0))
         / max(min(float(x1 - x0), float(y1 - y0)), 1.0),
@@ -435,12 +444,12 @@ def candidate_features(
             np.abs(np.diff(np.pad(mask.astype(np.uint8), 1, mode="edge"), axis=0)).mean()
         ),
         "contrast": float(local_values.max() - local_values.min()),
-        "scale_m": float(max(x1 - x0, y1 - y0) * 0.5),
+        "scale_m": float(max(x1 - x0, y1 - y0) * resolution_m),
         "rank": float(getattr(candidate, "meta", {}).get("rank", 0.0)),
         "holes": 0.0,
         "nearest_m": 0.0,
         "biome": 0.0,
-        "resolution_m": 0.5,
+        "resolution_m": resolution_m,
         "elevation_residual": 0.0,
     }
     localizer = {

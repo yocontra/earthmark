@@ -30,6 +30,14 @@ TYPE_NAMES: Final[tuple[str, ...]] = (
     "none",
 )
 BOUNDARY_LEVELS: Final[int] = 5
+_TOP_LEVEL_KEYS: Final[frozenset[str]] = frozenset(
+    {"data_root", "views", "seed", "localizer", "micro_jev", "gates"}
+)
+_SUB_MAP_KEYS: Final[dict[str, frozenset[str]]] = {
+    "localizer": frozenset({"epochs", "lr"}),
+    "micro_jev": frozenset({"qat_from_epoch"}),
+    "gates": frozenset({"chactun_ap", "az_min_area_m2", "az_recall", "az_fp_per_km2"}),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +58,21 @@ class FrontierConfig:
             msg = f"{path} must contain a YAML mapping"
             raise TypeError(msg)
         data = dict(raw)
+        unknown = sorted(set(data) - _TOP_LEVEL_KEYS)
+        if unknown:
+            msg = f"unknown frontier config keys: {unknown}"
+            raise ValueError(msg)
+        for section, allowed in _SUB_MAP_KEYS.items():
+            if section not in data:
+                continue
+            values = data[section]
+            if not isinstance(values, dict):
+                msg = f"{section} must be a YAML mapping"
+                raise TypeError(msg)
+            unknown = sorted({str(key) for key in values} - allowed)
+            if unknown:
+                msg = f"unknown {section} keys: {unknown}"
+                raise ValueError(msg)
         data["data_root"] = Path(data.get("data_root", "data/frontier"))
         if int(data.get("views", 8)) != len(VIEW_NAMES):
             msg = f"views must be {len(VIEW_NAMES)}"

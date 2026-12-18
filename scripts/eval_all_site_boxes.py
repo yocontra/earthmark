@@ -16,46 +16,25 @@ from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
 
 import geopandas as gpd  # ruff: ignore[module-import-not-at-top-of-file]
 import numpy as np  # ruff: ignore[module-import-not-at-top-of-file]
 import pandas as pd  # ruff: ignore[module-import-not-at-top-of-file]
 import torch  # ruff: ignore[module-import-not-at-top-of-file]
 
-from earthmark.frontier.crops import (  # ruff: ignore[module-import-not-at-top-of-file]
-    crop_meta,
-    geometry_mask,
-)
+import site_bbox_common  # ruff: ignore[module-import-not-at-top-of-file]
+from earthmark.frontier.crops import crop_meta  # ruff: ignore[module-import-not-at-top-of-file]
 from earthmark.frontier.evaluate_instance import box_iou  # ruff: ignore[module-import-not-at-top-of-file]
 from earthmark.frontier.instance_eval import (  # ruff: ignore[module-import-not-at-top-of-file]
     load_instance_tile,
     predict_site_bbox,
 )
-from earthmark.frontier.instance_model import load_instance_localizer  # ruff: ignore[module-import-not-at-top-of-file]
-from earthmark.frontier.small_structure import load_small_structure_localizer  # ruff: ignore[module-import-not-at-top-of-file]
 
 TILES = Path("data/frontier/raw/arizona/instance_tiles")
 HUMAN = Path("data_hires/labels/human.gpkg")
 REVIEWED = Path("data_hires/labels/reviewed_labels.gpkg")
 MIN_AREA_M2 = 5.0
-
-
-def _bbox(mask: np.ndarray) -> tuple[int, int, int, int] | None:
-    ys, xs = np.where(np.asarray(mask, dtype=bool))
-    if len(xs) == 0:
-        return None
-    return (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
-
-
-def _arch(path: Path) -> str:
-    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-    return str(checkpoint.get("config", {}).get("arch", ""))
-
-
-def _load_model(path: Path, device: str | None) -> torch.nn.Module:
-    if _arch(path) == "small_structure_unet_v1":
-        return load_small_structure_localizer(path, device=device)
-    return load_instance_localizer(path, device=device)
 
 
 def _labels(root: Path) -> gpd.GeoDataFrame:
@@ -69,15 +48,6 @@ def _labels(root: Path) -> gpd.GeoDataFrame:
     return cast("gpd.GeoDataFrame", labels.drop_duplicates(subset=["geometry"]))
 
 
-def _reference_bbox(
-    group: gpd.GeoDataFrame, meta: dict[str, Any], size: int
-) -> tuple[int, int, int, int] | None:
-    union = np.zeros((size, size), dtype=bool)
-    for _, row in group.iterrows():
-        union |= geometry_mask(row.geometry, meta, size=size) > 0
-    return _bbox(union)
-
-
 def run(
     *,
     root: Path,
@@ -87,7 +57,7 @@ def run(
     crops: set[str] | None = None,
 ) -> dict[str, Any]:
     labels = _labels(root)
-    model = _load_model(checkpoint, device)
+    model = site_bbox_common.load_eval_model(checkpoint, device)
     runtime_device = device or ("mps" if torch.backends.mps.is_available() else "cpu")
     records: list[dict[str, Any]] = []
     for tile_path in sorted((root / TILES).glob("*.npz")):
@@ -99,7 +69,7 @@ def run(
         views = np.asarray(tile["views"], dtype=np.float32)
         meta = crop_meta(root, crop)
         size = views.shape[-1]
-        reference = _reference_bbox(group, meta, size)
+        reference = site_bbox_common.reference_bbox(group, meta, size)
         predicted = predict_site_bbox(model, views, device=runtime_device, threshold=threshold)
         iou = (
             box_iou(predicted, reference)

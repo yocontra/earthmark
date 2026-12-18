@@ -16,16 +16,19 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from earthmark.frontier import instance_eval  # ruff: ignore[module-import-not-at-top-of-file]
+from earthmark.frontier.config import load_config  # ruff: ignore[module-import-not-at-top-of-file]
 from earthmark.frontier.crops import crop_meta, geometry_mask  # ruff: ignore[module-import-not-at-top-of-file]
 from earthmark.frontier.evaluate_instance import (  # ruff: ignore[module-import-not-at-top-of-file]
     _predict,  # ruff: ignore[import-private-name]
+    arizona_split_path,
     evaluate_arizona_instance_cv,
+    load_split,
 )
 from earthmark.frontier.instance_eval import (  # ruff: ignore[module-import-not-at-top-of-file]
     load_instance_tile,
@@ -35,15 +38,28 @@ from earthmark.frontier.small_structure import (  # ruff: ignore[module-import-n
     load_small_structure_localizer,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 # v13's 0.269 is invalid: the Perry Mesa bootstrap tile leaked into fold 0
 # (docs/frontier/HISTORY.md).  The honest clean small-structure baseline is ss5,
 # trained with casa_grande held out and no Perry bootstrap/synthetic tiles.
 CLEAN_SS5_FOLD0_RECALL = 0.0
 
 
+def _with_small_structure_loader[T](function: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+    """Run an evaluator with the small-structure loader, restoring the hook."""
+    original = instance_eval.load_instance_localizer
+    instance_eval.load_instance_localizer = load_small_structure_localizer  # ty: ignore[invalid-assignment] -- small-structure checkpoint through the shared loader hook
+    try:
+        return function(*args, **kwargs)
+    finally:
+        instance_eval.load_instance_localizer = original
+
+
 def _fold0_split(root: Path, run_dir: Path) -> Path:
-    source = root / "data" / "frontier" / "raw" / "arizona" / "split_site.json"
-    split = json.loads(source.read_text(encoding="utf-8"))
+    source = arizona_split_path(root)
+    split = load_split(source)
     holdout = [fold for fold in split["folds"] if int(fold.get("fold", -1)) == 0]
     if not holdout:
         msg = f"fold 0 missing from {source}"
@@ -142,6 +158,7 @@ def _reference_diagnostics(
     thresholds: Path | None,
     holdout: list[str],
     device: str | None,
+    min_area_m2: float = 5.0,
 ) -> list[dict[str, Any]]:
     """Per-reference best IoU under the same decoder, for failure analysis."""
     import geopandas as gpd
@@ -154,7 +171,7 @@ def _reference_diagnostics(
         engine="pyogrio",
     )
     area = human.to_crs(26912).area
-    human = human.loc[area >= 5.0]
+    human = human.loc[area >= float(min_area_m2)]
     records: list[dict[str, Any]] = []
     for crop in holdout:
         tile = load_instance_tile(
@@ -214,6 +231,10 @@ def run(
     thresholds: Path | None = None,
 ) -> dict[str, Any]:
     run_dir = root / "runs" / "omni" / run_id
+    config_path = root / "configs" / "frontier_omni.yaml"
+    fallback_config = ROOT / "configs" / "frontier_omni.yaml"
+    config = load_config(config_path if config_path.is_file() else fallback_config)
+    min_area_m2 = config.gate("az_min_area_m2")
     checkpoint = checkpoint or (run_dir / "localizer_arizona_instance_fold0" / "best.pt")
     if not checkpoint.is_file():
         msg = f"checkpoint missing: {checkpoint}"
@@ -247,15 +268,15 @@ def run(
     split_path = _fold0_split(root, eval_dir)
 
     # Swap only the loader; every metric and match rule stays shared.
-    instance_eval.load_instance_localizer = load_small_structure_localizer  # ty: ignore[invalid-assignment] -- small-structure checkpoint through the shared loader hook
-
     threshold_source = thresholds or _threshold_path(root, checkpoint_file)
     results: dict[str, dict[str, Any]] = {}
 
-    protocol_report = evaluate_arizona_instance_cv(
+    protocol_report = _with_small_structure_loader(
+        evaluate_arizona_instance_cv,
         root=root,
         run_dir=eval_dir,
         device=device,
+        min_area_m2=min_area_m2,
         split_path=split_path,
         sample_match=sample_match,
         thresholds_path=threshold_source,
@@ -274,12 +295,14 @@ def run(
         + "\n",
         encoding="utf-8",
     )
-    diagnostics = _reference_diagnostics(
+    diagnostics = _with_small_structure_loader(
+        _reference_diagnostics,
         root=root,
         checkpoint=checkpoint_file,
         thresholds=threshold_source,
         holdout=list(protocol_report["folds"][0]["holdout"]),
         device=device,
+        min_area_m2=min_area_m2,
     )
     (eval_dir / "small_structure_fold0_references.json").write_text(
         json.dumps(diagnostics, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -293,10 +316,12 @@ def run(
 
     selected = checkpoint_file.parent / "instance_thresholds.json"
     if selected.is_file():
-        selected_report = evaluate_arizona_instance_cv(
+        selected_report = _with_small_structure_loader(
+            evaluate_arizona_instance_cv,
             root=root,
             run_dir=eval_dir,
             device=device,
+            min_area_m2=min_area_m2,
             split_path=split_path,
             sample_match=sample_match,
             # Explicit path: otherwise the protocol sibling wins over checkpoint.
@@ -322,6 +347,7 @@ def run(
         "staged_fold_checkpoint": str(eval_dir / "localizer_arizona_instance_fold0" / "best.pt"),
         "sample_checkpoint": str(eval_dir / "localizer_arizona_instance_all" / "best.pt"),
         "split": str(split_path),
+        "min_area_m2": min_area_m2,
         "sample_match": sample_match,
         "clean_ss5_fold0_recall": CLEAN_SS5_FOLD0_RECALL,
         "v13_invalid": True,

@@ -31,9 +31,7 @@ findings_app = typer.Typer(no_args_is_help=True)
 web_app = typer.Typer(no_args_is_help=True)
 hires_app = typer.Typer(no_args_is_help=True)
 hires_labels_app = typer.Typer(no_args_is_help=True)
-hires_statewide_app = typer.Typer(no_args_is_help=True)
 hires_app.add_typer(hires_labels_app, name="labels")
-hires_app.add_typer(hires_statewide_app, name="statewide")
 app.add_typer(hires_app, name="hires")
 app.add_typer(sites_app, name="sites")
 app.add_typer(labels_app, name="labels")
@@ -238,8 +236,7 @@ async def hires_label_freeze(
     from earthmark.hires import HELDOUT_MIN_FEATURES, SAMPLE_FEATURES
     from earthmark.labels import freeze_label_subset
 
-    cfg = await load_region(region)
-    _ = cfg
+    await load_region(region)
     metadata: dict[str, object] = {
         "frozen_at": datetime.now(UTC).isoformat(),
         "annotator": annotator,
@@ -250,7 +247,9 @@ async def hires_label_freeze(
     )
     console.print(f"[green]frozen[/green] {sample_path} n={sample_payload['features']}")
     if source.exists():
-        frame = __import__("geopandas").read_file(source, layer="features")
+        import geopandas as gpd
+
+        frame = gpd.read_file(source, layer="features")
         heldout_candidates = frame[
             (frame["split"].astype(int) == 0)
             & (~frame["feature_id"].astype(str).isin(SAMPLE_FEATURES))
@@ -510,38 +509,6 @@ async def hires_cross_region(
         raise typer.Exit(1)
 
 
-@hires_statewide_app.command("prepare")
-def hires_statewide_prepare(
-    region: Annotated[str, typer.Option()] = "az",
-    workers: Annotated[int, typer.Option()] = 2,
-) -> None:
-    """Blocked until sample/city/negative/heldout/1 m gates pass."""
-    from earthmark.hires_acceptance import require_all_passed
-
-    _ = (region, workers)
-    require_all_passed(Path("runs/hires/iter1"))
-    console.print(
-        "[yellow]statewide prepare is gated; gate artifacts passed, run the tile builder[/yellow]"
-    )
-    raise typer.Exit(2)
-
-
-@hires_statewide_app.command("screen")
-def hires_statewide_screen(
-    run_id: Annotated[str, typer.Option()] = "PASS",
-    stride_coarse: Annotated[int, typer.Option()] = 50,
-    stride_fine: Annotated[int, typer.Option()] = 5,
-    max_candidates: Annotated[int, typer.Option()] = 10000,
-) -> None:
-    """Blocked until all gates pass; never runs 5 m statewide."""
-    from earthmark.hires_acceptance import require_all_passed
-
-    _ = (stride_coarse, stride_fine, max_candidates)
-    require_all_passed(Path("runs/hires") / run_id)
-    console.print("[yellow]statewide screen is gated[/yellow]")
-    raise typer.Exit(2)
-
-
 @hires_app.command("heldout-select")
 @async_command
 async def hires_heldout_select(
@@ -722,14 +689,12 @@ async def chips_build(
 async def eval_report(
     run_dir: Annotated[Path, typer.Argument(exists=True)],
     labels: Annotated[Path, typer.Option()] = Path("data/labels/az_labels.gpkg"),
-    out: Annotated[Path, typer.Option()] = Path("runs/eval"),
 ) -> None:
     """Write metrics.json, report.md, PR curve, and error gallery."""
     from earthmark.config import load_eval
     from earthmark.eval import evaluate_run
 
     metrics = await evaluate_run(run_dir, labels, await load_eval())
-    out.mkdir(parents=True, exist_ok=True)
     console.print(f"[green]metrics[/green] {metrics}")
 
 

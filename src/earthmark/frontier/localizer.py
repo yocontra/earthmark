@@ -327,7 +327,9 @@ def train_localizer(
     dev = _device(device)
     model = build_localizer(pretrained=pretrained).to(dev)
     resume_step = 0
-    if resume_path is not None and resume_path.is_file():
+    if resume_path is not None:
+        if not resume_path.is_file():
+            raise FileNotFoundError(resume_path)
         checkpoint = torch.load(resume_path, map_location="cpu", weights_only=False)
         model.load_state_dict(checkpoint["model"])
         resume_step = int(checkpoint.get("step", 0))

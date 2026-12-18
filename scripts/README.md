@@ -53,6 +53,9 @@ Annotation protocol: [`docs/hires/ANNOTATION.md`](../docs/hires/ANNOTATION.md).
 | `eval_site_boxes.py` | Evaluate one ruin-site bbox per fold-0 crop |
 | `eval_all_site_boxes.py` | Evaluate bboxes on every labeled instance crop |
 
+`site_bbox_common.py` holds the shared bbox, model-loading, and reference-bbox
+helpers imported by both site evaluators.
+
 These reproduce the experiments recorded in
 [`docs/frontier/HISTORY.md`](../docs/frontier/HISTORY.md), not the current gate
 result. `build_osm_presence_dataset` is imported by
@@ -71,8 +74,10 @@ result. `build_osm_presence_dataset` is imported by
 | `ingest_candidate_audit.py` | Ingest audit labels as positive/negative tiles |
 
 `triage_candidates`, `triage_tile_worker`, and `ingest_candidate_audit` share
-the model loader and triage helpers; keep those modules together. The campaign
-is documented in [`docs/frontier/HISTORY.md`](../docs/frontier/HISTORY.md).
+the model loader and triage helpers; both triage entry points use the same
+candidate selection, dedupe radius, and record schema. Keep those modules
+together. The campaign is documented in
+[`docs/frontier/HISTORY.md`](../docs/frontier/HISTORY.md).
 
 ## Reference and utility
 

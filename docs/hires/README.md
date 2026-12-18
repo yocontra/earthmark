@@ -36,7 +36,7 @@ uv run earthmark hires labels validate --region az_hires
 uv run earthmark hires patches --region az_hires --size 224
 uv run earthmark hires chips --region az_hires --size 1024 --stride 256
 uv run earthmark hires train --config configs/train_az_hires.yaml --run-id iter1
-uv run earthmark hires hillclimb --run-id iter1
+uv run earthmark hires hillclimb --run-id iter1 --resolution 0.5
 uv run earthmark hires city --run-id iter1
 uv run earthmark hires negative --run-id iter1
 uv run earthmark hires eval-heldout --run-id iter1
@@ -125,9 +125,9 @@ AI labels; the model is not usable and no gate beyond negative controls passes.
    plan's QL1 condition is met empirically, but the provenance is `empirical`.
 2. **Manual annotations.** The plan needs 100–140 training polygons, ≥15
    validation polygons, and ≥50 held-out polygons across ≥20 sites, each
-   two-annotator adjudicated. The repository has 3 provisional training shapes
-   and 3 provisional sample shapes; no human adjudication exists. The code
-   refuses to report a sample or held-out proof without these.
+  two-annotator adjudicated. The repository has 213 AI-provisional polygons
+  (193 train/sample, 4 validation, 16 held-out pilot); no human adjudication
+  exists. The code refuses to report a sample or held-out proof without these.
 3. **QL1 download throughput.** `rockyweb.usgs.gov` served ~50–60 KB/s per tile
    and stalled at ~150/195 MB in this session; the Circlestone AOI alone is 12
    tiles (~2.6 GB). The partial file was removed; that session did not complete

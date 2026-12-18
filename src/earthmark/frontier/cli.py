@@ -45,6 +45,18 @@ def _unknown_source(source: str) -> Never:
     raise typer.Exit(2)
 
 
+def _record_unresolved(root: Path, source: str, reason: str) -> None:
+    target = root / "data" / "frontier" / "unresolved_sources.json"
+    payload: dict[str, str] = {}
+    if target.is_file():
+        existing = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(existing, dict):
+            payload = {str(key): str(value) for key, value in existing.items()}
+    payload[source] = reason
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
 @dataset_app.command("fetch")
 def dataset_fetch(
     source: Annotated[str, typer.Option()] = "chactun",
@@ -60,7 +72,6 @@ def dataset_fetch(
     manifest_path = _manifest(root)
     if manifest_path.is_file():
         existing = read_manifest(manifest_path)
-    unresolved: dict[str, str] = {}
     if source not in {"chactun", "he_uk", "ireland"}:
         _unknown_source(source)
 
@@ -84,19 +95,11 @@ def dataset_fetch(
     try:
         rows = asyncio.run(acquire())
     except (OSError, ValueError, httpx.HTTPError) as exc:
-        unresolved[source] = f"{type(exc).__name__}: {exc}"
-        target = root / "data" / "frontier" / "unresolved_sources.json"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(
-            json.dumps(unresolved, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+        _record_unresolved(root, source, f"{type(exc).__name__}: {exc}")
         console.print(f"[red]{source} fetch failed: {exc}[/red]")
         raise typer.Exit(1) from exc
     if not rows:
-        unresolved[source] = "fetch produced no manifest rows"
-        target = root / "data" / "frontier" / "unresolved_sources.json"
-        target.write_text(json.dumps(unresolved, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _record_unresolved(root, source, "fetch produced no manifest rows")
         console.print(f"[red]{source} produced no rows[/red]")
         raise typer.Exit(1)
     merged = {str(row.get("tile_id")): row for row in existing}
@@ -741,10 +744,8 @@ def self_play_cmd(
     rounds: Annotated[int, typer.Option()] = 1,
     tiles: Annotated[int, typer.Option()] = 256,
     seed: Annotated[int, typer.Option()] = 42,
-    *,
-    teachers: Annotated[bool, typer.Option()] = False,
 ) -> None:
-    """Run autonomous distillation rounds; no human review."""
+    """Run synthetic distillation rounds; no human review or teacher backend."""
     from earthmark.frontier.self_play import run_self_play
 
     result = run_self_play(
@@ -752,7 +753,6 @@ def self_play_cmd(
         rounds=rounds,
         tiles_per_round=tiles,
         seed=seed,
-        use_teachers=teachers,
     )
     console.print(json.dumps(result, indent=2, sort_keys=True))
 
@@ -834,6 +834,11 @@ def infer_cmd(
     teacher: Annotated[bool, typer.Option()] = True,
 ) -> None:
     """Write frontier proposals consumed by the labeling app."""
+    from earthmark.frontier.evaluate_instance import (
+        arizona_split_path,
+        load_split,
+        split_holdout_crops,
+    )
     from earthmark.frontier.infer import infer_all, infer_aoi
 
     resolved_root = root.resolve()
@@ -843,11 +848,9 @@ def infer_cmd(
         localizer_path = run_dir / "localizer" / "best.pt"
     arizona_localizer = run_dir / "localizer_arizona_instance_all" / "best.pt"
     arizona_crops = {"circlestone", "cane_spring", "queen_valley"}
-    split_path = resolved_root / "data" / "frontier" / "raw" / "arizona" / "split.json"
+    split_path = arizona_split_path(resolved_root)
     if split_path.is_file():
-        split = json.loads(split_path.read_text(encoding="utf-8"))
-        for fold in split.get("folds", []):
-            arizona_crops.update(str(crop) for crop in fold.get("holdout", []))
+        arizona_crops.update(split_holdout_crops(load_split(split_path)))
     micro = run_dir / "micro_jev.bin"
     world = run_dir / "world_model" / "jepa_predictor.pt"
     if crops == "all":

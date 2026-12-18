@@ -250,16 +250,18 @@ def _write_raster_stack(root: Path) -> Path:
         ("dem_1m.tif", dem),
         ("hillshade_315.tif", hillshade),
         ("hillshade_45.tif", hillshade),
-        ("lrm_10m.tif", lrm),
+        ("slrm_5m.tif", lrm),
+        ("lrm_5m.tif", lrm),
         ("slope.tif", slope),
         ("dem_0.5m.tif", dem),
     ):
         with rasterio.open(derived / name, "w", **profile) as dataset:
             dataset.write(array.astype("float32"), 1)
-    with rasterio.open(derived / "stack.tif", "w", **{**profile, "count": 3}) as dataset:
-        dataset.write(lrm.astype("float32"), 1)
-        dataset.write(hillshade.astype("float32"), 2)
-        dataset.write(slope.astype("float32"), 3)
+    stack = np.stack([dem, lrm, np.zeros_like(dem), np.zeros_like(dem), slope, hillshade]).astype(
+        "float32"
+    )
+    with rasterio.open(derived / "stack.tif", "w", **{**profile, "count": 6}) as dataset:
+        dataset.write(stack)
     return derived / "stack.tif"
 
 
@@ -323,6 +325,40 @@ async def test_verify_finding_packet(tmp_path: Path) -> None:
     assert "satellite.jpg" not in restricted.evidence_urls
 
 
+async def test_verify_finding_falls_back_to_six_band_stack_bands(tmp_path: Path) -> None:
+    stack = _write_raster_stack(tmp_path)
+    only_dir = tmp_path / "stack_only"
+    only_dir.mkdir()
+    only_stack = only_dir / "stack.tif"
+    only_stack.write_bytes(stack.read_bytes())
+    lat, lon = _utm_center()
+    candidate = Candidate(
+        candidate_id="CAND_FALLBACK",
+        aoi="circlestone",
+        lat=lat,
+        lon=lon,
+        score=0.8,
+        patch_score=0.7,
+        unet_score=0.6,
+        rank="I",
+        model_run_id="run-fixture",
+    )
+    await verify_finding(
+        candidate,
+        stack=only_stack,
+        out_dir=tmp_path / "verification_fallback",
+        satellite=False,
+    )
+    packet = tmp_path / "verification_fallback" / "CAND_FALLBACK"
+    for name in (
+        "lidar_1m_hs315.jpg",
+        "lidar_1m_lrm.jpg",
+        "lidar_1m_slope.jpg",
+        "overlay.png",
+    ):
+        assert (packet / name).exists(), name
+
+
 async def test_fetch_satellite_success_and_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -366,7 +402,7 @@ async def test_verify_findings_writes_registry(
     queen_dir = tmp_path / "data" / "derived" / "queen_valley"
     queen_dir.mkdir(parents=True)
     (queen_dir / "stack.tif").write_bytes(stack.read_bytes())
-    for name in ("dem_1m.tif", "hillshade_315.tif", "lrm_10m.tif", "slope.tif"):
+    for name in ("dem_1m.tif", "hillshade_315.tif", "slrm_5m.tif", "lrm_5m.tif", "slope.tif"):
         (queen_dir / name).write_bytes((stack.parent / name).read_bytes())
     lat, lon = _utm_center()
     candidates = {

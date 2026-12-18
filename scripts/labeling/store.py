@@ -309,11 +309,9 @@ def _clean_suggestions(raw: object, *, crop: str) -> list[Json]:
 
 
 def _load_suggestions(crop: str, meta: dict[str, Any], root: Path) -> list[dict[str, Any]]:
-    """Load proposals from the sibling suggestions module when it exists."""
-    try:
-        from .suggestions import load_suggestions
-    except ImportError:
-        return []
+    """Load proposals from the sibling suggestions module."""
+    from .suggestions import load_suggestions
+
     return load_suggestions(crop, meta, root)
 
 
@@ -404,18 +402,8 @@ class LabelStore:
             self.lidar_registered_dir / f"{crop}.png",
         )
         for candidate in candidates:
-            if not candidate.is_file():
-                continue
-            if candidate.parent.name == "lidar_registered":
-                sidecar = candidate.with_suffix(".json")
-                try:
-                    info = json.loads(sidecar.read_text(encoding="utf-8"))
-                except OSError, json.JSONDecodeError:
-                    info = {}
-                if info.get("kind") == "dem_relief":
-                    # A regional DEM is not lidar. Do not present it as one.
-                    continue
-            return candidate
+            if candidate.is_file():
+                return candidate
         # Never show an unregistered legacy raster: its extent is not the
         # annotation extent and labels would visibly shift between views.
         return None
@@ -438,7 +426,8 @@ class LabelStore:
             elif lidar_path.name.startswith("structure_"):
                 label = f"Lidar {quality} · 0.25 m structure view"
             elif lidar_path.name.startswith("hillshade_"):
-                label = f"Lidar {quality} · 0.25 m hillshade"
+                resolution = "0.5 m" if "0p5m" in lidar_path.name else "0.25 m"
+                label = f"Lidar {quality} · {resolution} hillshade"
             elif (hi_meta_path.parent / "lrm_0p25m_preview.png").is_file():
                 label = f"Lidar {quality} · 0.25 m preview"
             elif detail != "native":
@@ -449,13 +438,17 @@ class LabelStore:
         if lidar_path.parent.name == "lidar_registered":
             sidecar = lidar_path.with_suffix(".json")
             try:
-                info = json.loads(sidecar.read_text(encoding="utf-8"))
+                payload = json.loads(sidecar.read_text(encoding="utf-8"))
             except OSError, json.JSONDecodeError:
-                info = {}
-            if info.get("kind") == "dem_relief":
-                native = float(info.get("native_resolution_m") or 10.0)
+                payload = {}
+            info = payload if isinstance(payload, Mapping) else {}
+            kind = info.get("kind")
+            if kind == "dem_relief":
+                native = _float_or_zero(info.get("native_resolution_m", 10.0)) or 10.0
                 return f"3DEP DEM terrain · {native:.0f} m (no lidar)"
-            return "Lidar terrain · registered 1 m"
+            if kind == "lidar":
+                return "Lidar terrain · registered 1 m"
+            return "Registered terrain · 1 m"
         return "Lidar 1 m preview"
 
     def image_path(self, crop: str, *, lidar: bool = False) -> Path:

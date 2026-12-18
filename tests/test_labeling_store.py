@@ -367,6 +367,7 @@ def test_lidar_prefers_high_res_then_registered(tmp_path: Path) -> None:
     store = LabelStore(root)
 
     registered = root / "data_hires" / "lidar_registered" / "registered.png"
+    assert store.task("registered")["lidar_label"] == "Registered terrain · 1 m"
     high_res = root / "data_hires" / "lidar_hi" / "high_res" / "lrm_0p5m.png"
     high_res_both = root / "data_hires" / "lidar_hi" / "high_res_both" / "lrm_0p5m.png"
     structure = root / "data_hires" / "lidar_hi" / "structure" / "structure_0p25m_preview.png"
@@ -382,6 +383,27 @@ def test_lidar_prefers_high_res_then_registered(tmp_path: Path) -> None:
     )
     with pytest.raises(CropNotFoundError):
         store.image_path("no_lidar", lidar=True)
+
+
+def test_registered_dem_relief_serves_labeled_dem_fallback(tmp_path: Path) -> None:
+    root = _root(tmp_path, ["dem_fallback"], lidar=["dem_fallback"])
+    registered = root / "data_hires" / "lidar_registered" / "dem_fallback.png"
+    registered.with_suffix(".json").write_text(
+        json.dumps(
+            {
+                "kind": "dem_relief",
+                "source": "USGS 3DEP",
+                "native_resolution_m": 10,
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = LabelStore(root)
+
+    assert store.image_path("dem_fallback", lidar=True) == registered
+    task = store.task("dem_fallback")
+    assert task["lidar"].startswith("/lidar/dem_fallback.png?v=")
+    assert task["lidar_label"] == "3DEP DEM terrain · 10 m (no lidar)"
 
 
 def test_app_routes_use_configured_store(tmp_path: Path) -> None:

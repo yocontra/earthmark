@@ -48,6 +48,7 @@ RANK_II_FRACTION: Final = 0.4
 MAX_BAND_VALUE: Final = 1.0
 RGB_CHANNELS: Final = 3
 STACK_DIMS: Final = 3
+CONV_DIMS: Final = 4
 SENTINEL_TOLERANCE: Final = 0.5
 PROB_BATCH_SIZE: Final = 128
 
@@ -210,15 +211,70 @@ def _load_state(path: Path) -> dict[str, torch.Tensor]:
     return _strip_module_prefix(_extract_state_dict(blob))
 
 
+def checkpoint_config(path: Path) -> dict[str, object]:
+    """Read the training config envelope stored with a checkpoint, if any."""
+    try:
+        payload = torch.load(path, map_location="cpu", weights_only=False)
+    except OSError, RuntimeError:
+        return {}
+    if isinstance(payload, dict):
+        config = payload.get("config")
+        if isinstance(config, dict):
+            return {str(key): value for key, value in config.items()}
+    return {}
+
+
+def checkpoint_channels(path: Path, *, fallback: int) -> int:
+    """Infer the input-channel count from a checkpoint's first convolution."""
+    try:
+        state = torch.load(path, map_location="cpu", weights_only=True)
+    except OSError, RuntimeError:
+        return fallback
+    if not isinstance(state, dict):
+        return fallback
+    for value in state.values():
+        if isinstance(value, dict):
+            for tensor in value.values():
+                if isinstance(tensor, torch.Tensor) and tensor.ndim == CONV_DIMS:
+                    return int(tensor.shape[1])
+    for tensor in state.values():
+        if isinstance(tensor, torch.Tensor) and tensor.ndim == CONV_DIMS:
+            return int(tensor.shape[1])
+    return fallback
+
+
+def _checkpoint_encoder(path: Path, *, section: str, default: str) -> str:
+    raw = checkpoint_config(path).get(section)
+    if isinstance(raw, dict):
+        encoder = raw.get("encoder")
+        if isinstance(encoder, str) and encoder:
+            return encoder
+    return default
+
+
 def load_patch(
     path: Path,
     device: torch.device | str | None = None,
     *,
-    encoder: str = "resnet18",
-    in_channels: int = 3,
+    encoder: str | None = None,
+    in_channels: int | None = None,
 ) -> PatchClassifier:
-    """Load a patch checkpoint; never downloads weights."""
-    model = PatchClassifier(pretrained=False, encoder=encoder, in_channels=in_channels)
+    """Load a patch checkpoint; never downloads weights.
+
+    When omitted, the encoder and channel count come from the checkpoint
+    envelope and weights instead of silently defaulting to a 3-band ResNet.
+    """
+    resolved_encoder = (
+        encoder
+        if encoder is not None
+        else _checkpoint_encoder(path, section="patch", default="resnet18")
+    )
+    resolved_channels = (
+        in_channels if in_channels is not None else checkpoint_channels(path, fallback=RGB_CHANNELS)
+    )
+    model = PatchClassifier(
+        pretrained=False, encoder=resolved_encoder, in_channels=resolved_channels
+    )
     model.load_state_dict(_load_state(path))
     model.eval()
     return cast("PatchClassifier", _move(model, device))
@@ -228,14 +284,49 @@ def load_unet(
     path: Path,
     device: torch.device | str | None = None,
     *,
-    encoder: str = "efficientnet-b0",
-    in_channels: int = 3,
+    encoder: str | None = None,
+    in_channels: int | None = None,
 ) -> ContextUNet:
-    """Load a U-Net checkpoint; never downloads weights."""
-    model = ContextUNet(pretrained=False, encoder=encoder, in_channels=in_channels)
+    """Load a U-Net checkpoint; never downloads weights.
+
+    When omitted, the encoder and channel count come from the checkpoint
+    envelope and weights instead of silently defaulting to a 3-band EfficientNet.
+    """
+    resolved_encoder = (
+        encoder
+        if encoder is not None
+        else _checkpoint_encoder(path, section="unet", default="efficientnet-b0")
+    )
+    resolved_channels = (
+        in_channels if in_channels is not None else checkpoint_channels(path, fallback=RGB_CHANNELS)
+    )
+    model = ContextUNet(pretrained=False, encoder=resolved_encoder, in_channels=resolved_channels)
     model.load_state_dict(_load_state(path))
     model.eval()
     return cast("ContextUNet", _move(model, device))
+
+
+def load_checkpoint_models(
+    patch_path: Path,
+    unet_path: Path,
+    device: torch.device | str | None = None,
+    *,
+    fallback_channels: int = RGB_CHANNELS,
+) -> tuple[PatchClassifier, ContextUNet]:
+    """Load both checkpoints with their configured encoders and band counts."""
+    patch = load_patch(
+        patch_path,
+        device,
+        encoder=_checkpoint_encoder(patch_path, section="patch", default="resnet18"),
+        in_channels=checkpoint_channels(patch_path, fallback=fallback_channels),
+    )
+    unet = load_unet(
+        unet_path,
+        device,
+        encoder=_checkpoint_encoder(unet_path, section="unet", default="efficientnet-b0"),
+        in_channels=checkpoint_channels(unet_path, fallback=fallback_channels),
+    )
+    return patch, unet
 
 
 def _prepare_stack(stack: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -425,7 +516,7 @@ def predict_patch_grid(
 ) -> tuple[np.ndarray, list[Candidate]]:
     """Slide ``size`` windows at ``stride``, average overlaps, and extract candidates.
 
-    ``stack`` must be ``(3, H, W)`` with bands already normalised to ``[0, 1]``
+    ``stack`` must be ``(C, H, W)`` with bands already normalised to ``[0, 1]``
     (the terrain ``stack.tif`` contract) and ``-9999``/NaN for nodata. Returns a
     float32 probability grid on the ``stride`` lattice plus ranked candidates.
     Without ``transform`` candidates carry pixel coordinates and source
@@ -442,7 +533,7 @@ def predict_patch_grid(
     pad_cols = max(0, size - width)
     if pad_rows or pad_cols:
         arr = np.pad(arr, ((0, 0), (0, pad_rows), (0, pad_cols)), mode="edge")
-        valid = np.pad(valid, ((0, pad_rows), (0, pad_cols)), mode="constant")
+        valid = np.pad(valid, ((0, pad_rows), (0, pad_cols)), mode="edge")
     height, width = arr.shape[1], arr.shape[2]
     row_positions = _window_positions(height, size, stride)
     col_positions = _window_positions(width, size, stride)

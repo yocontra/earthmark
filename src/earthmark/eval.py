@@ -1250,16 +1250,34 @@ def _load_features(labels_gpkg: Path) -> list[Feature]:
 # Error gallery and report artifacts
 
 
-def _resolve_stack(meta: Mapping[str, object], aoi: str) -> Path | None:
-    stack = _as_str(meta.get("stack"))
-    if stack:
-        path = Path(stack)
-        if path.exists():
-            return path
-    if aoi:
-        path = project_path("data", "derived", aoi, "stack.tif")
-        if path.exists():
-            return path
+def _aoi_for_feature(
+    lat: float,
+    lon: float,
+    *,
+    aois: Sequence[str],
+    region_cfg: RegionConfig | None,
+) -> str | None:
+    names = list(aois)
+    if region_cfg is not None:
+        if not names:
+            names = list(region_cfg.aois)
+        from earthmark.labels import aoi_bbox
+
+        matches: list[tuple[float, str]] = []
+        for name in names:
+            aoi = region_cfg.aois.get(name)
+            if aoi is None:
+                continue
+            bounds = aoi_bbox(aoi)
+            if bounds[0] <= lon <= bounds[2] and bounds[1] <= lat <= bounds[3]:
+                area = (bounds[2] - bounds[0]) * (bounds[3] - bounds[1])
+                matches.append((float(area), name))
+        if not matches:
+            return None
+        matches.sort()
+        return matches[0][1]
+    if len(names) == 1:
+        return names[0]
     return None
 
 
@@ -1310,16 +1328,62 @@ def _write_error_gallery(
     fps: Sequence[Candidate],
     fns: Sequence[Feature],
     meta: Mapping[str, object],
+    *,
+    aois: Sequence[str],
+    region_cfg: RegionConfig | None,
+    derived_dir: Path,
 ) -> list[dict[str, object]]:
     gallery_dir = run_dir / "error_gallery"
     gallery_dir.mkdir(parents=True, exist_ok=True)
     entries: list[dict[str, object]] = []
     stack_cache: dict[str, Path | None] = {}
+    bounds_cache: dict[str, tuple[float, float, float, float] | None] = {}
 
     def stack_for(aoi: str) -> Path | None:
+        if not aoi:
+            return None
         if aoi not in stack_cache:
-            stack_cache[aoi] = _resolve_stack(meta, aoi)
+            stack_cache[aoi] = _stack_for_aoi(aoi, meta, derived_dir)
         return stack_cache[aoi]
+
+    def stack_bounds(aoi: str) -> tuple[float, float, float, float] | None:
+        if aoi in bounds_cache:
+            return bounds_cache[aoi]
+        path = stack_for(aoi)
+        if path is None:
+            bounds_cache[aoi] = None
+            return None
+        import rasterio
+        from rasterio.warp import transform_bounds
+
+        try:
+            with rasterio.open(path) as dataset:
+                if dataset.crs is None:
+                    bounds_cache[aoi] = None
+                    return None
+                bounds = transform_bounds(dataset.crs, "EPSG:4326", *dataset.bounds)
+        except OSError, ValueError:
+            bounds_cache[aoi] = None
+            return None
+        result = (float(bounds[0]), float(bounds[1]), float(bounds[2]), float(bounds[3]))
+        bounds_cache[aoi] = result
+        return result
+
+    def resolve_feature_aoi(lat: float, lon: float) -> str | None:
+        resolved = _aoi_for_feature(lat, lon, aois=aois, region_cfg=region_cfg)
+        if resolved is not None or region_cfg is not None:
+            return resolved
+        matches: list[tuple[float, str]] = []
+        for name in aois:
+            bounds = stack_bounds(name)
+            if bounds is None:
+                continue
+            if bounds[0] <= lon <= bounds[2] and bounds[1] <= lat <= bounds[3]:
+                matches.append(((bounds[2] - bounds[0]) * (bounds[3] - bounds[1]), name))
+        if not matches:
+            return None
+        matches.sort()
+        return matches[0][1]
 
     for rank, candidate in enumerate(fps[:GALLERY_LIMIT], start=1):
         safe_id = _SAFE_KEY_RE.sub("_", candidate.candidate_id) or "candidate"
@@ -1343,22 +1407,35 @@ def _write_error_gallery(
         )
         entries.append(entry)
 
-    default_aoi = _as_str(meta.get("aoi"))
     for rank, feature in enumerate(fns[:GALLERY_LIMIT], start=1):
         safe_id = _SAFE_KEY_RE.sub("_", feature.feature_id) or "feature"
         crop_name = f"fn_{rank:02d}_{safe_id}.png"
         geom = _loads_wgs84(feature.geometry_wkt)
         centroid = geom.centroid
-        stack = stack_for(default_aoi)
-        crop_ok = stack is not None and _save_crop(
-            stack, float(centroid.y), float(centroid.x), gallery_dir / crop_name
-        )
+        lat, lon = float(centroid.y), float(centroid.x)
+        aoi = resolve_feature_aoi(lat, lon)
+        if aoi is None:
+            LOGGER.warning(
+                "could not resolve AOI for false negative %s; skipping crop",
+                feature.feature_id,
+            )
+            stack = None
+        else:
+            stack = stack_for(aoi)
+            if stack is None:
+                LOGGER.warning(
+                    "no terrain stack for AOI %s (false negative %s); skipping crop",
+                    aoi,
+                    feature.feature_id,
+                )
+        crop_ok = stack is not None and _save_crop(stack, lat, lon, gallery_dir / crop_name)
         entry = {
             "kind": "fn",
             "feature_id": feature.feature_id,
             "site_id": feature.site_id,
             "type": feature.type,
             "split": feature.split,
+            "aoi": aoi,
             "crop": crop_name if crop_ok else None,
         }
         (gallery_dir / f"fn_{rank:02d}.json").write_text(
@@ -1664,7 +1741,15 @@ def _evaluate_run_sync(
         (feature for feature in gts if feature.feature_id not in matched_gt_ids),
         key=lambda feature: feature.feature_id,
     )
-    gallery = _write_error_gallery(run_dir, fps, fns, status)
+    gallery = _write_error_gallery(
+        run_dir,
+        fps,
+        fns,
+        status,
+        aois=aois,
+        region_cfg=region_cfg,
+        derived_dir=stack_dir,
+    )
     _write_pr_curve(
         run_dir / "pr_curve.png",
         preds,

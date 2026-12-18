@@ -26,16 +26,24 @@ The historical pilot configuration defines 15 AOIs: 3 test sites, 7 training are
 
 Input is the 3DEP 1 m DEM COG. Each AOI is clipped with a 200 m buffer in its native UTM zone. Where DEM projects overlap, the tile with the highest valid fraction at the AOI center is selected; the choice is recorded in `manifest.json`.
 
-For each AOI the pipeline writes:
+For each AOI the current `terrain.py` pipeline writes:
 
 | Product | Definition |
 |---|---|
-| `dem_1m.tif` | 1 m DEM, nodata -9999 after processing |
-| `hillshade_315.tif`, `hillshade_45.tif` | GDAL hillshade, altitude 45°, z-factor 2 |
-| `slope.tif` | slope in degrees |
-| `lrm_10m.tif` | `DEM - gaussian_filter(DEM, sigma=10 m)`, clipped to ±3 m |
-| `stack.tif` | 3 bands `[LRM 10 m, hillshade 315°, slope]`, float32, per-AOI 2nd/98th percentile normalization, nodata -9999 |
-| `preview.png` | hillshade and LRM side-by-side |
+| `dem_1m.tif` | clipped DEM at target resolution (`dem_{resolution}m.tif`), nodata recorded as -9999 |
+| `dem_normalized.tif` | masked DEM array under a legacy filename; the percentile-normalized DEM is stack band 0 |
+| `slrm_5m.tif`, `lrm_5m.tif` | 5 m smoothed local relief (`DEM - gaussian_filter(DEM, sigma=5 m)`, clipped to ±3 m); `lrm_5m.tif` is a legacy alias of the same array |
+| `svf_5m.tif` | sky-view factor from 5 m horizon rays in 16 directions, normalized to 1 on flat ground |
+| `positive_openness_5m.tif` | positive openness from the same 5 m, 16-direction horizon, normalized to 1 on flat ground |
+| `slope.tif` | Horn 3×3 slope in degrees |
+| `hillshade_45.tif`, `hillshade_135.tif`, `hillshade_225.tif`, `hillshade_315.tif` | Horn 3×3 hillshade, altitude 45°, z-factor 2 |
+| `stack_az45.tif`, `stack_az135.tif`, `stack_az225.tif`, `stack_az315.tif` | six-band float32 stacks `[dem, slrm_5m, svf_5m, positive_openness_5m, slope, hillshade_<azimuth>]`, nodata -9999; DEM, SLRM, slope, and hillshade percentile-normalized, SVF/openness on their 0–1 scale |
+| `stack.tif` | copy of `stack_az315.tif` for legacy consumers |
+| `native_800m.tif` | centered 800 m crop of the native-resolution six-band stack |
+| `preview.png`, `preview_0.25m.png` | hillshade 315° and SLRM side-by-side; the 0.25 m file is a 2× nearest-neighbor QA preview, not a measurement |
+| `manifest.json`, `preview.json`, `terrain_qa.json` | output and parameter record (`stack_bands`, `azimuths`, `outputs`, `parameters`, `valid_fraction_gate`, preview metadata), QA, and preview metadata |
+
+`manifest.json` records `stack_bands: ["dem", "slrm_5m", "svf_5m", "positive_openness_5m", "slope", "hillshade_315"]`, the four azimuths, output filenames, parameters, and `valid_fraction_gate`; `ground_qa.json` is added when the DEM is built from LAZ. The archived pilot model results below predate the six-band layout and used the legacy three-band subset `[10 m LRM, hillshade 315°, slope]`.
 
 The valid-fraction gate is 95%. The Circlestone, Cane Spring, Queen Valley, Perry Mesa, Flagstaff, and Pueblo Grande stacks passed. Circlestone's manifest records `valid_fraction: 1.0`, CRS `EPSG:26912`, and 1 m pixels. A 0.5 m PDAL path exists in the code but was not used for this pilot; no 0.5 m products are present in `data/derived/`.
 
@@ -68,7 +76,7 @@ The four records used in the held-out seed test are the three seed centers plus 
 
 ## 4. Crops and chips
 
-`patches build` samples 112×112 px crops at 1 m (112 m field of view), three channels `[LRM, hillshade, slope]`:
+`patches build` reads the six-band `stack.tif` and samples 112×112 px crops at 1 m (112 m field of view). The archived pilot datasets used the legacy three-channel subset `[10 m LRM, hillshade 315°, slope]`:
 
 - 10 positives per feature, sampled over the feature point;
 - 25 negatives per feature from a 50-300 m ring plus random AOI negatives;

@@ -91,7 +91,6 @@ class GroundReport:
     class2_fraction: float
     point_count: int
     resolution_m: float
-    slope_filter: str = ""
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -100,7 +99,6 @@ class GroundReport:
             "class2_fraction": self.class2_fraction,
             "point_count": self.point_count,
             "resolution_m": self.resolution_m,
-            "slope_filter": self.slope_filter,
         }
 
 
@@ -601,7 +599,6 @@ async def build_terrain(
     ground_report = None
     if laz_inputs:
         ground_report = await build_dem_from_laz_with_report(laz_inputs, dem_out, resolution_m)
-        ground_report.to_dict()
         (out_dir / "ground_qa.json").write_text(
             json.dumps(ground_report.to_dict(), indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
@@ -1072,7 +1069,6 @@ async def build_dem_from_laz_with_report(
         class2_fraction=(class2 / point_count) if point_count else 0.0,
         point_count=point_count,
         resolution_m=resolution_m,
-        slope_filter="",
     )
 
 

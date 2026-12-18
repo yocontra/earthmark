@@ -87,11 +87,14 @@ def train_micro_jev(
     torch.manual_seed(seed)
     np.random.seed(seed)  # ruff: ignore[numpy-legacy-random] - global reproducibility for torch/np
     run_dir.mkdir(parents=True, exist_ok=True)
-    data = (
-        load_jev_dataset(data_path)
-        if data_path and data_path.is_file()
-        else build_synthetic_jevs(2048 if smoke else 8192, seed=seed)
-    )
+    if data_path is not None:
+        if not data_path.is_file():
+            raise FileNotFoundError(data_path)
+        data = load_jev_dataset(data_path)
+        data_source = str(data_path.resolve())
+    else:
+        data = build_synthetic_jevs(2048 if smoke else 8192, seed=seed)
+        data_source = "synthetic"
     if "site" not in data:
         data["site"] = np.asarray(
             [f"site_{index // 500}" for index in range(len(data["sequence"]))]
@@ -150,7 +153,8 @@ def train_micro_jev(
             "features": FEATURES,
             "steps": STEPS,
             "qat_from_epoch": qat_from_epoch,
-            "data_path": str(data_path) if data_path else "",
+            "data_source": data_source,
+            "data_path": data_source if data_path is not None else "",
             "history": history,
         },
         checkpoint,
@@ -165,6 +169,7 @@ def train_micro_jev(
         "last_loss": history[-1]["loss"] if history else float("nan"),
         "best_val_brier": best_brier,
         "calibration_ece": calibration_ece,
+        "data_source": data_source,
         "checkpoint": str(checkpoint),
         "elapsed_s": time.time() - started,
         "history": history,

@@ -59,7 +59,7 @@ threshold:
   coordinate without changing its footprint; this is a georeferencing fix,
   not a training label. The reference manifest was regenerated.
 - The AI bootstrap (`data_hires/labels/ai_bootstrap.gpkg`, 48 crops, 32
-  polygons, 12 sites) produced the v6 measurement above; it is not operator
+  polygons, 12 sites) produced the v21 measurement above; it is not operator
   fine-tuning and does not pass the Arizona gates.
 - New labeling is restricted to 7 audit-verified sites. `29` crops are
   excluded, `15` are unverified/hold, and `9` have existing labels. The
@@ -79,13 +79,13 @@ Prior run names are historical and are not current claims:
 | Run | Artifact | Status |
 |---|---|---|
 | v1 | `runs/omni/v1/` bootstrap summary only; no acceptance file | AI bootstrap, not a release |
-| v2 | `docs/artifacts/omni/v2_acceptance.json` | `passed: false`; metrics superseded by v5/v6 |
+| v2 | `docs/artifacts/omni/v2_acceptance.json` | `passed: false`; historical |
 | v3 | no artifact in `runs/omni/` | no result |
 | v4 | run-id prefix used by earlier commands; no acceptance file | no result |
-| v5 | `docs/artifacts/omni/v5_acceptance.json` | `passed: false`, 4/12; superseded by v6 |
-| v6 | `docs/artifacts/omni/v6_acceptance.json` | SAM-prompt falsification, `passed: false`, 4/12 |
+| v5 | `docs/artifacts/omni/v5_acceptance.json` | `passed: false`, 4/12; historical |
+| v6 | `docs/artifacts/omni/v6_acceptance.json` | SAM-prompt falsification, `passed: false`, 4/12; historical |
 | v13 | `docs/artifacts/omni/v13_acceptance.json` | **invalid human fold-0**: bootstrap_tiles/perry_mesa.npz leaked into fold 0; do not use its 0.148 recall |
-| v20 | `docs/artifacts/omni/v20_acceptance.json` | native 0.5 m + site-disjoint protocol, `passed: false`; superseded by v21 |
+| v20 | `docs/artifacts/omni/v20_acceptance.json` | 0.25 m tile GSD (2x upsample of 0.5 m LiDAR) + site-disjoint protocol, `passed: false`; superseded by v21 |
 | v21 | `docs/artifacts/omni/v21_acceptance.json` | latest strict artifact, `passed: false`, 3/12 |
 
 
@@ -121,7 +121,7 @@ resolved; do not substitute unverified crops.
 ```bash
 uv sync --extra frontier
 uv run earthmark frontier verify-no-human --manifest data/frontier/manifest.parquet
-uv run earthmark frontier evaluate --run-id v6 --suites chactun,arizona,uk,ireland --strict
+uv run earthmark frontier evaluate --run-id v21 --suites chactun,arizona,uk,ireland --strict
 ```
 
 `frontier infer` writes detector-only proposals to
@@ -159,8 +159,10 @@ The labeling app is the current data-entry path. See
 ## Evaluation protocol
 
 Gate definitions live in `gate_table` in
-`src/earthmark/frontier/evaluate.py`; configurable thresholds come from
-`configs/frontier_omni.yaml`. Gates are never lowered. A failed gate means no
+`src/earthmark/frontier/evaluate.py`. Only the thresholds named in
+`configs/frontier_omni.yaml` (`chactun_ap`, `az_min_area_m2`, `az_recall`,
+`az_fp_per_km2`) are read from the config; the remaining gates are fixed in
+`gate_table`. Gates are never lowered. A failed gate means no
 frontier claim. External labels and Arizona evaluation are reported with
 cluster bootstrap CIs; a missing suite is reported as unavailable and counted
 as a fail in the acceptance summary.
@@ -179,8 +181,8 @@ as a fail in the acceptance summary.
 - UK: `uk_00`–`uk_27` train; `uk_28`–`uk_39` are held out.
 - Ireland: publicly available 1 m GSI tiles around SMR points; 256 m tiles at
   native 1 m, 70/30 tile-held-out split with at least four holdout tiles.
-- Arizona supervision is rasterized at the native **0.5 m/px** LiDAR grid;
-  no 2x upsample is used. Each human polygon contributes a foreground mask, a
+- Arizona supervision is rasterized at the **0.25 m/px** tile GSD, a 2x
+  upsample of the 0.5 m LiDAR source grid. Each human polygon contributes a foreground mask, a
   normalized distance target, an explicit per-polygon boundary, and a center
   heatmap. The instance decoder uses center peaks plus watershed, so touching
   rooms and `cane_spring_a/b` remain separate objects. Ten bands are mapped

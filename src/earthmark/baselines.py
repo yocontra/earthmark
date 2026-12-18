@@ -2,7 +2,7 @@
 
 All baselines write the canonical ``predictions.parquet`` table consumed by
 :mod:`earthmark.eval`.  A baseline that cannot run (missing terrain, missing
-chip cache, unavailable pretrained weights, absent ADAF install) records a
+chip cache, unavailable pretrained weights, unsupported ADAF adapter) records a
 typed status plus ``FAILED.md`` and still returns its output directory so the
 sweep and evaluation can continue.
 """
@@ -10,15 +10,12 @@ sweep and evaluation can continue.
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import json
 import logging
 import math
 import os
 import platform
 import re
-import subprocess  # ruff: ignore[suspicious-subprocess-import] - fixed argv, no shell
-import sys
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -35,6 +32,7 @@ from rasterio.transform import Affine, from_bounds
 from earthmark.config import AoiConfig, RegionConfig, project_path
 from earthmark.eval import DEFAULT_OPERATING_THRESHOLD, write_predictions
 from earthmark.geo import bbox_around
+from earthmark.model import rank_candidates
 from earthmark.types import BBox, Candidate
 
 if TYPE_CHECKING:
@@ -174,24 +172,6 @@ def _fold_aois(cfg: RegionConfig, fold: int) -> list[str]:
 # Ranking and records
 
 
-def _rank_candidates(candidates: Sequence[Candidate]) -> list[Candidate]:
-    ordered = sorted(candidates, key=lambda candidate: (-candidate.score, candidate.candidate_id))
-    total = len(ordered)
-    rank1 = max(1, math.ceil(total * 0.1)) if total else 0
-    rank2 = max(0, math.ceil(total * 0.3)) if total else 0
-    ranked: list[Candidate] = []
-    for index, candidate in enumerate(ordered):
-        rank: Literal["I", "II", "III"]
-        if index < rank1:
-            rank = "I"
-        elif index < rank1 + rank2:
-            rank = "II"
-        else:
-            rank = "III"
-        ranked.append(candidate.model_copy(update={"rank": rank}))
-    return ranked
-
-
 def _candidate(
     *,
     candidate_id: str,
@@ -247,7 +227,7 @@ def _random_predictions(cfg: RegionConfig, fold: int) -> list[Candidate]:
                     model_run_id=f"baseline_random_fold{fold}",
                 )
             )
-    return _rank_candidates(candidates)
+    return rank_candidates(candidates)
 
 
 # ---------------------------------------------------------------------------
@@ -363,7 +343,7 @@ def _classical_predictions(cfg: RegionConfig, fold: int) -> list[Candidate]:
             "run `earthmark terrain` for the fold AOIs first"
         )
         raise BaselineUnavailableError(msg)
-    return _rank_candidates(candidates)
+    return rank_candidates(candidates)
 
 
 # ---------------------------------------------------------------------------
@@ -659,7 +639,7 @@ def _dino_predictions(fold: int) -> list[Candidate]:
             "chip metadata needs lon/lat or an affine transform plus CRS"
         )
         raise BaselineUnavailableError(msg)
-    ranked = _rank_candidates(candidates)
+    ranked = rank_candidates(candidates)
     return ranked[:MAX_DINO_CANDIDATES]
 
 
@@ -677,49 +657,10 @@ def _adaf_timeout_s() -> float:
 
 
 def _adaf_predictions() -> list[Candidate]:
-    adaf_home = os.environ.get("ADAF_HOME", "")
-    spec = importlib.util.find_spec("adaf")
-    if spec is None and not adaf_home:
-        msg = (
-            "ADAF is not installed and ADAF_HOME is unset. The plan timeboxes ADAF; "
-            "install the repository or set ADAF_HOME, then rerun. "
-            "See https://github.com/EarthObservation/adaf."
-        )
-        raise BaselineUnavailableError(msg)
-    env = dict(os.environ)
-    if adaf_home:
-        existing = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = f"{adaf_home}:{existing}" if existing else adaf_home
-    timeout = _adaf_timeout_s()
-    probe = (
-        "import adaf\n"
-        "print(getattr(adaf, '__version__', 'unknown'))\n"
-        "print(hasattr(adaf, 'infer'), hasattr(adaf, 'predict'))\n"
-    )
-    try:
-        completed = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] - fixed interpreter invocation, no shell
-            [sys.executable, "-c", probe],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=env,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        msg = f"ADAF import probe exceeded the {timeout:.0f}s timebox"
-        raise BaselineUnavailableError(msg) from exc
-    except OSError as exc:
-        msg = f"could not launch the ADAF probe: {exc}"
-        raise BaselineUnavailableError(msg) from exc
-    if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout or "").strip()
-        msg = f"ADAF import failed: {detail or 'no output'}"
-        raise BaselineUnavailableError(msg)
-    detail = (completed.stdout or "").strip()
     msg = (
-        "ADAF imports but exposes no compatible automatic inference entry point "
-        f"(probe output: {detail!r}). Run its CLI manually on 0.5 m relief and import "
-        "candidate points with `earthmark sites import --csv`."
+        "ADAF baseline is not implemented: earthmark has no adapter that can invoke "
+        "ADAF inference automatically. Run ADAF's CLI manually on 0.5 m relief and "
+        "import candidate points with `earthmark sites import --csv`."
     )
     raise BaselineUnavailableError(msg)
 

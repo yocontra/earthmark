@@ -21,14 +21,15 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
 
 import geopandas as gpd  # ruff: ignore[module-import-not-at-top-of-file]
 import numpy as np  # ruff: ignore[module-import-not-at-top-of-file]
 import torch  # ruff: ignore[module-import-not-at-top-of-file]
 
+import site_bbox_common  # ruff: ignore[module-import-not-at-top-of-file]
 from earthmark.frontier.crops import (  # ruff: ignore[module-import-not-at-top-of-file]
     crop_meta,
-    geometry_mask,
     projected_bounds,
 )
 from earthmark.frontier.evaluate_instance import box_iou  # ruff: ignore[module-import-not-at-top-of-file]
@@ -36,47 +37,16 @@ from earthmark.frontier.instance_eval import (  # ruff: ignore[module-import-not
     load_instance_tile,
     predict_site_bbox,
 )
-from earthmark.frontier.instance_model import load_instance_localizer  # ruff: ignore[module-import-not-at-top-of-file]
-from earthmark.frontier.small_structure import load_small_structure_localizer  # ruff: ignore[module-import-not-at-top-of-file]
 
 HUMAN = Path("data_hires/labels/human.gpkg")
 SPLIT = Path("data/frontier/raw/arizona/split_site.json")
 MIN_AREA_M2 = 5.0
 
 
-def _bbox(mask: np.ndarray) -> tuple[int, int, int, int] | None:
-    ys, xs = np.where(np.asarray(mask, dtype=bool))
-    if len(xs) == 0:
-        return None
-    return (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
-
-
-def _checkpoint_arch(path: Path) -> str:
-    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-    return str(checkpoint.get("config", {}).get("arch", ""))
-
-
-def _load_model(path: Path, device: str | None) -> torch.nn.Module:
-    if _checkpoint_arch(path) == "small_structure_unet_v1":
-        return load_small_structure_localizer(path, device=device)
-    return load_instance_localizer(path, device=device)
-
-
 def _fold0_crops(root: Path) -> list[str]:
     split = json.loads((root / SPLIT).read_text(encoding="utf-8"))
     fold0 = next(fold for fold in split["folds"] if int(fold["fold"]) == 0)
     return [str(crop) for crop in fold0["holdout"]]
-
-
-def _reference_bbox(
-    group: gpd.GeoDataFrame,
-    meta: dict[str, Any],
-    size: int,
-) -> tuple[int, int, int, int] | None:
-    union = np.zeros((size, size), dtype=bool)
-    for _, row in group.iterrows():
-        union |= geometry_mask(row.geometry, meta, size=size) > 0
-    return _bbox(union)
 
 
 def run(
@@ -90,7 +60,7 @@ def run(
 ) -> dict[str, Any]:
     human = gpd.read_file(root / HUMAN, layer="features", engine="pyogrio")
     human = human.loc[human.to_crs(26912).area >= MIN_AREA_M2].copy()
-    model = _load_model(checkpoint, device)
+    model = site_bbox_common.load_eval_model(checkpoint, device)
     runtime_device = device or ("mps" if torch.backends.mps.is_available() else "cpu")
     records: list[dict[str, Any]] = []
     for crop in _fold0_crops(root):
@@ -107,7 +77,7 @@ def run(
             threshold=threshold,
         )
         group = human[human["crop"].astype(str) == crop]
-        reference = _reference_bbox(group, meta, size)
+        reference = site_bbox_common.reference_bbox(group, meta, size)
         west, south, east, north = projected_bounds(meta)
         iou = (
             box_iou(predicted, reference)

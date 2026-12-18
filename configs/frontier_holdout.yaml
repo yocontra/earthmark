@@ -31,5 +31,3 @@ negative_validation:
   - neg_golf_reservoir
   - neg_lava_east
   - neg_mining
-synthetic_count: 128
-selection: inner_site_iou_plus_negative_fg

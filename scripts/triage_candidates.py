@@ -13,6 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -77,6 +78,30 @@ def _bbox_around(lon: float, lat: float, half_m: float) -> tuple[float, float, f
     return lon - dlon, lat - dlat, lon + dlon, lat + dlat
 
 
+DEDUPE_SCALE = 2000
+
+
+def _dedupe_key(lon: float, lat: float) -> tuple[int, int]:
+    return (round(lat * DEDUPE_SCALE), round(lon * DEDUPE_SCALE))
+
+
+def _select_candidates(
+    candidates: list[dict[str, Any]], *, top: int
+) -> list[tuple[dict[str, Any], float, float]]:
+    selected: list[tuple[dict[str, Any], float, float]] = []
+    seen: set[tuple[int, int]] = set()
+    ordered = sorted(candidates, key=lambda row: -float(row["probability"]))
+    for candidate in ordered[:top]:
+        lon0, lat0, lon1, lat1 = [float(v) for v in candidate["bbox_lonlat"]]
+        lon, lat = (lon0 + lon1) / 2, (lat0 + lat1) / 2
+        key = _dedupe_key(lon, lat)
+        if key in seen:
+            continue
+        seen.add(key)
+        selected.append((candidate, lon, lat))
+    return selected
+
+
 def triage_views(
     bbox: tuple[float, float, float, float], stats: dict[str, object]
 ) -> tuple[np.ndarray, float, float]:
@@ -135,6 +160,56 @@ def _view(
     return probability, [float(v) for v in bbox_out], orientation, ndvi
 
 
+def triage_tile(
+    candidates: list[dict[str, Any]],
+    *,
+    tile: str,
+    top: int,
+    device: torch.device,
+    model: torch.nn.Module,
+    stats: dict[str, object],
+    min_probability: float,
+    max_orientation: float,
+) -> list[dict[str, Any]]:
+    """Triage one tile's top candidates with the shared dedupe/output contract."""
+    records: list[dict[str, Any]] = []
+    for candidate, lon, lat in _select_candidates(candidates, top=top):
+        try:
+            probability, box, orientation, ndvi = _view(
+                _bbox_around(lon, lat, 150.0),
+                device=device,
+                model=model,
+                stats=stats,
+            )
+        except Exception as exc:  # ruff: ignore[blind-except]
+            records.append(
+                {
+                    "tile": tile,
+                    "error": type(exc).__name__,
+                    "center_lon": lon,
+                    "center_lat": lat,
+                }
+            )
+            continue
+        rejected = probability < min_probability or orientation > max_orientation
+        records.append(
+            {
+                "tile": tile,
+                "source_probability": float(candidate["probability"]),
+                "naip_probability": round(probability, 6),
+                "naip_bbox": box,
+                "orientation_contrast": round(orientation, 4),
+                "ndvi": round(ndvi, 4),
+                "center_lon": lon,
+                "center_lat": lat,
+                "bbox_lonlat": candidate["bbox_lonlat"],
+                "field_rejected": bool(rejected),
+            }
+        )
+        print(f"{tile} {candidate['probability']:.4f}->{probability:.4f} {lon:.5f},{lat:.5f}")
+    return records
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--top", type=int, default=5)
@@ -148,45 +223,22 @@ def main() -> None:
     checkpoint = torch.load(MODEL, map_location=device, weights_only=True)
     model.load_state_dict(checkpoint["model"])
     model.eval()
-    records = []
-    seen: set[tuple[int, int]] = set()
+    records: list[dict[str, Any]] = []
     for path in sorted(CANDIDATES.glob("az_tile_*.json")):
         candidates = json.loads(path.read_text(encoding="utf-8"))
-        candidates.sort(key=lambda row: -float(row["probability"]))
-        for candidate in candidates[: args.top]:
-            lon0, lat0, lon1, lat1 = [float(v) for v in candidate["bbox_lonlat"]]
-            lon, lat = (lon0 + lon1) / 2, (lat0 + lat1) / 2
-            key = (round(lat * 10000), round(lon * 10000))
-            if key in seen:
-                continue
-            seen.add(key)
-            bbox = _bbox_around(lon, lat, 150.0)
-            try:
-                probability, box, orientation, ndvi = _view(
-                    bbox, device=device, model=model, stats=stats
-                )
-            except Exception as exc:  # ruff: ignore[blind-except]
-                print(f"{path.stem} fetch failed: {type(exc).__name__}: {exc}")
-                continue
-            records.append(
-                {
-                    **candidate,
-                    "tile": path.stem,
-                    "naip_probability": round(probability, 6),
-                    "naip_bbox": box,
-                    "orientation_contrast": round(orientation, 4),
-                    "ndvi": round(ndvi, 4),
-                    "field_rejected": bool(
-                        probability < args.min_probability or orientation > args.max_orientation
-                    ),
-                    "center_lon": lon,
-                    "center_lat": lat,
-                }
+        records.extend(
+            triage_tile(
+                candidates,
+                tile=path.stem,
+                top=args.top,
+                device=device,
+                model=model,
+                stats=stats,
+                min_probability=args.min_probability,
+                max_orientation=args.max_orientation,
             )
-            print(
-                f"{path.stem} {candidate['probability']:.4f}->{probability:.4f} {lon:.5f},{lat:.5f}"
-            )
-    records.sort(key=lambda row: -float(row["naip_probability"]))  # ty: ignore[invalid-argument-type]
+        )
+    records.sort(key=lambda row: -float(row.get("naip_probability", -1.0)))
     args.out.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
     print(f"wrote {len(records)} -> {args.out}")
 

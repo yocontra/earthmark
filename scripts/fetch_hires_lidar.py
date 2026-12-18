@@ -592,6 +592,7 @@ async def cmd_fetch(
     force: bool,
     keep_raw: bool,
     workers: int = 1,
+    prune: bool = True,
 ) -> JsonDict:
     inventory: JsonDict = read_json(AUDIT_DIR / "inventory.json", {}) or {}
     manifest_path = AUDIT_DIR / "manifest.json"
@@ -812,6 +813,9 @@ async def cmd_fetch(
     write_json(raw_index_path, raw_index)
     if keep_raw:
         print("fetch: raw tiles kept (--keep-raw)")
+        return manifest
+    if not prune:
+        print("fetch: raw pruning deferred until terrain QA")
         return manifest
 
     # Delete raw point clouds for projects whose crops all have terrain QA recorded.
@@ -1312,11 +1316,12 @@ def cmd_render(crops: list[Crop], *, force: bool) -> JsonDict:
 
         files = {
             "dem_0p5m.tif": out_dir / "dem_0p5m.tif",
+            "dem_0p5m.png": out_dir / "dem_0p5m.png",
             "hillshade_multi_0p5m.tif": out_dir / "hillshade_multi_0p5m.tif",
             "hillshade_multi_0p5m.png": out_dir / "hillshade_multi_0p5m.png",
+            "hillshade_az315_0p5m.tif": out_dir / "hillshade_az315_0p5m.tif",
             "lrm_0p5m.tif": out_dir / "lrm_0p5m.tif",
             "lrm_0p5m.png": out_dir / "lrm_0p5m.png",
-            "dem_0p5m.png": out_dir / "dem_0p5m.png",
         }
 
         preview_meta: JsonDict = {"enabled": False, "reason": qa.get("preview_reason", "")}
@@ -1372,6 +1377,9 @@ def cmd_render(crops: list[Crop], *, force: bool) -> JsonDict:
             files.update(
                 {
                     "dem_0p25m_preview.tif": out_dir / "dem_0p25m_preview.tif",
+                    "dem_0p25m_preview.png": out_dir / "dem_0p25m_preview.png",
+                    "hillshade_multi_0p25m_preview.tif": out_dir
+                    / "hillshade_multi_0p25m_preview.tif",
                     "hillshade_multi_0p25m_preview.png": out_dir
                     / "hillshade_multi_0p25m_preview.png",
                     "lrm_0p25m_preview.tif": out_dir / "lrm_0p25m_preview.tif",
@@ -1552,10 +1560,15 @@ def _write_ab_panel(panels: list[tuple[str, Path]], out: Path, tile: int = 512) 
     canvas.save(out)
 
 
-async def cmd_compare(client: httpx.AsyncClient, crops: list[Crop]) -> JsonDict:
+async def cmd_compare(
+    client: httpx.AsyncClient, crops: list[Crop], *, force: bool = False
+) -> JsonDict:
     qa_all: JsonDict = read_json(AUDIT_DIR / "terrain.json", {}) or {}
-    results: JsonDict = {}
+    results: JsonDict = read_json(AUDIT_DIR / "compare.json", {}) or {}
     for crop in crops:
+        if crop.name in results and not force:
+            print(f"compare: {crop.name} cached")
+            continue
         qa = qa_all.get(crop.name, {})
         if qa.get("status") != "ok":
             results[crop.name] = {
@@ -1738,15 +1751,22 @@ async def main() -> int:
                 force=args.force,
                 keep_raw=args.keep_raw,
                 workers=args.workers,
+                prune=args.stage != "all",
             )
         if args.stage in {"terrain", "all"}:
             await asyncio.to_thread(
                 cmd_terrain, crops, force=args.force, ground_classes=args.ground_classes
             )
+        if args.stage == "all" and not args.keep_raw:
+            terrain_qa = read_json(AUDIT_DIR / "terrain.json", {}) or {}
+            raw_index = read_json(AUDIT_DIR / "raw_index.json", {}) or {}
+            removed = await asyncio.to_thread(_prune_raw, terrain_qa, raw_index)
+            if removed:
+                print(f"fetch: removed {removed / 1e9:.2f} GB of raw point clouds after QA")
         if args.stage in {"render", "all"}:
             await asyncio.to_thread(cmd_render, crops, force=args.force)
         if args.stage in {"compare", "all"}:
-            await cmd_compare(client, crops)
+            await cmd_compare(client, crops, force=args.force)
     return 0
 
 

@@ -29,6 +29,58 @@ SAMPLE_IOU = 0.50
 SAMPLE_CENTER_M = 10.0
 
 
+def arizona_split_path(root: Path) -> Path:
+    return root / "data" / "frontier" / "raw" / "arizona" / "split_site.json"
+
+
+def load_split(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        msg = f"split must be a JSON object: {path}"
+        raise TypeError(msg)
+    return payload
+
+
+def _split_names(value: Any) -> set[str]:
+    if isinstance(value, str):
+        return {value} if value else set()
+    if isinstance(value, (list, tuple)):
+        return {str(item) for item in value if str(item)}
+    return set()
+
+
+def split_holdout_crops(split: dict[str, Any]) -> set[str]:
+    """Return every held-out or frozen-sample crop named by a split contract."""
+    names: set[str] = set()
+    folds = split.get("folds", [])
+    if isinstance(folds, list):
+        for fold in folds:
+            if isinstance(fold, dict):
+                names.update(_split_names(fold.get("holdout", [])))
+    for key in ("holdout", "holdout_sites", "sample_crops", "sample_sites"):
+        names.update(_split_names(split.get(key, [])))
+    return names
+
+
+def split_inner_val_sites(split: dict[str, Any]) -> set[str]:
+    """Return inner-validation sites explicitly declared by a split contract."""
+    names: set[str] = set()
+
+    def add(mapping: dict[str, Any]) -> None:
+        for key in ("inner_val_site", "inner_val_sites", "inner_validation_sites", "inner_val"):
+            names.update(_split_names(mapping.get(key)))
+
+    add(split)
+    folds = split.get("folds", [])
+    if isinstance(folds, list):
+        for fold in folds:
+            if isinstance(fold, dict):
+                add(fold)
+    return names
+
+
 def _bbox(mask: np.ndarray) -> tuple[int, int, int, int] | None:
     ys, xs = np.where(np.asarray(mask, dtype=bool))
     if len(xs) == 0:
@@ -315,10 +367,8 @@ def evaluate_arizona_instance_cv(
     if sample_match not in {"box", "mask"}:
         msg = f"sample_match must be 'box' or 'mask', got {sample_match!r}"
         raise ValueError(msg)
-    split_path = split_path or root / "data" / "frontier" / "raw" / "arizona" / "split.json"
-    if not split_path.is_file():
-        raise FileNotFoundError(split_path)
-    split = json.loads(split_path.read_text(encoding="utf-8"))
+    split_path = split_path or arizona_split_path(root)
+    split = load_split(split_path)
     tile_dir = tile_dir or root / "data" / "frontier" / "raw" / "arizona" / "instance_tiles"
     stats_path = tile_dir.parent / "instance_stats.json"
     current_stats_digest = (

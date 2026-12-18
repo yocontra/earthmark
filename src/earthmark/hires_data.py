@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import struct
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -54,7 +55,6 @@ HTTP_RETRY: Final[frozenset[int]] = frozenset({429, 500, 502, 503, 504})
 LAS_HEADER_BYTES: Final[int] = 375
 LAS_LEGACY_COUNT_OFFSET: Final[int] = 107
 LAS_14_COUNT_OFFSET: Final[int] = 247
-LAS_14_HEADER_MIN: Final[int] = 255
 CHUNK_SIZE: Final[int] = 1 << 20
 SAMPLE_MIN_TILES: Final[int] = 4
 
@@ -131,13 +131,15 @@ def aoi_clip_bbox(
     *,
     clip_m: float = SAMPLE_CLIP_M,
 ) -> tuple[float, float, float, float]:
+    aoi_cfg = cfg.aois[aoi]
     bbox = aoi_bbox(cfg, aoi)
     lat = (bbox[1] + bbox[3]) / 2.0
     lon = (bbox[0] + bbox[2]) / 2.0
-    expanded = aoi_bbox(cfg, aoi)
-    if cfg.aois[aoi].center is not None:
-        return bbox_around(lat, lon, float(cfg.aois[aoi].buffer_m) + clip_m)
-    return expanded
+    if aoi_cfg.center is not None:
+        return bbox_around(lat, lon, float(aoi_cfg.buffer_m) + clip_m)
+    dlat = clip_m / 111_320.0
+    dlon = clip_m / (111_320.0 * max(math.cos(math.radians(lat)), 1e-6))
+    return (bbox[0] - dlon, bbox[1] - dlat, bbox[2] + dlon, bbox[3] + dlat)
 
 
 def _tile_area_m2(tile: LidarTile, crs: str) -> float:
@@ -151,41 +153,35 @@ def _coverage_polygon(tiles: Sequence[LidarTile], crs: str) -> BaseGeometry:
     )
 
 
-def _las_counts(payload: bytes) -> tuple[int | None, tuple[float, float, float, float] | None]:
+def _las_counts(payload: bytes) -> int | None:
     if len(payload) < LAS_HEADER_BYTES or payload[:4] != b"LASF":
-        return None, None
+        return None
+    major, minor = payload[24], payload[25]
+    header_size = struct.unpack_from("<H", payload, 94)[0]
     legacy = struct.unpack_from("<I", payload, LAS_LEGACY_COUNT_OFFSET)[0]
-    modern = (
-        struct.unpack_from("<Q", payload, LAS_14_COUNT_OFFSET)[0]
-        if len(payload) >= LAS_14_HEADER_MIN
-        else 0
-    )
-    count = int(modern or legacy)
-    try:
-        scale = struct.unpack_from("<3d", payload, 131)
-        offset = struct.unpack_from("<3d", payload, 155)
-        mins = struct.unpack_from("<3d", payload, 179)
-        maxs = struct.unpack_from("<3d", payload, 203)
-    except struct.error:
-        return count, None
-    bounds = (
-        offset[0] + scale[0] * mins[0],
-        offset[1] + scale[1] * mins[1],
-        offset[0] + scale[0] * maxs[0],
-        offset[1] + scale[1] * maxs[1],
-    )
-    return count, bounds
+    modern = 0
+    if (major, minor) >= (1, 4) and header_size >= LAS_HEADER_BYTES:
+        modern = struct.unpack_from("<Q", payload, LAS_14_COUNT_OFFSET)[0]
+    return int(modern or legacy)
 
 
 async def _probe_tile(client: httpx.AsyncClient, tile: LidarTile, crs: str) -> TileProbe:
     point_count: int | None = None
     try:
-        response = await client.get(
+        async with client.stream(
+            "GET",
             tile.url,
             headers={"Range": f"bytes=0-{LAS_HEADER_BYTES - 1}", "User-Agent": BROWSER_UA},
-        )
-        if response.status_code in {200, 206}:
-            point_count, _bounds = _las_counts(response.content)
+        ) as response:
+            if response.status_code in {200, 206}:
+                # A server may ignore Range and reply 200 with the whole file;
+                # read only the header prefix and close the stream.
+                payload = bytearray()
+                async for chunk in response.aiter_bytes(LAS_HEADER_BYTES):
+                    payload.extend(chunk)
+                    if len(payload) >= LAS_HEADER_BYTES:
+                        break
+                point_count = _las_counts(bytes(payload[:LAS_HEADER_BYTES]))
     except httpx.HTTPError as exc:
         LOGGER.debug("header probe failed for %s: %s", tile.url, exc)
     area = _tile_area_m2(tile, crs)

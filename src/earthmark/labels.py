@@ -13,6 +13,7 @@ import math
 import operator
 import random
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast
 
 import geopandas as gpd
@@ -1120,7 +1121,7 @@ def freeze_label_subset(
         "role": expected_role,
         "features": len(frozen),
         "sha256": digest,
-        "frozen_at": _text(metadata.get("frozen_at")) or pd.Timestamp.utcnow().isoformat(),
+        "frozen_at": _text(metadata.get("frozen_at")) or datetime.now(UTC).isoformat(),
         **{key: value for key, value in metadata.items() if key != "sha256"},
     }
     return out_gpkg, payload

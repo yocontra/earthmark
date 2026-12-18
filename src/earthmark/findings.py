@@ -32,6 +32,7 @@ from scipy import ndimage
 
 from earthmark.config import ROOT, WebConfig, load_web_config
 from earthmark.geo import haversine_m
+from earthmark.terrain import STACK_BANDS
 from earthmark.types import Candidate, Finding, VerificationLevel
 
 if TYPE_CHECKING:
@@ -246,6 +247,35 @@ def _resolve_optional(stack_dir: Path, names: tuple[str, ...]) -> Path | None:
     return None
 
 
+def _manifest_stack_bands(stack_dir: Path, *, band_count: int) -> list[str] | None:
+    manifest = stack_dir / "manifest.json"
+    if not manifest.exists():
+        return None
+    try:
+        parsed = json.loads(manifest.read_text(encoding="utf-8"))
+    except OSError, json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    raw = parsed.get("stack_bands")
+    if (
+        isinstance(raw, list)
+        and len(raw) == band_count
+        and all(isinstance(name, str) for name in raw)
+    ):
+        return [str(name) for name in raw]
+    return None
+
+
+def _stack_band_indices(stack_dir: Path, *, band_count: int) -> dict[str, int]:
+    names = _manifest_stack_bands(stack_dir, band_count=band_count)
+    if names is not None:
+        return {name: index + 1 for index, name in enumerate(names)}
+    if band_count >= len(STACK_BANDS):
+        return {name: index + 1 for index, name in enumerate(STACK_BANDS)}
+    return {}
+
+
 def _probability_grid(stack_dir: Path, aoi: str) -> Path | None:
     found = _resolve_optional(
         stack_dir,
@@ -379,6 +409,7 @@ def _render_packet(stack: Path, candidate: Candidate, out_dir: Path) -> _Packet:
 
     with rasterio.open(stack) as ds:
         crs = ds.crs
+        band_count = ds.count
         dataset_bounds = ds.bounds
         center_x, center_y = _to_crs(crs, candidate.lon, candidate.lat)
         short_side = min(
@@ -390,13 +421,19 @@ def _render_packet(stack: Path, candidate: Candidate, out_dir: Path) -> _Packet:
         bounds_4326 = transform_bounds(crs, "EPSG:4326", *bounds)
 
     images: dict[str, str] = {}
+    bands = _stack_band_indices(stack_dir, band_count=band_count)
+    hillshade_band = bands.get("hillshade_315", bands.get("hillshade", 2))
+    lrm_band = bands.get("slrm_5m", bands.get("lrm_5m", bands.get("lrm", 1)))
+    slope_band = bands.get("slope", 3)
     hs315 = _resolve_optional(stack_dir, ("hillshade_315.tif",))
     hs45 = _resolve_optional(stack_dir, ("hillshade_45.tif",))
-    lrm = _resolve_optional(stack_dir, ("lrm_10m.tif",))
+    lrm = _resolve_optional(stack_dir, ("slrm_5m.tif", "lrm_5m.tif", "lrm_10m.tif"))
     slope = _resolve_optional(stack_dir, ("slope.tif",))
     dem = _resolve_optional(stack_dir, ("dem_1m.tif",))
 
-    hillshade = _read_band(hs315, bounds) if hs315 else _read_band(stack, bounds, band=2)
+    hillshade = (
+        _read_band(hs315, bounds) if hs315 else _read_band(stack, bounds, band=hillshade_band)
+    )
     if hillshade is not None:
         _save_jpeg(_gray_rgb(hillshade, 0.0, 255.0), out_dir / "lidar_1m_hs315.jpg")
         images["lidar_1m_hs315.jpg"] = "lidar_1m_hs315.jpg"
@@ -406,14 +443,14 @@ def _render_packet(stack: Path, candidate: Candidate, out_dir: Path) -> _Packet:
         _save_jpeg(_gray_rgb(hs45_arr, 0.0, 255.0), out_dir / "lidar_1m_hs45.jpg")
         images["lidar_1m_hs45.jpg"] = "lidar_1m_hs45.jpg"
 
-    lrm_arr = _read_band(lrm, bounds) if lrm else _read_band(stack, bounds, band=1)
+    lrm_arr = _read_band(lrm, bounds) if lrm else _read_band(stack, bounds, band=lrm_band)
     if lrm_arr is not None:
         _save_jpeg(
             _to_rgb(lrm_arr, "RdBu_r", -LRM_CLIP_M, LRM_CLIP_M), out_dir / "lidar_1m_lrm.jpg"
         )
         images["lidar_1m_lrm.jpg"] = "lidar_1m_lrm.jpg"
 
-    slope_arr = _read_band(slope, bounds) if slope else _read_band(stack, bounds, band=3)
+    slope_arr = _read_band(slope, bounds) if slope else _read_band(stack, bounds, band=slope_band)
     if slope_arr is not None:
         _save_jpeg(_to_rgb(slope_arr, "magma", 0.0, 45.0), out_dir / "lidar_1m_slope.jpg")
         images["lidar_1m_slope.jpg"] = "lidar_1m_slope.jpg"
@@ -769,14 +806,18 @@ def _write_registry_sync(findings: list[Finding], findings_dir: Path) -> Path:
         row = item.model_dump(mode="python")
         row["evidence_urls"] = ";".join(item.evidence_urls)
         rows.append(row)
-    frame = pd.DataFrame(rows)
+    columns = list(Finding.model_fields)
+    frame = pd.DataFrame(rows, columns=columns)
     gpkg = findings_dir / "findings.gpkg"
     if frame.empty:
-        frame = pd.DataFrame(columns=[*Finding.model_fields, "geometry"])
-        gdf = gpd.GeoDataFrame(frame, geometry="geometry", crs="EPSG:4326")
+        gdf = gpd.GeoDataFrame(
+            frame.copy(),
+            geometry=gpd.GeoSeries([], name="geometry", crs="EPSG:4326"),
+            crs="EPSG:4326",
+        )
     else:
         gdf = gpd.GeoDataFrame(
-            frame,
+            frame.copy(),
             geometry=gpd.points_from_xy(frame["lon"], frame["lat"]),
             crs="EPSG:4326",
         )

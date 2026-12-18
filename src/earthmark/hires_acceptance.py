@@ -6,10 +6,18 @@ Field review remains unchecked until a human signs ``review_hires/SIGNOFF.md``.
 
 from __future__ import annotations
 
+import csv
 import json
 from typing import TYPE_CHECKING, cast
 
-from earthmark.hires import FIELD_MIN_CONFIRMED, Acceptance, AcceptanceRow, HiresError, gate_rows
+from earthmark.hires import (
+    FIELD_MIN_CONFIRMED,
+    FIELD_MIN_VISITED,
+    Acceptance,
+    AcceptanceRow,
+    HiresError,
+    gate_rows,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -141,18 +149,30 @@ def build_acceptance(run_dir: Path, gate: GateConfig) -> Acceptance:
         "missing" if cross is None else f"passes={cross.get('passes')}",
         passed=_flag(cross),
     )
-    field = run_dir.parent.parent / "review_hires" / "field" / "field_results.csv"
-    field_rows = 0
+    field = run_dir.resolve().parents[2] / "review_hires" / "field" / "field_results.csv"
+    field_visited = 0
+    field_confirmed = 0
     if field.exists():
-        field_rows = max(0, sum(1 for _ in field.open(encoding="utf-8")) - 1)
+        with field.open(newline="", encoding="utf-8") as handle:
+            for row in csv.DictReader(handle):
+                status = str(row.get("status") or "").strip().lower()
+                visited = bool(str(row.get("visit_date") or "").strip() or status)
+                if visited:
+                    field_visited += 1
+                if status == "confirmed_archaeological":
+                    field_confirmed += 1
     add(
         "field",
         ">=50 candidates visited; >=10 newly confirmed; field bbox <=10 m; PPV CI",
         "manual field review",
         "review_hires/field/field_results.csv",
-        ">=10 confirmed",
-        f"{field_rows} rows",
-        passed=field_rows >= FIELD_MIN_CONFIRMED,
+        f">={FIELD_MIN_VISITED} visited, >={FIELD_MIN_CONFIRMED} confirmed",
+        f"{field_visited} visited, {field_confirmed} confirmed",
+        passed=(
+            field.exists()
+            and field_visited >= FIELD_MIN_VISITED
+            and field_confirmed >= FIELD_MIN_CONFIRMED
+        ),
     )
     statewide = _read(run_dir.parent / "statewide" / "summary.json")
     add(

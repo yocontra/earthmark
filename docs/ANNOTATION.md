@@ -129,9 +129,14 @@ the satellite remain registered without moving. Measurement products stay in
 `dem_0p25m` / `dem_0p5m`; the structure layer is display-only.
 
 When no public point cloud exists, the LiDAR tab serves a clean USGS 3DEP DEM
-hillshade and labels it as ``3DEP DEM terrain · 10 m (no lidar)``. Never
-upsample a regional DEM into a fake 1 m local-relief product: the resulting
-resampling grid looks like LiDAR but is not.
+hillshade from the registered relief file and labels it from its sidecar as
+``3DEP DEM terrain · <native_resolution_m> m (no lidar)`` (default 10 m when
+the sidecar omits the resolution). Registered rasters take their label from the
+sidecar: ``kind: "lidar"`` is labeled as registered LiDAR, ``kind: "dem_relief"``
+as the 3DEP DEM fallback, and missing or unknown metadata as registered
+terrain rather than LiDAR. Never upsample a regional DEM into a fake 1 m
+local-relief product: the resulting resampling grid looks like LiDAR but is
+not.
 
 ## 6. Reset behavior
 
@@ -149,16 +154,15 @@ removes the query string. It does not touch server-side label JSON.
 
 ## 7. Export
 
-`Download GeoJSON` calls `/api/export.geojson`. The same export routine writes
-both `data_hires/labels/human.geojson` and `data_hires/labels/human.gpkg` from
-the current `human_labels/*.json` files.
-
-**Do not use the export button while `data_hires/labels/human.gpkg` is the
-frozen reference.** The export replaces that file with only the crops present
-in `data_hires/human_labels/`, which would destroy the 100-feature reference
-set. Until the export destination is separated, treat
-`data_hires/human_labels/*.json` as the work product and do not run the export
-endpoint.
+`Download GeoJSON` calls `/api/export.geojson`. The export routine validates
+its destination with `assert_safe_export`, writes the current
+`data_hires/human_labels/*.json` polygons and lines to
+`data_hires/labels/reviewed_labels.gpkg`, and then streams the same rows as a
+GeoJSON FeatureCollection (`earthmark-labels.geojson`) in the response. It
+never writes `data_hires/labels/human.gpkg` or
+`data_hires/labels/human.geojson`; frozen reference files remain untouched.
+When there are no polygons or lines, the export removes any existing
+`reviewed_labels.gpkg` and the endpoint returns 404.
 
 ## 8. What to draw
 

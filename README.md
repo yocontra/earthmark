@@ -50,7 +50,7 @@ Source-specific detail is in
 
 ## What this is
 
-- A reproducible pipeline for public LiDAR: 3DEP 1 m DEM → hillshade, slope, 10 m local relief model → 3-band terrain stack → ranked candidates.
+- A reproducible pipeline for public LiDAR: 3DEP 1 m DEM → six-band terrain stack (DEM, 5 m smoothed local relief, sky-view factor, positive openness, slope, hillshade; four azimuth stacks) → ranked candidates.
 - A candidate detector, not a classifier of archaeological meaning. Every output is a place for a human to look.
 - An open evaluation harness with held-out folds, false-positive rates, and explicit failure cases.
 - Current work: a completed statewide negative-result campaign over 2,988 unique Arizona 1 m DEM tiles. Triage produced 8,159 rescored candidates; two audited negative batches reduced the field-gate output from 7,259 to 45. No candidate has been verified in the field.
@@ -155,7 +155,7 @@ Open `http://127.0.0.1:8765/`. The labeler lists the 7 verified crops and the
 9 existing-label crops. Only verified crops accept saves; existing-label crops
 are read-only. See [`docs/ANNOTATION.md`](docs/ANNOTATION.md) for the audit
 statuses, line and polygon proposals, autosave/draft handling, image cache
-busting, reset behavior, and the export warning.
+busting, reset behavior, and export behavior.
 
 Do not bootstrap weak labels, build patches/chips, train, or infer on frozen
 sample crops as part of the current workflow. The legacy pilot commands are

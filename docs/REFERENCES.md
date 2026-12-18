@@ -114,13 +114,13 @@ Every source in the README table is annotated here. Links were live at the time 
 
 ## Lidar visualization and terrain analysis
 
-**[Hesse 2010, Local Relief Models](https://doi.org/10.1002/arp.376)** describes the local relief model method used for the `lrm_10m` band. Subtracting a Gaussian-smoothed DEM highlights microtopography while suppressing regional slope. The pilot's ±3 m clip is a pragmatic choice, not a universal one.
+**[Hesse 2010, Local Relief Models](https://doi.org/10.1002/arp.376)** describes the local relief model method used for the local relief band. Subtracting a Gaussian-smoothed DEM highlights microtopography while suppressing regional slope. The ±3 m clip is a pragmatic choice, not a universal one.
 
-**[Zakšek et al. 2011, Sky-View Factor](https://doi.org/10.3390/rs3020398)** covers sky-view factor as a relief visualization. The method is often better than hillshade for faint features because it is less direction-dependent. Earthmark uses hillshade and LRM; SVF is an obvious next rendering.
+**[Zakšek et al. 2011, Sky-View Factor](https://doi.org/10.3390/rs3020398)** covers sky-view factor as a relief visualization. The method is often better than hillshade for faint features because it is less direction-dependent. Earthmark includes 5 m SVF in its terrain stack.
 
-**[Doneus 2013, Openness](https://doi.org/10.3390/rs5126427)** covers openness as a relief visualization. Like SVF, it reduces the directional bias of hillshade. The pilot's two hillshade azimuths are a partial mitigation, not a substitute.
+**[Doneus 2013, Openness](https://doi.org/10.3390/rs5126427)** covers openness as a relief visualization. Like SVF, it reduces the directional bias of hillshade. Earthmark writes positive openness and four hillshade azimuths (45°, 135°, 225°, 315°); multiple azimuths are a partial mitigation, not a substitute.
 
-**[RVT](https://iaps.zrc-sazu.si/en/rvt)** is the Relief Visualization Toolbox. The toolbox packages LRM, SVF, openness, and other renderings. It is the practical reference for adding more visualizations without reimplementing them.
+**[RVT](https://iaps.zrc-sazu.si/en/rvt)** is the Relief Visualization Toolbox. The toolbox packages LRM, SVF, openness, and other renderings and is the practical reference for Earthmark's relief derivatives.
 
 **[PDAL](https://pdal.io/)** handles point-cloud processing. The code has a PDAL path for building 0.5 m DEMs from classified LAZ. The path was not used in the pilot, so no 0.5 m claim is made.
 

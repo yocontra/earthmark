@@ -419,7 +419,6 @@ def _ab_against_current_sync(
         return out
     with Image.open(current_path) as im:
         current = np.asarray(im.convert("RGB"))
-    json.loads(meta_path.read_text(encoding="utf-8"))
     cw, ch = current.shape[1], current.shape[0]
     out["current_pixels"] = int(cw * ch)
     out["current_gsd_m"] = round(crop.width_m / cw, 4)

@@ -45,12 +45,12 @@
           <tr>
             <th scope="row" class="col-stage">02</th>
             <td>Terrain stack</td>
-            <td>Local relief model (10 m Gaussian difference, clipped to ±3 m), hillshade at 315° and 45°, and slope in degrees. The model stack is <code>[LRM, hillshade, slope]</code> normalized per AOI; nodata is −9999.</td>
+            <td>Six-band stack: DEM, 5 m smoothed local relief (clipped to ±3 m), 5 m sky-view factor, 5 m positive openness, slope, and hillshade at 45°/135°/225°/315°. Per-AOI stacks are written for each azimuth; <code>stack.tif</code> aliases the 315° stack, normalized to [0, 1] with nodata −9999.</td>
           </tr>
           <tr>
             <th scope="row" class="col-stage">03</th>
             <td>Patch classifier</td>
-            <td>112 × 112 px crops at 1 m, three channels. Ten random positive crops per annotated feature and 25 local negatives from a 50–300 m ring. ImageNet-pretrained ResNet-18, BCE loss, 10 epochs.</td>
+            <td>112 × 112 px crops at 1 m, six channels from the normalized stack. Ten random positive crops per annotated feature and 25 local negatives from a 50–300 m ring. ImageNet-pretrained ResNet-18, BCE loss, 10 epochs.</td>
           </tr>
           <tr>
             <th scope="row" class="col-stage">04</th>
@@ -60,7 +60,7 @@
           <tr>
             <th scope="row" class="col-stage">05</th>
             <td>Fusion and ranking</td>
-            <td>Final score is <code>0.6 × patch + 0.4 × U-Net</code>; both must clear low thresholds. Connected components of at least two cells on the 5 m probability grid become candidates. Rank I is the top 10% by score, II the next 30%, III the rest.</td>
+            <td>Final score is <code>0.7 × patch + 0.3 × U-Net</code>; both must clear low thresholds. Connected components of at least two cells on the 5 m probability grid become candidates. Rank I is the top 10% by score, II the next 30%, III the rest.</td>
           </tr>
           <tr>
             <th scope="row" class="col-stage">06</th>
@@ -160,7 +160,7 @@
       <caption class="sr-only">Model card summary</caption>
       <tbody>
         <tr><th scope="row">Task</th><td>Binary candidate detection on 1 m terrain derivatives</td></tr>
-        <tr><th scope="row">Input</th><td>LRM (10 m), hillshade 315°, slope; 112 px patches and 512 m context chips</td></tr>
+        <tr><th scope="row">Input</th><td>Six-band 1 m stack (DEM, SLRM 5 m, SVF 5 m, positive openness 5 m, slope, hillshade 315°); 112 px patches and 512 m context chips</td></tr>
         <tr><th scope="row">Data</th><td>USGS 3DEP 1 m DEM; 0.5 m QL1 lidar where available</td></tr>
         <tr><th scope="row">Labels</th><td>Manual structure points where available; weak site centers otherwise</td></tr>
         <tr><th scope="row">Intended use</th><td>Ranking candidates for human desk review; never autonomous identification</td></tr>

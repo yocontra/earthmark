@@ -1,10 +1,11 @@
 """AOI inference: probability grid, ranked candidates, overlays, benchmark.
 
-``infer_aoi`` reads ``data/derived/{aoi}/stack.tif`` (3 bands, 1 m, normalised to
-``[0, 1]``), slides the patch classifier at 5 m stride, re-scores candidates with
-the context U-Net, merges with ``0.7 * patch + 0.3 * unet``, NMS at 20 m, and
-writes a candidate GeoPackage/GeoJSON, a 5 m probability GeoTIFF, and a PNG
-overlay. All heavy work runs in a worker thread behind an async entry point.
+``infer_aoi`` reads ``data/derived/{aoi}/stack.tif`` (six bands: DEM, SLRM 5 m,
+SVF 5 m, positive openness 5 m, slope, hillshade 315; normalised to ``[0, 1]``),
+slides the patch classifier at 5 m stride, re-scores candidates with the context
+U-Net, merges with ``0.7 * patch + 0.3 * unet``, NMS at 20 m, and writes a
+candidate GeoPackage/GeoJSON, a 5 m probability GeoTIFF, and a PNG overlay. All
+heavy work runs in a worker thread behind an async entry point.
 """
 
 from __future__ import annotations
@@ -52,10 +53,11 @@ from earthmark.model import (
     UNET_SIZE,
     ContextUNet,
     PatchClassifier,
+    checkpoint_channels,
+    checkpoint_config,
     combine_scores,
     extract_chip,
-    load_patch,
-    load_unet,
+    load_checkpoint_models,
     peak_probability,
     predict_patch_grid,
     predict_unet,
@@ -81,7 +83,6 @@ NODATA_TOLERANCE: Final = 1e-6
 SENTINEL_TOLERANCE: Final = 0.5
 STATEWIDE_HOURS_BUDGET: Final = 72.0
 OVERLAY_ALPHA: Final = 0.5
-CONV_DIMS: Final = 4
 
 CANDIDATE_COLUMNS: Final = (
     "candidate_id",
@@ -112,34 +113,13 @@ CANDIDATE_COLUMNS: Final = (
 
 
 def _checkpoint_config(path: Path) -> dict[str, object]:
-    try:
-        payload = torch.load(path, map_location="cpu", weights_only=False)
-    except OSError, RuntimeError:
-        return {}
-    if isinstance(payload, dict):
-        config = payload.get("config")
-        if isinstance(config, dict):
-            return {str(key): value for key, value in config.items()}
-    return {}
+    """Backward-compatible wrapper around :func:`earthmark.model.checkpoint_config`."""
+    return checkpoint_config(path)
 
 
 def _checkpoint_channels(path: Path, *, fallback: int) -> int:
-    """Infer the input-channel count from a checkpoint's first convolution."""
-    try:
-        state = torch.load(path, map_location="cpu", weights_only=True)
-    except OSError, RuntimeError:
-        return fallback
-    if not isinstance(state, dict):
-        return fallback
-    for value in state.values():
-        if isinstance(value, dict):
-            for tensor in value.values():
-                if isinstance(tensor, torch.Tensor) and tensor.ndim == CONV_DIMS:
-                    return int(tensor.shape[1])
-    for tensor in state.values():
-        if isinstance(tensor, torch.Tensor) and tensor.ndim == CONV_DIMS:
-            return int(tensor.shape[1])
-    return fallback
+    """Backward-compatible wrapper around :func:`earthmark.model.checkpoint_channels`."""
+    return checkpoint_channels(path, fallback=fallback)
 
 
 def read_stack(path: Path) -> tuple[np.ndarray, Affine, str, float]:
@@ -493,7 +473,8 @@ def _render_overlay(
     stride: int = 5,
     size: int = PATCH_SIZE,
 ) -> Path:
-    hillshade = np.clip(stack[1], 0.0, 1.0)
+    hillshade_index = 5 if stack.shape[0] >= 6 else 1
+    hillshade = np.clip(stack[hillshade_index], 0.0, 1.0)
     rows, cols = hillshade.shape
     heat = np.clip(grid, 0.0, 1.0)
     heat_full = _resample_heatmap(heat, rows, cols, size=size, stride=stride)
@@ -561,37 +542,18 @@ def _infer_sync(
         msg = f"stack has <{MIN_VALID_FRACTION:.0%} valid data: {stack_path}"
         raise ValueError(msg)
     device_obj = resolve_device(device)
-    patch_channels = _checkpoint_channels(patch_ckpt, fallback=stack.shape[0])
-    unet_channels = _checkpoint_channels(unet_ckpt, fallback=stack.shape[0])
-    patch_config = _checkpoint_config(patch_ckpt).get("patch", {})
-    unet_config = _checkpoint_config(unet_ckpt).get("unet", {})
-    patch_encoder = (
-        str(patch_config.get("encoder", "resnet18"))
-        if isinstance(patch_config, dict)
-        else "resnet18"
-    )
-    unet_encoder = (
-        str(unet_config.get("encoder", "efficientnet-b0"))
-        if isinstance(unet_config, dict)
-        else "efficientnet-b0"
-    )
-    patch = load_patch(
+    full_stack = stack
+    patch, unet = load_checkpoint_models(
         patch_ckpt,
-        device_obj,
-        encoder=patch_encoder,
-        in_channels=patch_channels,
-    )
-    unet = load_unet(
         unet_ckpt,
         device_obj,
-        encoder=unet_encoder,
-        in_channels=unet_channels,
+        fallback_channels=stack.shape[0],
     )
-    stack = stack[: max(patch_channels, unet_channels)]
+    model_stack = stack[: max(patch.in_channels, unet.in_channels)]
     model_run_id = f"{patch_ckpt.parent.name}+{unet_ckpt.parent.name}"
     grid, candidates = predict_patch_grid(
         patch,
-        stack,
+        model_stack,
         stride=stride,
         threshold=threshold,
         device=device_obj,
@@ -603,7 +565,7 @@ def _infer_sync(
     )
     scored = score_candidates_with_unet(
         candidates,
-        stack,
+        model_stack,
         unet=unet,
         transform=transform,
         crs=crs,
@@ -623,7 +585,7 @@ def _infer_sync(
     )
     overlay_path = out.with_name(out.stem + "_overlay.png")
     _render_overlay(
-        stack,
+        full_stack,
         grid,
         finalists,
         overlay_path,
@@ -716,7 +678,7 @@ def _benchmark_sync(
     col0 = max(0, (width - crop_w) // 2)
     crop = stack[:, row0 : row0 + crop_h, col0 : col0 + crop_w]
     device_obj = resolve_device(device)
-    model = PatchClassifier(pretrained=False).to(device_obj)
+    model = PatchClassifier(pretrained=False, in_channels=crop.shape[0]).to(device_obj)
     predict_patch_grid(model, crop, stride=stride_coarse, threshold=1.0, device=device_obj)
     started = time.perf_counter()
     grid, _ = predict_patch_grid(
@@ -827,34 +789,28 @@ def predict_unet_aoi(
         cols.append(max(0, width - native))
     for row in rows:
         for col in cols:
-            patch = stacks[0][:, row : row + native, col : col + native]
-            # Input must be the network size; 1 m windows are upsampled.
-            resized = _resize_stack_window(patch, window_px)
-            tensor = torch.from_numpy(np.ascontiguousarray(resized)).unsqueeze(0).to(device_obj)
-            probability = torch.sigmoid(unet(tensor))[0, 0].cpu().numpy().copy()
-            if flip:
-                flipped = (
-                    torch.from_numpy(np.ascontiguousarray(resized[:, :, ::-1]))
-                    .unsqueeze(0)
-                    .to(device_obj)
-                )
+            window_sum = np.zeros((native, native), dtype=np.float32)
+            for stack in stacks:
+                patch = stack[:, row : row + native, col : col + native]
+                # Input must be the network size; 1 m windows are upsampled.
+                resized = _resize_stack_window(patch, window_px)
+                tensor = torch.from_numpy(np.ascontiguousarray(resized)).unsqueeze(0).to(device_obj)
                 probability = (
-                    probability + torch.sigmoid(unet(flipped))[0, 0].cpu().numpy()[:, ::-1]
-                ) / 2.0
-            if probability.shape != (native, native):
-                probability = _resize_probability(probability, native, native)
-            for extra in stacks[1:]:
-                other = extra[:, row : row + native, col : col + native]
-                other_resized = _resize_stack_window(other, window_px)
-                other_tensor = (
-                    torch.from_numpy(np.ascontiguousarray(other_resized))
-                    .unsqueeze(0)
-                    .to(device_obj)
+                    torch.sigmoid(unet(tensor))[0, 0].cpu().numpy().astype(np.float32, copy=False)
                 )
-                probability += torch.sigmoid(other_tensor)[0, 0].cpu().numpy()
-            probability /= float(len(stacks))
-            if probability.shape != (native, native):
-                probability = _resize_probability(probability, native, native)
+                if flip:
+                    flipped = (
+                        torch.from_numpy(np.ascontiguousarray(resized[:, :, ::-1]))
+                        .unsqueeze(0)
+                        .to(device_obj)
+                    )
+                    probability = (
+                        probability + torch.sigmoid(unet(flipped))[0, 0].cpu().numpy()[:, ::-1]
+                    ) / 2.0
+                if probability.shape != (native, native):
+                    probability = _resize_probability(probability, native, native)
+                window_sum += probability
+            probability = window_sum / float(len(stacks))
             accumulator[row : row + native, col : col + native] += probability
             counts[row : row + native, col : col + native] += 1.0
     covered = counts > 0

@@ -29,7 +29,8 @@ repository-relative; run commands from the repository root.
 | `frontier_holdout.yaml` | Holdout A site lists; documentation record, not read by current code |
 
 Gate definitions live in `src/earthmark/frontier/evaluate.py::gate_table`;
-`frontier_omni.yaml` supplies the configurable thresholds. See
+`frontier_omni.yaml` supplies the configurable thresholds `chactun_ap`,
+`az_min_area_m2`, `az_recall`, and `az_fp_per_km2` read by those gates. See
 [`docs/frontier/README.md`](../docs/frontier/README.md).
 
 ## Evaluation and release

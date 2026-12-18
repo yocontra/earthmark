@@ -210,7 +210,8 @@ def pretrain_sync(
     center = torch.zeros(HEAD_OUT, device=device_obj)
     images = [_read_stack(path) for path in stacks]
     loss_value = math.nan
-    batches = max(1, tiles // max(1, ssl_cfg.tiles or 8))
+    # ``tiles`` is the total number of sampled crops for the run.
+    batches = max(1, tiles // max(1, epochs))
     for epoch in range(epochs):
         student.train()
         running = 0.0
@@ -267,6 +268,7 @@ def pretrain_sync(
                 "in_channels": in_channels,
                 "sample_features_excluded": list(SAMPLE_FEATURES),
                 "resolution_m": HIRES_RESOLUTION_M,
+                "enabled": ssl_cfg.enabled,
             },
             indent=2,
             sort_keys=True,
