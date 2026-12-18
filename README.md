@@ -32,7 +32,7 @@ uv sync --extra vlm        # optional: mlx-vlm + mlx-tune for Stage 3 local VLM 
 
 ## CLI quickstart
 
-The package entry point is `earthmark = "earthmark.cli:app"` in `pyproject.toml`. `src/earthmark/cli.py` is being implemented in parallel by `em-w7-cli`; the command surface and flags below are the agreed contract:
+The package entry point is `earthmark = "earthmark.cli:app"` in `pyproject.toml` (`src/earthmark/cli.py`). Command surface:
 
 ```bash
 earthmark info
@@ -43,8 +43,8 @@ earthmark pretrain-ssl --data-dir <dir> --out <dir>
 earthmark pretrain-ssl --synthetic-tiles 16 --out <dir>
 earthmark train --manifest <path> --out <dir>
 earthmark train --synthetic --out <dir>
-earthmark export-vlm-sft --manifest <path> --out <path.jsonl>
-earthmark export-vlm-sft --synthetic --out <path.jsonl>
+earthmark export-vlm-sft --manifest <path> --out <dir>
+earthmark export-vlm-sft --synthetic --out <dir>
 earthmark eval --pred <path> --ref <path> --out <path>
 ```
 

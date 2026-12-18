@@ -54,7 +54,7 @@ Shared primitives live in `src/earthmark/config.py` (Pydantic `FrozenModel` conf
 
 ### Device and DINO-CV (`models/device.py`, `models/dino_cv.py`)
 
-`resolve_device` selects CUDA, then MPS, then CPU. `TerrainEncoder` adapts the first `Conv2d` stem to `TERRAIN_CHANNELS = 8` and keeps all backbone parameters trainable (`requires_grad = True`), so early layers are never frozen. `make_terrain_cross_views` masks complementary bands, flips, and adds amplitude-scaled noise (`NOISE_STD = 0.02`) to produce two augmented views. `DinoCVModel` runs a student/teacher DINO distillation with EMA `update_teacher`, centered teacher targets, and `DinoCVTrainer.train_epoch` symmetrically distills view A/B embeddings. Wave 2 aligns the band constants in `models/dino_cv.py` to `METRIC_BAND_NAMES` (zeroing complementary bands while keeping `lrm_6m` and `support_log` shared across both views).
+`resolve_device` selects CUDA, then MPS, then CPU. `TerrainEncoder` adapts the first `Conv2d` stem to `TERRAIN_CHANNELS = 8` and keeps all backbone parameters trainable (`requires_grad = True`), so early layers are never frozen. `make_terrain_cross_views` masks complementary bands, flips, and adds amplitude-scaled noise (`NOISE_STD = 0.02`) to produce two augmented views. `DinoCVModel` runs a student/teacher DINO distillation with EMA `update_teacher`, centered teacher targets, and `DinoCVTrainer.train_epoch` symmetrically distills view A/B embeddings. The band constants in `models/dino_cv.py` align with `METRIC_BAND_NAMES`: view A zeroes `(lrm_15m, neg_openness, slope_deg)` and view B zeroes `(lrm_2m, pos_openness, svf)`, while `lrm_6m` and `support_log` stay shared across both views.
 
 ### Dual-stream GeoFM proposer (`models/proposer.py`)
 

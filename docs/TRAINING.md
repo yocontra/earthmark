@@ -26,11 +26,11 @@ All sites are `sensitivity: public`. `assert_site_disjoint(train, val, test)` in
 Pretraining uses PyTorch on MPS (`resolve_device` picks CUDA → MPS → CPU):
 
 1. Build 0.5 m terrain tiles and fixed-metric 8-band stacks with `derive_fixed_metric_stack` (`METRIC_BAND_NAMES`: `lrm_2m`, `lrm_6m`, `lrm_15m`, `pos_openness`, `neg_openness`, `svf`, `slope_deg`, `support_log`). For synthetic smoke runs use `generate_synthetic_hill_dem` / `inject_planted_features`.
-2. Pretrain `DinoCVModel` with `DinoCVTrainer.train_epoch`. `make_terrain_cross_views` masks complementary bands and adds amplitude-scaled noise; Wave 2 aligns `models/dino_cv.py` band constants to `METRIC_BAND_NAMES` while keeping `lrm_6m` and `support_log` shared across both views. `save_encoder` writes student weights.
+2. Pretrain `DinoCVModel` with `DinoCVTrainer.train_epoch`. `make_terrain_cross_views` masks complementary bands aligned to `METRIC_BAND_NAMES` (view A zeroes `(lrm_15m, neg_openness, slope_deg)`, view B zeroes `(lrm_2m, pos_openness, svf)`, keeping `lrm_6m` and `support_log` shared) and adds amplitude-scaled noise. `save_encoder` writes student weights.
 3. Train `DualStreamProposer` with `train_proposer` over `SiteTileSample` items. Keep `aerial_dropout=0.30` so the terrain stream remains useful when NAIP is unavailable, and unfreeze the full `TerrainEncoder` backbone (early layers are never frozen).
 4. Counter shortcut learning with `TopographyMatchedSampler` (bins on `mean_slope_deg`, `mean_elevation_m`, `curvature_std`) and `HardNegativeBank` (mined negatives plus `draw_wide_area` false positives). `train_proposer` restores the best-val state and writes checkpoints to `runs_v2/`.
 
-CLI contract (implemented in `src/earthmark/cli.py` by `em-w7-cli`):
+CLI (`src/earthmark/cli.py`):
 
 ```bash
 earthmark pretrain-ssl --data-dir data_v2/<run>/tiles --out runs_v2/<run>/ssl
@@ -50,8 +50,8 @@ earthmark train --synthetic --out runs_v2/<run>/model
 CLI contract:
 
 ```bash
-earthmark export-vlm-sft --manifest runs_v2/<run>/plate_manifest.json --out runs_v2/<run>/critic_sft.jsonl
-earthmark export-vlm-sft --synthetic --out runs_v2/<run>/critic_sft.jsonl
+earthmark export-vlm-sft --manifest runs_v2/<run>/plate_manifest.json --out runs_v2/<run>/critic_sft
+earthmark export-vlm-sft --synthetic --out runs_v2/<run>/critic_sft
 ```
 
 ## Calibration gate before field or human review
