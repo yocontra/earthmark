@@ -1,0 +1,533 @@
+"""Site-disjoint training utilities, topography matching, and hard-negative bank."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, cast
+
+import numpy as np
+import torch
+from torch import Tensor
+
+from earthmark.models.device import resolve_device
+from earthmark.models.proposer import DualStreamProposer, proposer_loss
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator, Sequence
+
+BIN_KEY = tuple[int, int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class SiteTileSample:
+    """One terrain tile with masks, topography summary, and optional aerial bands."""
+
+    sample_id: str
+    site_id: str
+    terrain: np.ndarray | Tensor
+    fg_mask: np.ndarray | Tensor
+    class_mask: np.ndarray | Tensor
+    mean_slope_deg: float
+    mean_elevation_m: float
+    curvature_std: float
+    is_positive: bool
+    aerial: np.ndarray | Tensor | None = None
+
+
+def assert_site_disjoint(
+    train: Iterable[SiteTileSample],
+    val: Iterable[SiteTileSample],
+    test: Iterable[SiteTileSample] | None = None,
+) -> None:
+    """Fail closed when any site_id appears in more than one split."""
+    splits: list[tuple[str, set[str]]] = [
+        ("train", {sample.site_id for sample in train}),
+        ("val", {sample.site_id for sample in val}),
+    ]
+    if test is not None:
+        splits.append(("test", {sample.site_id for sample in test}))
+    for first_index in range(len(splits)):
+        for second_index in range(first_index + 1, len(splits)):
+            first_name, first_sites = splits[first_index]
+            second_name, second_sites = splits[second_index]
+            overlap = sorted(first_sites & second_sites)
+            if overlap:
+                msg = (
+                    f"site_id leakage between {first_name} and {second_name}: {', '.join(overlap)}"
+                )
+                raise ValueError(msg)
+
+
+def _bin_edges(values: np.ndarray, n_bins: int) -> np.ndarray:
+    quantiles = np.linspace(0.0, 1.0, n_bins + 1)
+    edges = np.quantile(values, quantiles)
+    return np.unique(edges[1:-1])
+
+
+def _bin_index(value: float, edges: np.ndarray) -> int:
+    if edges.size == 0:
+        return 0
+    return int(np.searchsorted(edges, value, side="right"))
+
+
+class TopographyMatchedSampler:
+    """Bin negatives by (slope, elevation, curvature) and match them to positive landforms."""
+
+    def __init__(
+        self,
+        samples: Iterable[SiteTileSample] | None = None,
+        negatives: Iterable[SiteTileSample] | None = None,
+        *,
+        n_bins: int = 4,
+        seed: int = 0,
+    ) -> None:
+        if n_bins < 1:
+            msg = f"n_bins must be at least 1, got {n_bins}"
+            raise ValueError(msg)
+        if samples is None and negatives is None:
+            msg = "at least one of samples or negatives must be provided"
+            raise ValueError(msg)
+        self.n_bins = n_bins
+        self._rng = np.random.default_rng(seed)
+        positives: list[SiteTileSample]
+        negative_list: list[SiteTileSample]
+        if negatives is None:
+            assert samples is not None
+            all_samples = list(samples)
+            positives = [sample for sample in all_samples if sample.is_positive]
+            negative_list = [sample for sample in all_samples if not sample.is_positive]
+        elif samples is None:
+            positives = []
+            negative_list = list(negatives)
+        else:
+            positives = list(samples)
+            negative_list = list(negatives)
+        for negative in negative_list:
+            if negative.is_positive:
+                msg = f"positive sample {negative.sample_id!r} passed as a negative"
+                raise ValueError(msg)
+        combined = [*positives, *negative_list]
+        if not combined:
+            msg = "cannot build topography bins from an empty sample set"
+            raise ValueError(msg)
+        feature_matrix = np.array(
+            [
+                [sample.mean_slope_deg, sample.mean_elevation_m, sample.curvature_std]
+                for sample in combined
+            ],
+            dtype=np.float64,
+        )
+        self._edges: tuple[np.ndarray, np.ndarray, np.ndarray] = (
+            _bin_edges(feature_matrix[:, 0], n_bins),
+            _bin_edges(feature_matrix[:, 1], n_bins),
+            _bin_edges(feature_matrix[:, 2], n_bins),
+        )
+        self.positives: tuple[SiteTileSample, ...] = tuple(positives)
+        self.negatives: tuple[SiteTileSample, ...] = tuple(negative_list)
+        self._negative_bins: dict[BIN_KEY, list[SiteTileSample]] = {}
+        for negative in negative_list:
+            key = self.bin_of(negative)
+            self._negative_bins.setdefault(key, []).append(negative)
+
+    def bin_of(self, sample: SiteTileSample) -> BIN_KEY:
+        """Return the (slope, elevation, curvature) bin for a sample."""
+        return (
+            _bin_index(sample.mean_slope_deg, self._edges[0]),
+            _bin_index(sample.mean_elevation_m, self._edges[1]),
+            _bin_index(sample.curvature_std, self._edges[2]),
+        )
+
+    def topography_bin(self, sample: SiteTileSample) -> BIN_KEY:
+        """Alias for bin_of."""
+        return self.bin_of(sample)
+
+    @property
+    def bin_counts(self) -> dict[BIN_KEY, int]:
+        """Counts of negatives in each occupied topography bin."""
+        return {key: len(values) for key, values in self._negative_bins.items()}
+
+    def nearest_bin(self, target: BIN_KEY) -> BIN_KEY | None:
+        """Return the occupied negative bin with minimum Manhattan distance."""
+        if not self._negative_bins:
+            return None
+        return min(
+            self._negative_bins,
+            key=lambda key: (
+                sum(abs(a - b) for a, b in zip(key, target, strict=True)),
+                key,
+            ),
+        )
+
+    def draw_matched(
+        self,
+        positive: SiteTileSample,
+        *,
+        rng: np.random.Generator | None = None,
+    ) -> SiteTileSample | None:
+        """Draw one negative from the matching bin, falling back to nearest Manhattan bin."""
+        if not self._negative_bins:
+            return None
+        generator = self._rng if rng is None else rng
+        target = self.bin_of(positive)
+        candidates = self._negative_bins.get(target)
+        if candidates is None or len(candidates) == 0:
+            nearest = self.nearest_bin(target)
+            if nearest is None:
+                return None
+            candidates = self._negative_bins[nearest]
+        index = int(generator.integers(0, len(candidates)))
+        return candidates[index]
+
+    def draw_negatives(
+        self,
+        count: int,
+        *,
+        rng: np.random.Generator | None = None,
+    ) -> list[SiteTileSample]:
+        """Draw negatives matched to positive landform bins (cycling over positives)."""
+        if count <= 0:
+            return []
+        if not self._negative_bins:
+            return []
+        generator = self._rng if rng is None else rng
+        if not self.positives:
+            indices = generator.integers(0, len(self.negatives), size=count)
+            return [self.negatives[int(index)] for index in indices]
+        drawn: list[SiteTileSample] = []
+        for offset in range(count):
+            positive = self.positives[offset % len(self.positives)]
+            candidate = self.draw_matched(positive, rng=generator)
+            if candidate is not None:
+                drawn.append(candidate)
+        return drawn
+
+
+def _fg_area_px(sample: SiteTileSample) -> int:
+    mask = sample.fg_mask
+    if isinstance(mask, Tensor):
+        return int((mask > 0.5).sum().item())
+    array = np.asarray(mask)
+    return int((array > 0.5).sum())
+
+
+class HardNegativeBank:
+    """Store mined negative tiles, rejecting positives and drawing wide-area false positives."""
+
+    def __init__(
+        self,
+        samples: Iterable[SiteTileSample] | None = None,
+        *,
+        seed: int = 0,
+        min_wide_area_px: int = 64,
+    ) -> None:
+        if min_wide_area_px < 0:
+            msg = f"min_wide_area_px must be non-negative, got {min_wide_area_px}"
+            raise ValueError(msg)
+        self.min_wide_area_px = min_wide_area_px
+        self._samples: list[SiteTileSample] = []
+        self._rng = np.random.default_rng(seed)
+        if samples is not None:
+            self.extend(samples)
+
+    def __len__(self) -> int:
+        """Number of stored negatives."""
+        return len(self._samples)
+
+    def __iter__(self) -> Iterator[SiteTileSample]:
+        """Iterate over stored negatives."""
+        return iter(self._samples)
+
+    @property
+    def samples(self) -> tuple[SiteTileSample, ...]:
+        """Stored negatives as an immutable tuple."""
+        return tuple(self._samples)
+
+    def add(self, sample: SiteTileSample) -> None:
+        """Add one negative sample, rejecting positive samples."""
+        if sample.is_positive:
+            msg = f"hard negative bank rejects positive sample {sample.sample_id!r}"
+            raise ValueError(msg)
+        self._samples.append(sample)
+
+    def extend(self, samples: Iterable[SiteTileSample]) -> None:
+        """Add negatives atomically, rejecting any positive sample."""
+        items = list(samples)
+        for sample in items:
+            if sample.is_positive:
+                msg = f"hard negative bank rejects positive sample {sample.sample_id!r}"
+                raise ValueError(msg)
+        self._samples.extend(items)
+
+    def _wide_pool(self, min_area_px: int) -> list[SiteTileSample]:
+        return [sample for sample in self._samples if _fg_area_px(sample) >= min_area_px]
+
+    def draw(
+        self,
+        count: int,
+        *,
+        rng: np.random.Generator | None = None,
+        wide_area: bool = False,
+        min_area_px: int | None = None,
+    ) -> list[SiteTileSample]:
+        """Draw negatives with replacement, optionally restricted to wide false-positive masks."""
+        if count <= 0:
+            return []
+        if wide_area:
+            threshold = self.min_wide_area_px if min_area_px is None else min_area_px
+            pool = self._wide_pool(threshold)
+        else:
+            pool = self._samples
+        if not pool:
+            return []
+        generator = self._rng if rng is None else rng
+        indices = generator.integers(0, len(pool), size=count)
+        return [pool[int(index)] for index in indices]
+
+    def draw_wide_area(
+        self,
+        count: int,
+        *,
+        min_area_px: int | None = None,
+        rng: np.random.Generator | None = None,
+    ) -> list[SiteTileSample]:
+        """Draw wide-area false-positive negatives from the bank."""
+        return self.draw(count, rng=rng, wide_area=True, min_area_px=min_area_px)
+
+
+def _to_tensor(value: object, *, dtype: torch.dtype) -> Tensor:
+    if isinstance(value, Tensor):
+        return value.detach().to(dtype=dtype)
+    array = np.asarray(cast("np.ndarray | list[object]", value), dtype=np.float32)
+    return torch.as_tensor(array, dtype=dtype)
+
+
+def _as_mask_channel(mask: Tensor) -> Tensor:
+    if mask.ndim == 2:
+        return mask.unsqueeze(0)
+    if mask.ndim == 3 and mask.shape[0] == 1:
+        return mask
+    msg = f"fg_mask must be (H, W) or (1, H, W), got shape {tuple(mask.shape)}"
+    raise ValueError(msg)
+
+
+def _as_class_mask(mask: Tensor) -> Tensor:
+    if mask.ndim == 2:
+        return mask
+    if mask.ndim == 3 and mask.shape[0] == 1:
+        return mask[0]
+    msg = f"class_mask must be (H, W) or (1, H, W), got shape {tuple(mask.shape)}"
+    raise ValueError(msg)
+
+
+def _collate_samples(
+    samples: Sequence[SiteTileSample],
+    device: torch.device,
+) -> tuple[Tensor, Tensor, Tensor, Tensor | None]:
+    terrain = torch.stack(
+        [_to_tensor(sample.terrain, dtype=torch.float32) for sample in samples]
+    ).to(device=device)
+    fg_mask = torch.stack(
+        [_as_mask_channel(_to_tensor(sample.fg_mask, dtype=torch.float32)) for sample in samples]
+    ).to(device=device)
+    class_mask = torch.stack(
+        [_as_class_mask(_to_tensor(sample.class_mask, dtype=torch.long)) for sample in samples]
+    ).to(device=device)
+    aerial_present = [sample.aerial for sample in samples if sample.aerial is not None]
+    aerial: Tensor | None = None
+    if aerial_present:
+        first_aerial = _to_tensor(aerial_present[0], dtype=torch.float32)
+        aerial_channels = int(first_aerial.shape[0])
+        aerial_items: list[Tensor] = []
+        for sample in samples:
+            height = int(terrain.shape[-2])
+            width = int(terrain.shape[-1])
+            if sample.aerial is None:
+                aerial_items.append(torch.zeros(aerial_channels, height, width))
+            else:
+                aerial_items.append(_to_tensor(sample.aerial, dtype=torch.float32))
+        aerial = torch.stack(aerial_items).to(device=device)
+    return terrain, fg_mask, class_mask, aerial
+
+
+def _evaluate_loss(
+    model: DualStreamProposer,
+    samples: Sequence[SiteTileSample],
+    device: torch.device,
+    *,
+    batch_size: int,
+) -> float:
+    model.eval()
+    total = 0.0
+    seen = 0
+    with torch.no_grad():
+        for start in range(0, len(samples), batch_size):
+            batch = samples[start : start + batch_size]
+            terrain, fg_mask, class_mask, aerial = _collate_samples(batch, device)
+            output = model(terrain, aerial)
+            loss = proposer_loss(
+                output.fg_logits,
+                output.class_logits,
+                fg_mask,
+                class_mask,
+            )
+            total += float(loss.item()) * len(batch)
+            seen += len(batch)
+    return total / seen if seen else math.inf
+
+
+def _validate_train_args(
+    train_samples: Sequence[SiteTileSample],
+    *,
+    epochs: int,
+    batch_size: int,
+    lr: float,
+    grad_accum_steps: int,
+    max_steps: int | None,
+) -> None:
+    if not train_samples:
+        msg = "train_samples must not be empty"
+        raise ValueError(msg)
+    if epochs <= 0:
+        msg = f"epochs must be positive, got {epochs}"
+        raise ValueError(msg)
+    if batch_size <= 0:
+        msg = f"batch_size must be positive, got {batch_size}"
+        raise ValueError(msg)
+    if grad_accum_steps <= 0:
+        msg = f"grad_accum_steps must be positive, got {grad_accum_steps}"
+        raise ValueError(msg)
+    if lr <= 0.0:
+        msg = f"lr must be positive, got {lr}"
+        raise ValueError(msg)
+    if max_steps is not None and max_steps <= 0:
+        msg = f"max_steps must be positive, got {max_steps}"
+        raise ValueError(msg)
+
+
+def _train_one_epoch(
+    model: DualStreamProposer,
+    optimizer: torch.optim.Optimizer,
+    train_samples: Sequence[SiteTileSample],
+    *,
+    batch_size: int,
+    grad_accum_steps: int,
+    device: torch.device,
+    rng: np.random.Generator,
+    max_steps: int | None,
+    global_steps: int,
+) -> tuple[float, int, bool]:
+    model.train()
+    order = rng.permutation(len(train_samples))
+    optimizer.zero_grad(set_to_none=True)
+    pending = 0
+    epoch_loss_sum = 0.0
+    epoch_batches = 0
+    stop_early = False
+    for start in range(0, len(order), batch_size):
+        indices = order[start : start + batch_size]
+        batch = [train_samples[int(index)] for index in indices]
+        terrain, fg_mask, class_mask, aerial = _collate_samples(batch, device)
+        output = model(terrain, aerial)
+        loss = proposer_loss(
+            output.fg_logits,
+            output.class_logits,
+            fg_mask,
+            class_mask,
+        )
+        (loss / grad_accum_steps).backward()
+        pending += 1
+        epoch_loss_sum += float(loss.detach().item())
+        epoch_batches += 1
+        if pending == grad_accum_steps:
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            pending = 0
+            global_steps += 1
+            if max_steps is not None and global_steps >= max_steps:
+                stop_early = True
+                break
+    if pending > 0:
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        global_steps += 1
+    return epoch_loss_sum / max(1, epoch_batches), global_steps, stop_early
+
+
+def train_proposer(
+    model: DualStreamProposer,
+    train_samples: Sequence[SiteTileSample],
+    val_samples: Sequence[SiteTileSample],
+    *,
+    epochs: int = 1,
+    batch_size: int = 2,
+    lr: float = 1e-3,
+    weight_decay: float = 1e-4,
+    grad_accum_steps: int = 1,
+    device: str | torch.device | None = None,
+    seed: int = 0,
+    max_steps: int | None = None,
+    save_path: str | Path | None = None,
+) -> dict[str, float]:
+    """Run the site-disjoint local proposer training loop and restore the best-val state."""
+    _validate_train_args(
+        train_samples,
+        epochs=epochs,
+        batch_size=batch_size,
+        lr=lr,
+        grad_accum_steps=grad_accum_steps,
+        max_steps=max_steps,
+    )
+    assert_site_disjoint(train_samples, val_samples)
+    resolved_device = device if isinstance(device, torch.device) else resolve_device(device)
+    model.to(resolved_device)
+    rng = np.random.default_rng(seed)
+    trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=weight_decay)
+    best_val_loss = math.inf
+    best_state: dict[str, Tensor] | None = None
+    final_train_loss = math.inf
+    global_steps = 0
+    for _ in range(epochs):
+        final_train_loss, global_steps, stop_early = _train_one_epoch(
+            model,
+            optimizer,
+            train_samples,
+            batch_size=batch_size,
+            grad_accum_steps=grad_accum_steps,
+            device=resolved_device,
+            rng=rng,
+            max_steps=max_steps,
+            global_steps=global_steps,
+        )
+        val_loss = (
+            _evaluate_loss(model, val_samples, resolved_device, batch_size=batch_size)
+            if val_samples
+            else final_train_loss
+        )
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            best_state = {
+                name: tensor.detach().clone() for name, tensor in model.state_dict().items()
+            }
+        if stop_early or (max_steps is not None and global_steps >= max_steps):
+            break
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    if save_path is not None:
+        target = Path(save_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(best_state if best_state is not None else model.state_dict(), target)
+    final_val_loss = (
+        _evaluate_loss(model, val_samples, resolved_device, batch_size=batch_size)
+        if val_samples
+        else final_train_loss
+    )
+    return {
+        "train_loss": float(final_train_loss),
+        "val_loss": float(final_val_loss),
+        "best_val_loss": float(best_val_loss),
+        "steps": float(global_steps),
+        "epochs": float(epochs),
+    }
