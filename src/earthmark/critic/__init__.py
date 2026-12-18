@@ -6,6 +6,12 @@ from earthmark.critic.hypotheses import (
     HypothesisName,
     parse_critic_verdict,
 )
+from earthmark.critic.lora import (
+    MlxVlmLoraConfig,
+    build_mlx_vlm_train_command,
+    prepare_mlx_vlm_dataset,
+    run_mlx_vlm_lora_sft,
+)
 from earthmark.critic.plates import CrossSectionLike, render_six_panel_plate
 from earthmark.critic.vlm import (
     CRITIC_SYSTEM_PROMPT,
@@ -20,7 +26,11 @@ __all__ = [
     "CrossSectionLike",
     "HypothesisName",
     "LocalVLMCritic",
+    "MlxVlmLoraConfig",
+    "build_mlx_vlm_train_command",
     "export_unsloth_mlx_sft_dataset",
     "parse_critic_verdict",
+    "prepare_mlx_vlm_dataset",
     "render_six_panel_plate",
+    "run_mlx_vlm_lora_sft",
 ]

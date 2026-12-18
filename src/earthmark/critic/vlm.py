@@ -80,12 +80,14 @@ class LocalVLMCritic:
         max_tokens: int = 1024,
         timeout_s: float = 120.0,
         http_client: httpx.Client | None = None,
+        adapter_path: Path | str | None = None,
     ) -> None:
         self.backend = backend
         self.model = model
         self.mlx_model = mlx_model
         self.ollama_url = ollama_url
         self.cache_dir = None if cache_dir is None else Path(cache_dir)
+        self.adapter_path = None if adapter_path is None else Path(adapter_path)
         self.max_tokens = max_tokens
         self.timeout_s = timeout_s
         self._http_client = http_client
@@ -126,6 +128,7 @@ class LocalVLMCritic:
                 "plate_sha256": digest,
                 "backend": backend,
                 "model": active_model,
+                "adapter_path": None if self.adapter_path is None else str(self.adapter_path),
                 "context": context,
             },
             ensure_ascii=False,
@@ -152,7 +155,10 @@ class LocalVLMCritic:
         from mlx_vlm.prompt_utils import apply_chat_template  # ruff: ignore[import-outside-top-level]
         from mlx_vlm.utils import load_config  # ruff: ignore[import-outside-top-level]
 
-        model, processor = mlx_vlm.load(self.mlx_model)
+        if self.adapter_path is None:
+            model, processor = mlx_vlm.load(self.mlx_model)
+        else:
+            model, processor = mlx_vlm.load(self.mlx_model, adapter_path=str(self.adapter_path))
         config = load_config(self.mlx_model)
         formatted_prompt = apply_chat_template(processor, config, prompt, num_images=1)
         mlx_generate = cast("Callable[..., object]", mlx_vlm.generate)
@@ -164,6 +170,12 @@ class LocalVLMCritic:
             max_tokens=self.max_tokens,
             verbose=False,
         )
+        if isinstance(output, str):
+            return output
+        text_attribute = "text"
+        text = getattr(output, text_attribute, None)
+        if isinstance(text, str):
+            return text
         return str(output)
 
     def _generate_ollama(self, plate_path: Path, prompt: str) -> str:

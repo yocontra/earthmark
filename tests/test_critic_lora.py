@@ -1,0 +1,342 @@
+"""Offline tests for mlx-vlm LoRA SFT preparation, commands, and adapter caching."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+
+import pytest
+
+from earthmark.critic import (
+    CRITIC_SYSTEM_PROMPT,
+    HYPOTHESIS_NAMES,
+    CriticVerdict,
+    LocalVLMCritic,
+    MlxVlmLoraConfig,
+    build_mlx_vlm_train_command,
+    export_unsloth_mlx_sft_dataset,
+    prepare_mlx_vlm_dataset,
+    run_mlx_vlm_lora_sft,
+)
+
+
+def _verdict_payload() -> dict[str, object]:
+    scores: dict[str, float] = dict.fromkeys(HYPOTHESIS_NAMES, 0.1)
+    scores["archaeological_earthwork"] = 0.8
+    scores["natural_geology"] = 0.05
+    return {
+        "scores": scores,
+        "winning_hypothesis": "archaeological_earthwork",
+        "calibrated_arch_prob": 0.72,
+        "evidence_observations": ["closed circular ridge in LRM panel"],
+        "falsifying_check": "ground-truth survey shows no compaction anomaly",
+        "backend": "unknown",
+    }
+
+
+def _make_sft(tmp_path: Path, count: int) -> tuple[Path, list[Path]]:
+    plates_dir = tmp_path / "plates"
+    plates_dir.mkdir(parents=True, exist_ok=True)
+    images: list[Path] = []
+    verdict = CriticVerdict.model_validate(_verdict_payload())
+    records: list[dict[str, object]] = []
+    for index in range(count):
+        image = plates_dir / f"plate_{index}.png"
+        image.write_bytes(b"png")
+        images.append(image)
+        records.append(
+            {
+                "images": [str(image)],
+                "verdict": verdict,
+                "context": f"candidate {index}",
+            }
+        )
+    out = tmp_path / "sft.jsonl"
+    export_unsloth_mlx_sft_dataset(records, out)
+    return out, images
+
+
+def test_prepare_mlx_vlm_dataset_converts_and_splits_deterministically(tmp_path: Path):
+    sft, images = _make_sft(tmp_path, 5)
+    out_a = tmp_path / "data_a"
+    train_a, valid_a, n_train, n_valid = prepare_mlx_vlm_dataset(
+        sft, out_a, val_fraction=0.2, seed=42
+    )
+    assert train_a == out_a / "train.jsonl"
+    assert valid_a == out_a / "validation.jsonl"
+    assert (n_train, n_valid) == (4, 1)
+
+    train_rows = [json.loads(line) for line in train_a.read_text(encoding="utf-8").splitlines()]
+    valid_rows = [json.loads(line) for line in valid_a.read_text(encoding="utf-8").splitlines()]
+    assert len(train_rows) == 4
+    assert len(valid_rows) == 1
+
+    all_rows = train_rows + valid_rows
+    seen_images: set[str] = set()
+    for row in all_rows:
+        assert set(row) == {"images", "messages"}
+        assert len(row["images"]) == 1
+        image_path = Path(row["images"][0])
+        assert image_path.is_absolute()
+        assert image_path.is_file()
+        seen_images.add(str(image_path))
+        messages = row["messages"]
+        assert [message["role"] for message in messages] == [
+            "system",
+            "user",
+            "assistant",
+        ]
+        assert messages[0]["content"] == CRITIC_SYSTEM_PROMPT
+        assert "candidate" in messages[1]["content"]
+        assert json.loads(messages[2]["content"])["winning_hypothesis"] == (
+            "archaeological_earthwork"
+        )
+    assert seen_images == {str(image.resolve()) for image in images}
+
+    out_b = tmp_path / "data_b"
+    train_b, valid_b, n_train_b, n_valid_b = prepare_mlx_vlm_dataset(
+        sft, out_b, val_fraction=0.2, seed=42
+    )
+    assert (n_train_b, n_valid_b) == (n_train, n_valid)
+    assert train_a.read_text(encoding="utf-8") == train_b.read_text(encoding="utf-8")
+    assert valid_a.read_text(encoding="utf-8") == valid_b.read_text(encoding="utf-8")
+
+
+def test_prepare_mlx_vlm_dataset_single_row(tmp_path: Path):
+    sft, _ = _make_sft(tmp_path, 1)
+    train_path, valid_path, n_train, n_valid = prepare_mlx_vlm_dataset(
+        sft, tmp_path / "data", val_fraction=0.2, seed=42
+    )
+    assert (n_train, n_valid) == (1, 0)
+    assert len(train_path.read_text(encoding="utf-8").splitlines()) == 1
+    assert not valid_path.read_text(encoding="utf-8")
+
+
+def test_prepare_mlx_vlm_dataset_two_rows_keeps_validation_nonempty(tmp_path: Path):
+    sft, _ = _make_sft(tmp_path, 2)
+    _, _, n_train, n_valid = prepare_mlx_vlm_dataset(
+        sft, tmp_path / "data", val_fraction=0.01, seed=7
+    )
+    assert (n_train, n_valid) == (1, 1)
+
+
+def test_prepare_mlx_vlm_dataset_rejects_missing_image(tmp_path: Path):
+    sft = tmp_path / "bad.jsonl"
+    row = {
+        "images": [str(tmp_path / "missing.png")],
+        "messages": [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "user"},
+            {"role": "assistant", "content": "assistant"},
+        ],
+    }
+    sft.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        prepare_mlx_vlm_dataset(sft, tmp_path / "out")
+
+
+def test_prepare_mlx_vlm_dataset_rejects_unexpected_roles(tmp_path: Path):
+    image = tmp_path / "plate.png"
+    image.write_bytes(b"png")
+    sft = tmp_path / "bad_roles.jsonl"
+    row = {
+        "images": [str(image)],
+        "messages": [
+            {"role": "user", "content": "user"},
+            {"role": "assistant", "content": "assistant"},
+        ],
+    }
+    sft.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="roles"):
+        prepare_mlx_vlm_dataset(sft, tmp_path / "out")
+
+
+def test_build_mlx_vlm_train_command_uses_installed_parser_flags(tmp_path: Path):
+    train_module = pytest.importorskip("mlx_vlm.train")
+    data_dir = tmp_path / "data"
+    out_dir = tmp_path / "run"
+
+    default_config = MlxVlmLoraConfig()
+    default_command = build_mlx_vlm_train_command(default_config, data_dir, out_dir)
+    assert "--train-vision" not in default_command
+    assert "--max-iters" not in default_command
+    default_args, default_settings = train_module.parse_args(default_command[3:])
+    assert default_args.train_vision is False
+    assert default_settings.iters == default_config.max_iters
+
+    config = MlxVlmLoraConfig(train_vision=True)
+    command = build_mlx_vlm_train_command(config, data_dir, out_dir)
+    assert command[:3] == [sys.executable, "-m", "mlx_vlm.train"]
+    assert "--max-iters" not in command
+    args, settings = train_module.parse_args(command[3:])
+    assert settings.iters == config.max_iters
+    assert settings.batch_size == config.batch_size
+    assert args.task == "vlm"
+    assert args.algorithm == "sft"
+    assert args.model == config.model
+    assert args.data == str(data_dir)
+    assert args.train_split == "train"
+    assert args.validation_split == "validation"
+    assert args.train_type == "lora"
+    assert args.iters == config.max_iters
+    assert args.batch_size == config.batch_size
+    assert args.learning_rate == config.learning_rate
+    assert args.lora_rank == config.lora_rank
+    assert args.lora_alpha == config.lora_alpha
+    assert args.lora_dropout == config.lora_dropout
+    assert args.quantization_bits == config.quantization_bits
+    assert args.seed == config.seed
+    assert args.train_vision is True
+    assert args.adapter_file == str(out_dir / "adapters.safetensors")
+
+
+def test_run_mlx_vlm_lora_sft_with_mock_runner(tmp_path: Path):
+    sft, _ = _make_sft(tmp_path, 2)
+    out_dir = tmp_path / "run"
+    config = MlxVlmLoraConfig(max_iters=3, batch_size=1, seed=7)
+    calls: list[list[str]] = []
+
+    def fake_runner(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(command)
+        assert kwargs == {"capture_output": True, "text": True, "check": False}
+        output_path = Path(command[command.index("--output-path") + 1])
+        output_path.mkdir(parents=True, exist_ok=True)
+        (output_path / "adapters.safetensors").write_bytes(b"adapter weights")
+        return subprocess.CompletedProcess(
+            args=command,
+            returncode=0,
+            stdout="training stdout\n",
+            stderr="training stderr\n",
+        )
+
+    summary = run_mlx_vlm_lora_sft(sft, out_dir=out_dir, config=config, runner=fake_runner)
+    expected_command = build_mlx_vlm_train_command(config, out_dir / "data", out_dir)
+    assert calls == [expected_command]
+    assert summary["model"] == config.model
+    assert summary["out_dir"] == str(out_dir)
+    assert summary["adapter_path"] == str(out_dir / "adapters.safetensors")
+    assert summary["n_train"] == 1
+    assert summary["n_valid"] == 1
+    assert summary["command"] == expected_command
+    assert summary["returncode"] == 0
+    log_text = (out_dir / "train.log").read_text(encoding="utf-8")
+    assert "training stdout" in log_text
+    assert "training stderr" in log_text
+    assert (out_dir / "data" / "train.jsonl").is_file()
+    assert (out_dir / "data" / "validation.jsonl").is_file()
+
+
+def test_run_mlx_vlm_lora_sft_reports_failed_command(tmp_path: Path):
+    sft, _ = _make_sft(tmp_path, 1)
+    out_dir = tmp_path / "run"
+
+    def failing_runner(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert kwargs == {"capture_output": True, "text": True, "check": False}
+        return subprocess.CompletedProcess(
+            args=command,
+            returncode=2,
+            stdout="",
+            stderr="model load failed\n",
+        )
+
+    summary = run_mlx_vlm_lora_sft(
+        sft,
+        out_dir=out_dir,
+        config=MlxVlmLoraConfig(),
+        runner=failing_runner,
+    )
+    assert summary["returncode"] == 2
+    assert summary["adapter_path"] is None
+    assert "model load failed" in (out_dir / "train.log").read_text(encoding="utf-8")
+
+
+def _install_fake_mlx_vlm(
+    monkeypatch: pytest.MonkeyPatch,
+    verdict_json: str,
+) -> tuple[
+    list[tuple[tuple[object, ...], dict[str, object]]],
+    list[int],
+]:
+    load_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    generate_calls: list[int] = []
+
+    def fake_load(model: str, **kwargs: object) -> tuple[object, object]:
+        load_calls.append(((model,), dict(kwargs)))
+        return object(), object()
+
+    def fake_generate(*args: object, **kwargs: object) -> SimpleNamespace:
+        del args, kwargs
+        generate_calls.append(1)
+        return SimpleNamespace(text=verdict_json)
+
+    def fake_apply_chat_template(*args: object, **kwargs: object) -> str:
+        del args, kwargs
+        return "formatted prompt"
+
+    def fake_load_config(*args: object, **kwargs: object) -> dict[str, object]:
+        del args, kwargs
+        return {"model_type": "qwen2_5_vl"}
+
+    fake_pkg = ModuleType("mlx_vlm")
+    fake_pkg.__path__ = []
+    setattr(fake_pkg, "load", fake_load)  # ruff: ignore[set-attr-with-constant] - module stub
+    setattr(fake_pkg, "generate", fake_generate)  # ruff: ignore[set-attr-with-constant] - module stub
+    prompt_module = ModuleType("mlx_vlm.prompt_utils")
+    setattr(prompt_module, "apply_chat_template", fake_apply_chat_template)  # ruff: ignore[set-attr-with-constant] - module stub
+    utils_module = ModuleType("mlx_vlm.utils")
+    setattr(utils_module, "load_config", fake_load_config)  # ruff: ignore[set-attr-with-constant] - module stub
+    setattr(fake_pkg, "prompt_utils", prompt_module)  # ruff: ignore[set-attr-with-constant] - module stub
+    setattr(fake_pkg, "utils", utils_module)  # ruff: ignore[set-attr-with-constant] - module stub
+    monkeypatch.setitem(sys.modules, "mlx_vlm", fake_pkg)
+    monkeypatch.setitem(sys.modules, "mlx_vlm.prompt_utils", prompt_module)
+    monkeypatch.setitem(sys.modules, "mlx_vlm.utils", utils_module)
+    return load_calls, generate_calls
+
+
+def test_local_vlm_critic_adapter_cache_isolation_and_load_forwarding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    verdict_json = json.dumps(_verdict_payload())
+    load_calls, generate_calls = _install_fake_mlx_vlm(monkeypatch, verdict_json)
+    plate = tmp_path / "plate.png"
+    plate.write_bytes(b"plate")
+    cache_dir = tmp_path / "cache"
+    adapter_a = tmp_path / "adapter_a" / "adapters.safetensors"
+    adapter_b = tmp_path / "adapter_b" / "adapters.safetensors"
+
+    base = LocalVLMCritic(backend="mlx", mlx_model="fake/model", cache_dir=cache_dir)
+    adapted = LocalVLMCritic(
+        backend="mlx",
+        mlx_model="fake/model",
+        cache_dir=cache_dir,
+        adapter_path=adapter_a,
+    )
+    adapted_str = LocalVLMCritic(
+        backend="mlx",
+        mlx_model="fake/model",
+        cache_dir=cache_dir,
+        adapter_path=str(adapter_a),
+    )
+    other = LocalVLMCritic(
+        backend="mlx",
+        mlx_model="fake/model",
+        cache_dir=cache_dir,
+        adapter_path=adapter_b,
+    )
+
+    base_verdict = base.judge_plate(plate)
+    adapted_verdict = adapted.judge_plate(plate)
+    other_verdict = other.judge_plate(plate)
+    repeated_verdict = adapted_str.judge_plate(plate)
+
+    assert base_verdict == adapted_verdict == other_verdict == repeated_verdict
+    assert base_verdict.winning_hypothesis == "archaeological_earthwork"
+    assert len(generate_calls) == 3
+    assert len(load_calls) == 3
+    assert load_calls[0] == (("fake/model",), {})
+    assert load_calls[1] == (("fake/model",), {"adapter_path": str(adapter_a)})
+    assert load_calls[2] == (("fake/model",), {"adapter_path": str(adapter_b)})
+    assert len(list(cache_dir.glob("*.json"))) == 3
