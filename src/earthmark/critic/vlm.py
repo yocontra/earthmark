@@ -1,0 +1,312 @@
+"""Local VLM critic (mlx-vlm / Ollama) and Unsloth-MLX SFT dataset export."""
+
+from __future__ import annotations
+
+import base64
+import importlib.util
+import json
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, cast
+
+import httpx
+from pydantic import ValidationError
+
+from earthmark.critic.hypotheses import CriticVerdict, parse_critic_verdict
+from earthmark.hashing import sha256_bytes, sha256_file
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
+
+type CriticBackend = Literal["auto", "mlx", "ollama"]
+
+OLLAMA_GENERATE_URL = "http://127.0.0.1:11434/api/generate"
+DEFAULT_OLLAMA_MODEL = "qwen2.5vl:7b"
+DEFAULT_MLX_MODEL = "mlx-community/Qwen2.5-VL-7B-Instruct-4bit"
+
+CRITIC_SYSTEM_PROMPT = """Earthmark Stage 3 multi-witness critic for US Southwest archaeology.
+Inspect the attached six-panel terrain plate: Fixed-Metric LRM 6 m, Chiba Red Relief,
+Multi-Azimuth Hillshade, NAIP RGB (or unavailable), Ground-Return Support density,
+and Detrended Radial Cross-Section.
+
+You must score ALL FIVE competing hypotheses from 0.0 to 1.0:
+- archaeological_earthwork
+- natural_geology
+- modern_ranching_or_mining
+- hydrology_or_drainage
+- lidar_artifact
+
+Return STRICT JSON only, with no markdown fences and no prose, matching exactly this schema:
+{
+  "scores": {
+    "archaeological_earthwork": 0.0,
+    "natural_geology": 0.0,
+    "modern_ranching_or_mining": 0.0,
+    "hydrology_or_drainage": 0.0,
+    "lidar_artifact": 0.0
+  },
+  "winning_hypothesis": "archaeological_earthwork",
+  "calibrated_arch_prob": 0.0,
+  "evidence_observations": ["concrete panel-by-panel observation"],
+  "falsifying_check": "deterministic check that would falsify the verdict",
+  "backend": "unknown"
+}
+
+Rules:
+- All five hypothesis scores are required, each in [0, 1].
+- winning_hypothesis must be the hypothesis with the highest score.
+- calibrated_arch_prob is the calibrated probability of an archaeological earthwork, in [0, 1].
+- evidence_observations lists concrete visual and topographic evidence from the six panels.
+- falsifying_check names the deterministic test that would overturn the verdict.
+"""
+
+CRITIC_USER_PROMPT = (
+    "Score all five competing hypotheses for the attached six-panel terrain plate. "
+    "Return strict JSON only."
+)
+
+
+class LocalVLMCritic:
+    """Local multimodal critic with mlx-vlm/Ollama backends and SHA-256 plate caching."""
+
+    def __init__(
+        self,
+        *,
+        backend: CriticBackend = "auto",
+        model: str = DEFAULT_OLLAMA_MODEL,
+        mlx_model: str = DEFAULT_MLX_MODEL,
+        ollama_url: str = OLLAMA_GENERATE_URL,
+        cache_dir: Path | str | None = None,
+        max_tokens: int = 1024,
+        timeout_s: float = 120.0,
+        http_client: httpx.Client | None = None,
+    ) -> None:
+        self.backend = backend
+        self.model = model
+        self.mlx_model = mlx_model
+        self.ollama_url = ollama_url
+        self.cache_dir = None if cache_dir is None else Path(cache_dir)
+        self.max_tokens = max_tokens
+        self.timeout_s = timeout_s
+        self._http_client = http_client
+
+    def judge_plate(self, plate_path: Path | str, *, context: str = "") -> CriticVerdict:
+        """Judge one six-panel plate, reusing the SHA-256-keyed cache when present."""
+        path = Path(plate_path)
+        digest = sha256_file(path)
+        backend = self._resolve_backend()
+        active_model = self._active_model(backend)
+        cache_path = self._cache_path(digest, backend, active_model, context)
+        if cache_path is not None and cache_path.is_file():
+            return CriticVerdict.model_validate_json(cache_path.read_text(encoding="utf-8"))
+        raw_text = self._generate(path, context=context)
+        verdict = parse_critic_verdict(raw_text, backend=backend)
+        if cache_path is not None:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(
+                verdict.model_dump_json(indent=2) + "\n",
+                encoding="utf-8",
+            )
+        return verdict
+
+    def _active_model(self, backend: Literal["mlx", "ollama"]) -> str:
+        return self.mlx_model if backend == "mlx" else self.model
+
+    def _cache_path(
+        self,
+        digest: str,
+        backend: str,
+        active_model: str,
+        context: str,
+    ) -> Path | None:
+        if self.cache_dir is None:
+            return None
+        material = json.dumps(
+            {
+                "plate_sha256": digest,
+                "backend": backend,
+                "model": active_model,
+                "context": context,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return self.cache_dir / f"{sha256_bytes(material)}.json"
+
+    def _resolve_backend(self) -> Literal["mlx", "ollama"]:
+        if self.backend == "mlx":
+            return "mlx"
+        if self.backend == "ollama":
+            return "ollama"
+        if importlib.util.find_spec("mlx_vlm") is None:
+            return "ollama"
+        return "mlx"
+
+    def _generate(self, plate_path: Path, *, context: str = "") -> str:
+        prompt = _build_critic_prompt(context=context)
+        if self._resolve_backend() == "ollama":
+            return self._generate_ollama(plate_path, prompt)
+        # Lazy runtime import: mlx-vlm is optional and macOS-arm64 only.
+        import mlx_vlm  # ruff: ignore[import-outside-top-level]
+        from mlx_vlm.prompt_utils import apply_chat_template  # ruff: ignore[import-outside-top-level]
+        from mlx_vlm.utils import load_config  # ruff: ignore[import-outside-top-level]
+
+        model, processor = mlx_vlm.load(self.mlx_model)
+        config = load_config(self.mlx_model)
+        formatted_prompt = apply_chat_template(processor, config, prompt, num_images=1)
+        mlx_generate = cast("Callable[..., object]", mlx_vlm.generate)
+        output = mlx_generate(
+            model,
+            processor,
+            formatted_prompt,
+            str(plate_path),
+            max_tokens=self.max_tokens,
+            verbose=False,
+        )
+        return str(output)
+
+    def _generate_ollama(self, plate_path: Path, prompt: str) -> str:
+        if self._http_client is not None:
+            return self._ollama_request(self._http_client, plate_path, prompt)
+        with httpx.Client(timeout=self.timeout_s) as client:
+            return self._ollama_request(client, plate_path, prompt)
+
+    def _ollama_request(self, client: httpx.Client, plate_path: Path, prompt: str) -> str:
+        image_b64 = base64.b64encode(plate_path.read_bytes()).decode("ascii")
+        response = client.post(
+            self.ollama_url,
+            json={
+                "model": self.model,
+                "prompt": prompt,
+                "images": [image_b64],
+                "stream": False,
+            },
+            timeout=self.timeout_s,
+        )
+        response.raise_for_status()
+        body = response.json()
+        if not isinstance(body, dict):
+            msg = f"unexpected Ollama response payload from {self.ollama_url}"
+            raise TypeError(msg)
+        text = body.get("response")
+        if not isinstance(text, str) or not text.strip():
+            msg = f"Ollama did not return critic text from {self.ollama_url}"
+            raise ValueError(msg)
+        return text
+
+
+def _build_critic_prompt(*, context: str = "") -> str:
+    prompt = f"{CRITIC_SYSTEM_PROMPT}\n\n{CRITIC_USER_PROMPT}"
+    stripped_context = context.strip()
+    if stripped_context:
+        prompt = f"{prompt}\n\nCandidate context:\n{stripped_context}"
+    return prompt
+
+
+def _lookup_field(record: object, names: tuple[str, ...]) -> object | None:
+    if isinstance(record, Mapping):
+        mapping = cast("Mapping[str, object]", record)
+        for name in names:
+            if name in mapping:
+                return mapping[name]
+        return None
+    for name in names:
+        if hasattr(record, name):
+            value: object = getattr(record, name)
+            return value
+    return None
+
+
+def _extract_image_paths(record: object) -> tuple[str, ...]:
+    value = _lookup_field(
+        record,
+        ("images", "plate_paths", "plate_path", "image_paths", "image_path", "image"),
+    )
+    if value is None:
+        msg = "adjudicated record must provide images, plate_paths, or plate_path"
+        raise ValueError(msg)
+    raw_items: tuple[object, ...]
+    if isinstance(value, (str, Path)):
+        raw_items = (value,)
+    elif isinstance(value, Sequence):
+        raw_items = tuple(cast("Sequence[object]", value))
+    else:
+        msg = f"unsupported image path specification: {type(value).__name__}"
+        raise TypeError(msg)
+    if not raw_items:
+        msg = "adjudicated record must include at least one image path"
+        raise ValueError(msg)
+    paths: list[str] = []
+    for item in raw_items:
+        if not isinstance(item, (str, Path)):
+            msg = f"image paths must be strings or Paths, got {type(item).__name__}"
+            raise TypeError(msg)
+        paths.append(str(item))
+    return tuple(paths)
+
+
+def _coerce_verdict(value: object) -> CriticVerdict:
+    if isinstance(value, CriticVerdict):
+        return value
+    if isinstance(value, str):
+        return parse_critic_verdict(value)
+    if isinstance(value, Mapping):
+        mapping = cast("Mapping[str, object]", value)
+        try:
+            return CriticVerdict.model_validate(dict(mapping))
+        except ValidationError as exc:
+            msg = f"invalid verdict in adjudicated record: {exc}"
+            raise ValueError(msg) from exc
+    msg = f"verdict must be CriticVerdict, mapping, or JSON string, got {type(value).__name__}"
+    raise TypeError(msg)
+
+
+def _build_user_content(record: object) -> str:
+    custom = _lookup_field(record, ("user_prompt",))
+    if isinstance(custom, str) and custom.strip():
+        return custom.strip()
+    context = _lookup_field(record, ("context", "candidate_context", "user_context"))
+    content = CRITIC_USER_PROMPT
+    if isinstance(context, str) and context.strip():
+        content = f"{content}\n\nCandidate context:\n{context.strip()}"
+    return content
+
+
+def _build_sft_entry(record: object) -> dict[str, object]:
+    images = _extract_image_paths(record)
+    verdict_input = _lookup_field(record, ("verdict", "critic_verdict"))
+    if verdict_input is None:
+        msg = "adjudicated record must provide a verdict"
+        raise ValueError(msg)
+    verdict = _coerce_verdict(verdict_input)
+    return {
+        "images": list(images),
+        "messages": [
+            {"role": "system", "content": CRITIC_SYSTEM_PROMPT},
+            {"role": "user", "content": _build_user_content(record)},
+            {"role": "assistant", "content": verdict.model_dump_json()},
+        ],
+    }
+
+
+def export_unsloth_mlx_sft_dataset(
+    adjudicated_records: Iterable[object],
+    out_jsonl: Path | str,
+) -> int:
+    """Export adjudicated critic records as mlx-tune / mlx-vlm LoRA JSONL.
+
+    Each output line has the multimodal structure
+    ``{"images": [path, ...], "messages": [system, user, assistant]}`` accepted
+    by ``mlx-tune`` (Unsloth-compatible Mac LoRA trainer) and ``mlx-vlm.lora``.
+    Returns the number of records written.
+    """
+    destination = Path(out_jsonl)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    count = 0
+    with destination.open("w", encoding="utf-8") as handle:
+        for record in adjudicated_records:
+            entry = _build_sft_entry(record)
+            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            count += 1
+    return count
