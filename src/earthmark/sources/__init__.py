@@ -1,0 +1,40 @@
+"""Stage 0 source adapters for Earthmark v2."""
+
+from __future__ import annotations
+
+from earthmark.sources.naip import build_naip_export_url, fetch_naip_rgba
+from earthmark.sources.transfer import (
+    TRANSFER_SOURCES,
+    TransferSource,
+    load_preserved_southwest_labels,
+)
+from earthmark.sources.us_3dep import (
+    US3DEP,
+    DemTile,
+    DownloadError,
+    LidarTile,
+    QueryError,
+    SourceError,
+    aoi_bbox,
+    enforce_cache_budget,
+)
+from earthmark.sources.vectors import VetoLayers, build_overpass_query, load_veto_layers_from_dir
+
+__all__ = [
+    "TRANSFER_SOURCES",
+    "US3DEP",
+    "DemTile",
+    "DownloadError",
+    "LidarTile",
+    "QueryError",
+    "SourceError",
+    "TransferSource",
+    "VetoLayers",
+    "aoi_bbox",
+    "build_naip_export_url",
+    "build_overpass_query",
+    "enforce_cache_budget",
+    "fetch_naip_rgba",
+    "load_preserved_southwest_labels",
+    "load_veto_layers_from_dir",
+]
