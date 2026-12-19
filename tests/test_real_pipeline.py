@@ -519,7 +519,7 @@ def test_cli_build_vlm_sft_from_synthetic_train_manifest(tmp_path: Path) -> None
         assert image_path.is_file()
         images.add(str(image_path))
         with Image.open(image_path) as image:
-            assert image.size == (1200, 800)
+            assert image.size == (768, 512)
         winner = cast("str", verdict["winning_hypothesis"])
         if bool(entry["is_positive"]):
             assert winner == "archaeological_earthwork"
@@ -859,7 +859,7 @@ def test_cli_run_eval_offline_end_to_end(
     assert len(plate_paths) == 2
     for plate in plate_paths:
         with Image.open(plate) as image:
-            assert image.size == (1200, 800)
+            assert image.size == (768, 512)
     assert int(cast("int", summary["evidence_records"])) == 3
     assert int(cast("int", summary["public_catalog_records"])) == 2
     assert int(cast("int", summary["public_catalog_withheld"])) == 1
