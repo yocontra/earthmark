@@ -41,6 +41,9 @@ class MlxVlmLoraConfig:
     val_fraction: float = 0.2
     seed: int = 42
     train_vision: bool = False
+    max_memory_gb: float = 20.0
+    grad_checkpoint: bool = True
+    clear_cache_threshold_bytes: int = 2_000_000_000
 
     def __post_init__(self) -> None:
         """Validate configuration fields."""
@@ -71,6 +74,19 @@ class MlxVlmLoraConfig:
         if not math.isfinite(self.val_fraction) or not 0.0 <= self.val_fraction < 1.0:
             msg = f"val_fraction must be in [0, 1), got {self.val_fraction}"
             raise ValueError(msg)
+        _validate_memory_config(self)
+
+
+def _validate_memory_config(config: MlxVlmLoraConfig) -> None:
+    if not math.isfinite(config.max_memory_gb) or config.max_memory_gb <= 0.0:
+        msg = f"max_memory_gb must be positive and finite, got {config.max_memory_gb}"
+        raise ValueError(msg)
+    if config.clear_cache_threshold_bytes < 0:
+        msg = (
+            "clear_cache_threshold_bytes must be nonnegative, got "
+            f"{config.clear_cache_threshold_bytes}"
+        )
+        raise ValueError(msg)
 
 
 def _resolve_image_path(value: object, base_dir: Path, line_no: int) -> str:
@@ -254,9 +270,15 @@ def build_mlx_vlm_train_command(
         str(config.quantization_bits),
         "--seed",
         str(config.seed),
+        "--max-memory-gb",
+        str(config.max_memory_gb),
         "--output-path",
         str(out_dir),
     ]
+    if config.clear_cache_threshold_bytes > 0:
+        command.extend(["--clear-cache-threshold", str(config.clear_cache_threshold_bytes)])
+    if config.grad_checkpoint:
+        command.append("--grad-checkpoint")
     if config.train_vision:
         command.append("--train-vision")
     return command
