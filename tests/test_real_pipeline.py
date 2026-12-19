@@ -40,7 +40,7 @@ from earthmark.pipeline.ingest import (
     load_ept_index,
 )
 from earthmark.sources import US3DEP
-from earthmark.terrain import derive_fixed_metric_stack
+from earthmark.terrain import CrossSectionReport, derive_fixed_metric_stack
 
 RESOLUTION_M = 0.5
 VETO_LAYERS = ("roads", "buildings", "water", "powerlines", "mines")
@@ -655,6 +655,264 @@ def test_build_vlm_sft_hard_decoys_cover_all_negative_hypotheses(tmp_path: Path)
             assert Path(cast("str", image_path)).is_file()
 
 
+def _section_report(
+    *,
+    closure_ratio: float,
+    mean_rim_relief_m: float,
+    max_delta_z_m: float,
+) -> CrossSectionReport:
+    empty = np.zeros(4, dtype=np.float32)
+    return CrossSectionReport(
+        center_yx=(10.0, 10.0),
+        radius_m=10.0,
+        resolution_m=RESOLUTION_M,
+        max_delta_z_m=max_delta_z_m,
+        mean_rim_relief_m=mean_rim_relief_m,
+        interior_delta_z_m=0.05,
+        closure_ratio=closure_ratio,
+        mean_slope_deg=4.0,
+        n_spokes=4,
+        distances_m=empty,
+        spokes_detrended_m=np.zeros((4, 4), dtype=np.float32),
+    )
+
+
+def test_render_and_critic_context_omits_proposer_score(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stage 3 critic never sees Stage 1 proposer score or identifying site tokens."""
+    dem = _ring_dem(64, ring_radius_m=10.0)
+    support = np.full(dem.shape, 8.0, dtype=np.float64)
+    stack = np.asarray(
+        derive_fixed_metric_stack(dem, RESOLUTION_M, support_pts_m2=support),
+        dtype=np.float32,
+    )
+    tile = infer_module._EvalTile(
+        site_id="hidden_site_name",
+        role="test",
+        lat=35.0,
+        lon=-111.0,
+        bounds_32612=(0.0, 0.0, 32.0, 32.0),
+        resolution_m=RESOLUTION_M,
+        dem_path=None,
+        dem=dem,
+        terrain=stack,
+        support=support,
+        aerial=None,
+        vectors_dir=None,
+        sensitivity="public",
+        references=(),
+    )
+    box = ProposerBox(
+        bbox_yx=(10.0, 10.0, 30.0, 30.0),
+        center_yx=(20.0, 20.0),
+        radius_m=10.0,
+        score=0.912,
+        class_name="enclosure",
+        area_m2=math.pi * 10.0 * 10.0,
+    )
+    candidate = infer_module._Candidate(
+        candidate_id="hidden_candidate_id",
+        tile=tile,
+        box=box,
+        lat=35.0,
+        lon=-111.0,
+        decision=infer_module.VetoDecision(
+            passed=True,
+            reasons=[],
+            metrics={"support_pts_m2": 8.0},
+        ),
+        section=_section_report(closure_ratio=0.9, mean_rim_relief_m=0.5, max_delta_z_m=1.0),
+    )
+    seen_contexts: list[str] = []
+
+    class _StubCritic:
+        @staticmethod
+        def judge_plate(plate_path: Path | str, *, context: str = "") -> CriticVerdict:
+            del plate_path
+            seen_contexts.append(context)
+            return CriticVerdict.model_validate(
+                {
+                    "scores": dict.fromkeys(HYPOTHESIS_NAMES, 0.2),
+                    "winning_hypothesis": "natural_geology",
+                    "calibrated_arch_prob": 0.2,
+                    "evidence_observations": ["ring visible in DEM panel"],
+                    "falsifying_check": "field excavation",
+                    "backend": "stub",
+                }
+            )
+
+    def fake_build_critic(
+        _backend: str,
+        *,
+        model: str | None,
+        adapter: Path | None,
+    ) -> Any:
+        del model, adapter
+        return _StubCritic()
+
+    monkeypatch.setattr(infer_module, "_build_critic", fake_build_critic)
+    updated, plates_written, verdicts, failures = infer_module._render_and_critic(
+        [candidate],
+        tmp_path / "render_out",
+        max_critic_plates=1,
+        critic_backend="ollama",
+        critic_model=None,
+        critic_adapter=None,
+    )
+    assert plates_written == 1
+    assert verdicts == {"hidden_site_name": 1}
+    assert failures == {}
+    assert len(updated) == 1
+    assert updated[0].critic_verdict is not None
+    assert len(seen_contexts) == 1
+    context = seen_contexts[0]
+    for forbidden in ("score=", "site=", "candidate=", "positive="):
+        assert forbidden not in context
+    assert "hidden_site_name" not in context
+    assert "hidden_candidate_id" not in context
+    assert "score" not in context
+
+
+def test_positive_hypothesis_verdict_scales_with_terrain_evidence() -> None:
+    """Calibrated arch probability rises monotonically with terrain evidence for both polarities."""
+    strong_section = _section_report(
+        closure_ratio=0.9,
+        mean_rim_relief_m=0.55,
+        max_delta_z_m=1.4,
+    )
+    weak_section = _section_report(
+        closure_ratio=0.1,
+        mean_rim_relief_m=0.05,
+        max_delta_z_m=0.1,
+    )
+    strong_lrm = 0.7
+    weak_lrm = 0.05
+
+    strong_prob = infer_module._estimate_calibrated_arch_prob(
+        positive=True,
+        section=strong_section,
+        lrm_max_residual_m=strong_lrm,
+    )
+    weak_prob = infer_module._estimate_calibrated_arch_prob(
+        positive=True,
+        section=weak_section,
+        lrm_max_residual_m=weak_lrm,
+    )
+    assert strong_prob > weak_prob
+    assert 0.62 <= weak_prob < strong_prob <= 0.92
+
+    strong_negative_prob = infer_module._estimate_calibrated_arch_prob(
+        positive=False,
+        section=strong_section,
+        lrm_max_residual_m=strong_lrm,
+    )
+    weak_negative_prob = infer_module._estimate_calibrated_arch_prob(
+        positive=False,
+        section=weak_section,
+        lrm_max_residual_m=weak_lrm,
+    )
+    assert strong_negative_prob > weak_negative_prob
+    assert 0.05 <= weak_negative_prob < strong_negative_prob <= 0.28
+
+    for positive in (True, False):
+        verdict = infer_module._positive_hypothesis_verdict(
+            positive=positive,
+            winner="natural_geology" if not positive else "archaeological_earthwork",
+            section=strong_section,
+            mean_support_pts_m2=8.0,
+            lrm_max_residual_m=strong_lrm,
+            mean_elevation_m=1000.0,
+            curvature_std=0.02,
+        )
+        parsed = CriticVerdict.model_validate(verdict.model_dump(mode="json"))
+        assert parsed.backend == "plate_sft"
+        assert set(parsed.scores) == set(HYPOTHESIS_NAMES)
+        winner = parsed.winning_hypothesis
+        assert parsed.scores[winner] == max(parsed.scores.values())
+        if positive:
+            assert parsed.winning_hypothesis == "archaeological_earthwork"
+            assert parsed.calibrated_arch_prob == strong_prob
+            assert parsed.calibrated_arch_prob >= 0.62
+        else:
+            assert parsed.winning_hypothesis == "natural_geology"
+            assert parsed.calibrated_arch_prob == strong_negative_prob
+            assert parsed.calibrated_arch_prob < 0.5
+
+
+def test_build_vlm_sft_hard_positives_calibrated_and_leak_free(tmp_path: Path) -> None:
+    """hard_positives appends planted positive records with continuous calibrated probabilities."""
+    manifest = tmp_path / "empty_manifest.json"
+    write_json(manifest, {"train": [], "val": []})
+    out = tmp_path / "hard_pos_sft"
+    count = infer_module.build_vlm_sft_from_train_manifest(
+        manifest,
+        out,
+        max_pos=0,
+        max_neg=0,
+        seed=7,
+        hard_positives=4,
+    )
+    assert count == 4
+    payload = _read_json_object(out / "sft_manifest.json")
+    assert int(cast("int", payload["count"])) == 4
+    records = [_as_dict(item) for item in _as_list(payload["records"])]
+    assert [str(record["candidate_id"]) for record in records] == [
+        f"hard_pos_{index:03d}" for index in range(4)
+    ]
+    assert {str(record["hypothesis"]) for record in records} == {"archaeological_earthwork"}
+    calibrated_values: list[float] = []
+    expected_classes = {"enclosure", "compound", "mound", "linear_earthwork"}
+    for record in records:
+        assert bool(record["is_positive"]) is True
+        verdict = _as_dict(record["verdict"])
+        assert verdict["winning_hypothesis"] == "archaeological_earthwork"
+        calibrated = float(cast("float", verdict["calibrated_arch_prob"]))
+        assert 0.62 <= calibrated <= 0.92
+        calibrated_values.append(calibrated)
+        context = cast("str", record["context"])
+        for forbidden in ("score=", "site=", "candidate=", "positive=", "hard_pos_"):
+            assert forbidden not in context
+        assert re.search(r"class=(enclosure|compound|mound|linear_earthwork)", context)
+        observations = " ".join(
+            cast("str", item) for item in _as_list(verdict["evidence_observations"])
+        )
+        for forbidden in ("score=", "site=", "candidate=", "positive=", "hard_pos_"):
+            assert forbidden not in observations
+        for image_path in _as_list(record["images"]):
+            assert Path(cast("str", image_path)).is_file()
+    assert len(set(calibrated_values)) > 1
+    observed_classes: set[str] = set()
+    for record in records:
+        match = re.search(r"class=(\S+)", cast("str", record["context"]))
+        assert match is not None
+        observed_classes.add(match.group(1))
+    assert observed_classes == expected_classes
+    lines = (out / "dataset.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 4
+
+
+def test_cli_build_vlm_sft_rejects_negative_hard_positives(tmp_path: Path) -> None:
+    """--hard-positives rejects negative values with a usage error."""
+    manifest = tmp_path / "manifest.json"
+    write_json(manifest, {"train": [], "val": []})
+    result = CliRunner().invoke(
+        app,
+        [
+            "build-vlm-sft",
+            "--train-manifest",
+            str(manifest),
+            "--out",
+            str(tmp_path / "out"),
+            "--hard-positives",
+            "-1",
+        ],
+    )
+    assert result.exit_code != 0
+    assert "--hard-positives must be non-negative" in result.output
+
+
 def test_cli_run_eval_offline_end_to_end(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1058,7 +1316,7 @@ def test_run_site_evaluation_handles_critic_value_error(
         assert "test_a_ring" not in context
         assert "test_b_ring" not in context
         assert "class=enclosure" in context
-        assert "score=0.910" in context
+        assert "score=" not in context
         for token in (
             "max_delta_z_m=",
             "mean_rim_relief_m=",

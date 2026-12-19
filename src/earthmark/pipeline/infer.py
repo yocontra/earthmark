@@ -1225,6 +1225,22 @@ def train_proposer_from_manifest(
     return summary
 
 
+def _estimate_calibrated_arch_prob(
+    *,
+    positive: bool,
+    section: CrossSectionReport,
+    lrm_max_residual_m: float,
+) -> float:
+    closure_term = min(max(section.closure_ratio, 0.0), 1.0)
+    rim_term = min(max(section.mean_rim_relief_m / 0.60, 0.0), 1.0)
+    relief_term = min(max(section.max_delta_z_m / 1.50, 0.0), 1.0)
+    lrm_term = min(max(lrm_max_residual_m / 0.80, 0.0), 1.0)
+    evidence = 0.35 * closure_term + 0.30 * rim_term + 0.20 * relief_term + 0.15 * lrm_term
+    if positive:
+        return round(0.62 + 0.30 * evidence, 3)
+    return round(0.05 + 0.23 * evidence, 3)
+
+
 def _positive_hypothesis_verdict(
     *,
     positive: bool,
@@ -1250,14 +1266,24 @@ def _positive_hypothesis_verdict(
         f"mean_elevation_m={mean_elevation_m:.1f}, "
         f"curvature_std={curvature_std:.4f}"
     )
+    calibrated = (
+        _estimate_calibrated_arch_prob(
+            positive=positive,
+            section=section,
+            lrm_max_residual_m=lrm_max_residual_m,
+        )
+        if calibrated_arch_prob is None
+        else calibrated_arch_prob
+    )
     if positive:
-        scores["archaeological_earthwork"] = 0.86
-        scores["natural_geology"] = 0.07
-        scores["modern_ranching_or_mining"] = 0.03
-        scores["hydrology_or_drainage"] = 0.02
-        scores["lidar_artifact"] = 0.02
+        arch_score = round(min(0.95, calibrated + 0.04), 3)
+        remainder = max(0.05, 1.0 - arch_score)
+        scores["archaeological_earthwork"] = arch_score
+        scores["natural_geology"] = round(0.40 * remainder, 3)
+        scores["modern_ranching_or_mining"] = round(0.25 * remainder, 3)
+        scores["hydrology_or_drainage"] = round(0.20 * remainder, 3)
+        scores["lidar_artifact"] = round(0.15 * remainder, 3)
         winning: HypothesisName = "archaeological_earthwork"
-        calibrated = 0.82
         observations = [
             f"closed relief anomaly with coherent rim; {section_observations}",
             f"terrain and ground-support context; {context_observations}",
@@ -1270,10 +1296,9 @@ def _positive_hypothesis_verdict(
             f"{section.mean_rim_relief_m:.3f} m"
         )
     else:
-        scores[winner] = 0.68
-        scores["archaeological_earthwork"] = 0.08
+        scores["archaeological_earthwork"] = round(min(0.32, calibrated + 0.02), 3)
+        scores[winner] = round(max(0.52, 0.82 - calibrated), 3)
         winning = winner
-        calibrated = 0.07 if calibrated_arch_prob is None else calibrated_arch_prob
         observations = [
             f"terrain pattern best explained by {winner}; {section_observations}",
             f"terrain and ground-support context; {context_observations}",
@@ -1752,7 +1777,6 @@ def _append_hard_decoys(
         decoy_candidate_id = f"hard_decoy_{decoy_index:03d}"
         plate_path = plates_dir / f"{safe_name(decoy_candidate_id)}.png"
         mean_elevation_m, curvature_std = _terrain_summary_stats(dem, decoy_resolution_m)
-        calibrated = 0.08 + 0.03 * float(decoy_index % 4)
         _append_sft_record(
             records=records,
             manifest_records=manifest_records,
@@ -1773,7 +1797,81 @@ def _append_hard_decoys(
             plate_path=plate_path,
             mean_elevation_m=mean_elevation_m,
             curvature_std=curvature_std,
-            calibrated_arch_prob=calibrated,
+            calibrated_arch_prob=None,
+        )
+
+
+def _append_hard_positives(
+    *,
+    hard_positives: int,
+    seed: int,
+    plates_dir: Path,
+    records: list[dict[str, object]],
+    manifest_records: list[dict[str, object]],
+) -> None:
+    positive_kinds = (
+        FeatureKind.STONE_RING,
+        FeatureKind.RECTANGULAR_COMPOUND,
+        FeatureKind.MOUND,
+        FeatureKind.LINEAR_CANAL,
+    )
+    resolution_m = 0.5
+    for pos_index in range(hard_positives):
+        kind = positive_kinds[pos_index % len(positive_kinds)]
+        tile_seed = seed + 30_000 + pos_index
+        base_dem = generate_synthetic_hill_dem(
+            size=128,
+            resolution_m=resolution_m,
+            seed=tile_seed,
+            relief_m=1.0,
+        )
+        tile = inject_planted_features(
+            base_dem,
+            tile_id=f"hard_pos_{pos_index:03d}",
+            resolution_m=resolution_m,
+            density_stratum=">=5",
+            positive_kinds=(kind,),
+            decoy_kinds=(),
+            seed=tile_seed,
+        )
+        dem = _fill_nonfinite_array(tile.dem_observed)
+        support = np.asarray(tile.support_pts_m2, dtype=np.float64)
+        feature = tile.features[0] if tile.features else None
+        height, width = int(dem.shape[0]), int(dem.shape[1])
+        if feature is None:
+            center_yx = (height / 2.0, width / 2.0)
+            radius_m = max(0.1 * min(height, width) * resolution_m, 2.0 * resolution_m)
+        else:
+            center_yx = feature.center_yx
+            radius_m = max(float(feature.half_extent_m), 2.0 * resolution_m)
+        stack = np.asarray(
+            derive_fixed_metric_stack(dem, resolution_m, support_pts_m2=support),
+            dtype=np.float32,
+        )
+        candidate_id = f"hard_pos_{pos_index:03d}"
+        plate_path = plates_dir / f"{safe_name(candidate_id)}.png"
+        mean_elevation_m, curvature_std = _terrain_summary_stats(dem, resolution_m)
+        _append_sft_record(
+            records=records,
+            manifest_records=manifest_records,
+            candidate_id=candidate_id,
+            sample_id=candidate_id,
+            site_id=candidate_id,
+            positive=True,
+            winner="archaeological_earthwork",
+            class_name=_PLANTED_CLASS_BY_KIND[kind],
+            dem=dem,
+            stack=stack,
+            support=support,
+            aerial=None,
+            resolution_m=resolution_m,
+            center_yx=center_yx,
+            radius_m=radius_m,
+            bbox_yx=None,
+            plate_path=plate_path,
+            mean_elevation_m=mean_elevation_m,
+            curvature_std=curvature_std,
+            calibrated_arch_prob=None,
         )
 
 
@@ -1790,10 +1888,11 @@ def build_vlm_sft_from_train_manifest(
     hidden_dim: int = 128,
     device: str | torch.device | None = "auto",
     hard_decoys: int = 0,
+    hard_positives: int = 0,
 ) -> int:
     """Render real train/val plates and export an mlx-tune/Unsloth JSONL dataset."""
-    if max_pos < 0 or max_neg < 0 or hard_decoys < 0:
-        msg = "max_pos, max_neg, and hard_decoys must be non-negative"
+    if max_pos < 0 or max_neg < 0 or hard_decoys < 0 or hard_positives < 0:
+        msg = "max_pos, max_neg, hard_decoys, and hard_positives must be non-negative"
         raise ValueError(msg)
     entries, base = _train_manifest_entries(Path(train_manifest))
     positives, negatives = _sample_sft_entries(
@@ -1802,7 +1901,7 @@ def build_vlm_sft_from_train_manifest(
         max_neg=max_neg,
         seed=seed,
     )
-    if not positives and not negatives and hard_decoys <= 0:
+    if not positives and not negatives and hard_decoys <= 0 and hard_positives <= 0:
         msg = "no train or val tiles available for SFT export"
         raise ValueError(msg)
     proposer_model: DualStreamProposer | None = None
@@ -1885,6 +1984,13 @@ def build_vlm_sft_from_train_manifest(
             mean_elevation_m=mean_elevation_m,
             curvature_std=curvature_std,
         )
+    _append_hard_positives(
+        hard_positives=hard_positives,
+        seed=seed,
+        plates_dir=plates_dir,
+        records=records,
+        manifest_records=manifest_records,
+    )
     _append_hard_decoys(
         hard_decoys=hard_decoys,
         seed=seed,
@@ -2381,7 +2487,6 @@ def _render_and_critic(
                 )
                 context = _format_candidate_context(
                     class_name=candidate.box.class_name,
-                    score=float(candidate.box.score),
                     section=candidate.section,
                     support_pts_m2=float(candidate.decision.metrics["support_pts_m2"]),
                     lrm_max_residual_m=_lrm_max_residual_m(candidate.tile.terrain),

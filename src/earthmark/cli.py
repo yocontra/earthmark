@@ -2066,6 +2066,10 @@ def build_vlm_sft_command(
         int,
         typer.Option("--hard-decoys", help="Number of synthetic hard-negative decoy plates."),
     ] = 0,
+    hard_positives: Annotated[
+        int,
+        typer.Option("--hard-positives", help="Number of synthetic hard-positive plates."),
+    ] = 0,
 ) -> None:
     """Render real six-panel plates from train/val tiles and export VLM SFT JSONL."""
     if not train_manifest.is_file():
@@ -2076,6 +2080,9 @@ def build_vlm_sft_command(
         raise typer.BadParameter(msg)
     if hard_decoys < 0:
         msg = f"--hard-decoys must be non-negative, got {hard_decoys}"
+        raise typer.BadParameter(msg)
+    if hard_positives < 0:
+        msg = f"--hard-positives must be non-negative, got {hard_positives}"
         raise typer.BadParameter(msg)
     if hidden_dim <= 0:
         msg = f"--hidden-dim must be positive, got {hidden_dim}"
@@ -2092,6 +2099,7 @@ def build_vlm_sft_command(
         hidden_dim=hidden_dim,
         device=device,
         hard_decoys=hard_decoys,
+        hard_positives=hard_positives,
     )
     table = Table(title="VLM SFT build", show_header=False)
     table.add_column("Item", style="bold")
