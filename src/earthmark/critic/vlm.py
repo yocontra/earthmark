@@ -12,7 +12,12 @@ from typing import TYPE_CHECKING, Literal, cast
 import httpx
 from pydantic import ValidationError
 
-from earthmark.critic.hypotheses import HYPOTHESIS_NAMES, CriticVerdict, parse_critic_verdict
+from earthmark.critic.hypotheses import (
+    HYPOTHESIS_NAMES,
+    CriticVerdict,
+    is_verdict_consistent,
+    parse_critic_verdict,
+)
 from earthmark.hashing import sha256_bytes, sha256_file
 
 if TYPE_CHECKING:
@@ -32,27 +37,18 @@ Inspect the attached six-panel terrain plate: Fixed-Metric LRM 6 m, Chiba Red Re
 Multi-Azimuth Hillshade, NAIP RGB (or unavailable), Ground-Return Support density,
 and Detrended Radial Cross-Section.
 
-You must score ALL FIVE competing hypotheses from 0.0 to 1.0:
-- archaeological_earthwork
-- natural_geology
-- modern_ranching_or_mining
-- hydrology_or_drainage
-- lidar_artifact
-
-Return STRICT JSON only, with no markdown fences and no prose, matching exactly this schema:
-{
-  "scores": {
-    "archaeological_earthwork": 0.0,
-    "natural_geology": 0.0,
-    "modern_ranching_or_mining": 0.0,
-    "hydrology_or_drainage": 0.0,
-    "lidar_artifact": 0.0
-  },
-  "winning_hypothesis": "archaeological_earthwork",
-  "calibrated_arch_prob": 0.0,
-  "evidence_observations": ["<specific observation from the six panels>"],
-  "falsifying_check": "<specific check that would overturn the verdict>"
-}
+You must score ALL FIVE competing hypotheses in [0, 1]. Return STRICT JSON only, with no
+markdown fences and no prose, with exactly these fields:
+- "scores": object mapping each hypothesis name to <float in [0, 1]>, requiring all five keys:
+  - archaeological_earthwork
+  - natural_geology
+  - modern_ranching_or_mining
+  - hydrology_or_drainage
+  - lidar_artifact
+- "winning_hypothesis": one of the five hypothesis names above with the highest score
+- "calibrated_arch_prob": <float in [0, 1]>, calibrated probability of an archaeological earthwork
+- "evidence_observations": array of concrete visual and topographic observations from the six panels
+- "falsifying_check": deterministic test that would overturn the verdict
 
 Rules:
 - All five hypothesis scores are required, each in [0, 1].
@@ -61,6 +57,8 @@ Rules:
 - evidence_observations lists concrete visual and topographic evidence from the six panels.
 - falsifying_check names the deterministic test that would overturn the verdict.
 """
+    "- Never output 0.0 for all five hypotheses; calibrated_arch_prob must be consistent "
+    "with winning_hypothesis (>= 0.5 when archaeological_earthwork wins, < 0.5 otherwise).\n"
     "Write all observations and checks in concise English using only numbers "
     "present in the candidate context or visibly measured on the plate.\n"
 )
@@ -109,6 +107,14 @@ class LocalVLMCritic:
             return CriticVerdict.model_validate_json(cache_path.read_text(encoding="utf-8"))
         raw_text = self._generate(path, context=context, backend=backend)
         verdict = parse_critic_verdict(raw_text, backend=backend)
+        if backend == "mlx" and not is_verdict_consistent(verdict):
+            verdict = parse_critic_verdict(
+                self._generate(path, context=context, backend=backend, temperature=0.2),
+                backend=backend,
+            )
+        if max(verdict.scores.values()) <= 0.0:
+            msg = "critic returned degenerate all-zero hypothesis scores"
+            raise ValueError(msg)
         if cache_path is not None:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             cache_path.write_text(
@@ -158,13 +164,19 @@ class LocalVLMCritic:
         *,
         context: str = "",
         backend: Literal["mlx", "ollama"],
+        temperature: float = 0.0,
     ) -> str:
-        prompt = _build_critic_prompt(context=context)
         if backend == "ollama":
-            return self._generate_ollama(plate_path, prompt)
-        return self._generate_mlx(plate_path, prompt)
+            return self._generate_ollama(plate_path, _build_critic_prompt(context=context))
+        return self._generate_mlx(plate_path, context=context, temperature=temperature)
 
-    def _generate_mlx(self, plate_path: Path, prompt: str) -> str:
+    def _generate_mlx(
+        self,
+        plate_path: Path,
+        *,
+        context: str = "",
+        temperature: float = 0.0,
+    ) -> str:
         # Lazy runtime import: mlx-vlm is optional and macOS-arm64 only.
         import mlx_vlm  # ruff: ignore[import-outside-top-level]
         from mlx_vlm.prompt_utils import apply_chat_template  # ruff: ignore[import-outside-top-level]
@@ -187,10 +199,12 @@ class LocalVLMCritic:
                     )
                 config = load_config(self.mlx_model)
                 self._mlx_cache = (self.mlx_model, adapter_key, model, processor, config)
-            formatted_prompt = apply_chat_template(processor, config, prompt, num_images=1)
+            messages = _build_critic_messages(context=context)
+            formatted_prompt = apply_chat_template(processor, config, messages, num_images=1)
             logits_processor = _build_verdict_logits_processor(processor)
             generate_kwargs: dict[str, object] = {
                 "max_tokens": self.max_tokens,
+                "temperature": temperature,
                 "verbose": False,
             }
             if logits_processor is not None:
@@ -338,12 +352,23 @@ def _build_verdict_logits_processor(processor: object) -> object | None:
         return None
 
 
-def _build_critic_prompt(*, context: str = "") -> str:
-    prompt = f"{CRITIC_SYSTEM_PROMPT}\n\n{CRITIC_USER_PROMPT}"
+def _build_user_prompt(*, context: str = "") -> str:
+    content = CRITIC_USER_PROMPT
     stripped_context = context.strip()
     if stripped_context:
-        prompt = f"{prompt}\n\nCandidate context:\n{stripped_context}"
-    return prompt
+        content = f"{content}\n\nCandidate context:\n{stripped_context}"
+    return content
+
+
+def _build_critic_prompt(*, context: str = "") -> str:
+    return f"{CRITIC_SYSTEM_PROMPT}\n\n{_build_user_prompt(context=context)}"
+
+
+def _build_critic_messages(*, context: str = "") -> list[dict[str, str]]:
+    return [
+        {"role": "system", "content": CRITIC_SYSTEM_PROMPT},
+        {"role": "user", "content": _build_user_prompt(context=context)},
+    ]
 
 
 def _lookup_field(record: object, names: tuple[str, ...]) -> object | None:
@@ -406,10 +431,7 @@ def _build_user_content(record: object) -> str:
     if isinstance(custom, str) and custom.strip():
         return custom.strip()
     context = _lookup_field(record, ("context", "candidate_context", "user_context"))
-    content = CRITIC_USER_PROMPT
-    if isinstance(context, str) and context.strip():
-        content = f"{content}\n\nCandidate context:\n{context.strip()}"
-    return content
+    return _build_user_prompt(context=context if isinstance(context, str) else "")
 
 
 def _build_sft_entry(record: object) -> dict[str, object]:

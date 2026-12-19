@@ -140,3 +140,15 @@ def parse_critic_verdict(raw_text: str, *, backend: str = "unknown") -> CriticVe
     except ValidationError as exc:
         msg = f"invalid critic verdict schema: {exc}"
         raise ValueError(msg) from exc
+
+
+def is_verdict_consistent(verdict: CriticVerdict) -> bool:
+    """Return True when scores, winner, and calibrated probability agree."""
+    highest = max(verdict.scores.values())
+    if highest <= 0.0:
+        return False
+    if verdict.scores[verdict.winning_hypothesis] < highest - 1e-6:
+        return False
+    return (verdict.winning_hypothesis == "archaeological_earthwork") == (
+        verdict.calibrated_arch_prob >= 0.5
+    )
