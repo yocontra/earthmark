@@ -269,10 +269,10 @@ def proposer_loss(
     fg_mask: Tensor,
     class_mask: Tensor,
     *,
-    pos_weight: float = 1.5,
+    pos_weight: float = 4.0,
     dice_weight: float = 1.0,
     ce_weight: float = 1.0,
-    neg_peak_weight: float = 0.5,
+    neg_peak_weight: float = 0.15,
     neg_peak_topk: int = 64,
 ) -> Tensor:
     """Weighted BCE plus soft Dice foreground loss plus multi-class cross entropy.

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import torch
+from scipy import ndimage
 from torch import Tensor
 
 from earthmark.models.device import resolve_device
@@ -97,8 +98,31 @@ def _inclusive_integers(rng: np.random.Generator, low: int, high: int) -> int:
     return int(rng.integers(low, high + 1))
 
 
+def _perturb_terrain(terrain: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """Apply band-wise jitter, support-band randomization, and optional smoothing."""
+    band_count = min(int(terrain.shape[0]), 7)
+    height = int(terrain.shape[-2])
+    width = int(terrain.shape[-1])
+    if band_count > 0:
+        scale = float(rng.uniform(0.95, 1.05))
+        noise = rng.normal(0.0, 0.01, size=(band_count, height, width)).astype(np.float32)
+        terrain[:band_count] = (terrain[:band_count] * scale + noise).astype(np.float32)
+    if terrain.shape[0] >= 8 and rng.random() < 0.5:
+        terrain[7] = np.float32(rng.uniform(0.25, 0.90))
+    if rng.random() < 0.25:
+        for band in range(min(int(terrain.shape[0]), 7)):
+            terrain[band] = ndimage.gaussian_filter(terrain[band], sigma=0.8).astype(np.float32)
+    if band_count > 0:
+        signed_bands = min(6, band_count)
+        if signed_bands > 0:
+            terrain[:signed_bands] = np.clip(terrain[:signed_bands], -1.0, 1.0)
+        if band_count > 6:
+            terrain[6] = np.clip(terrain[6], 0.0, 1.0)
+    return terrain
+
+
 def augment_training_sample(sample: SiteTileSample, rng: np.random.Generator) -> SiteTileSample:
-    """Apply random D4, reflect-padded translation, and terrain jitter to one sample."""
+    """Apply random D4, reflect-padded translation, and terrain perturbation to one sample."""
     terrain = _as_float_array(sample.terrain)
     fg_mask = _as_float_array(sample.fg_mask)
     class_mask = _as_long_array(sample.class_mask)
@@ -142,16 +166,7 @@ def augment_training_sample(sample: SiteTileSample, rng: np.random.Generator) ->
         aerial = _shift_reflect(aerial, dy, dx)
     fg_mask = _shift_zero(fg_mask, dy, dx)
     class_mask = _shift_zero(class_mask, dy, dx)
-    band_count = min(int(terrain.shape[0]), 7)
-    if band_count > 0:
-        scale = float(rng.uniform(0.95, 1.05))
-        noise = rng.normal(0.0, 0.01, size=(band_count, height, width)).astype(np.float32)
-        jittered = (terrain[:band_count] * scale + noise).astype(np.float32)
-        signed_bands = min(6, band_count)
-        if signed_bands > 0:
-            terrain[:signed_bands] = np.clip(jittered[:signed_bands], -1.0, 1.0)
-        if band_count > 6:
-            terrain[6] = np.clip(jittered[6], 0.0, 1.0)
+    terrain = _perturb_terrain(terrain, rng)
     terrain = np.ascontiguousarray(terrain, dtype=np.float32)
     fg_mask = np.ascontiguousarray(fg_mask, dtype=np.float32)
     class_mask = np.ascontiguousarray(class_mask, dtype=np.int64)
@@ -494,7 +509,8 @@ def _evaluate_loss(
     device: torch.device,
     *,
     batch_size: int,
-    pos_weight: float = 1.5,
+    pos_weight: float = 4.0,
+    neg_peak_weight: float = 0.15,
 ) -> float:
     model.eval()
     total = 0.0
@@ -510,6 +526,7 @@ def _evaluate_loss(
                 fg_mask,
                 class_mask,
                 pos_weight=pos_weight,
+                neg_peak_weight=neg_peak_weight,
             )
             total += float(loss.item()) * len(batch)
             seen += len(batch)
@@ -525,6 +542,7 @@ def _validate_train_args(
     grad_accum_steps: int,
     max_steps: int | None,
     pos_weight: float,
+    neg_peak_weight: float,
 ) -> None:
     if not train_samples:
         msg = "train_samples must not be empty"
@@ -544,6 +562,9 @@ def _validate_train_args(
     if not math.isfinite(pos_weight) or pos_weight <= 0.0:
         msg = f"pos_weight must be positive and finite, got {pos_weight}"
         raise ValueError(msg)
+    if not math.isfinite(neg_peak_weight) or neg_peak_weight < 0.0:
+        msg = f"neg_peak_weight must be non-negative and finite, got {neg_peak_weight}"
+        raise ValueError(msg)
     if max_steps is not None and max_steps <= 0:
         msg = f"max_steps must be positive, got {max_steps}"
         raise ValueError(msg)
@@ -561,6 +582,7 @@ def _train_one_epoch(
     max_steps: int | None,
     global_steps: int,
     pos_weight: float,
+    neg_peak_weight: float,
     augment: bool = True,
 ) -> tuple[float, int, bool]:
     model.train()
@@ -586,6 +608,7 @@ def _train_one_epoch(
             fg_mask,
             class_mask,
             pos_weight=pos_weight,
+            neg_peak_weight=neg_peak_weight,
         )
         (loss / grad_accum_steps).backward()
         pending += 1
@@ -619,7 +642,8 @@ def train_proposer(
     device: str | torch.device | None = None,
     seed: int = 0,
     max_steps: int | None = None,
-    pos_weight: float = 1.5,
+    pos_weight: float = 4.0,
+    neg_peak_weight: float = 0.15,
     save_path: str | Path | None = None,
     augment: bool = True,
 ) -> dict[str, float]:
@@ -632,6 +656,7 @@ def train_proposer(
         grad_accum_steps=grad_accum_steps,
         max_steps=max_steps,
         pos_weight=pos_weight,
+        neg_peak_weight=neg_peak_weight,
     )
     assert_site_disjoint(train_samples, val_samples)
     resolved_device = device if isinstance(device, torch.device) else resolve_device(device)
@@ -660,6 +685,7 @@ def train_proposer(
             max_steps=max_steps,
             global_steps=global_steps,
             pos_weight=pos_weight,
+            neg_peak_weight=neg_peak_weight,
             augment=augment,
         )
         val_loss = (
@@ -669,6 +695,7 @@ def train_proposer(
                 resolved_device,
                 batch_size=batch_size,
                 pos_weight=pos_weight,
+                neg_peak_weight=neg_peak_weight,
             )
             if val_samples
             else final_train_loss
@@ -694,6 +721,7 @@ def train_proposer(
             resolved_device,
             batch_size=batch_size,
             pos_weight=pos_weight,
+            neg_peak_weight=neg_peak_weight,
         )
         if val_samples
         else final_train_loss

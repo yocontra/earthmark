@@ -486,6 +486,8 @@ def test_train_proposer_accepts_pos_weight_and_steps_cosine_lr() -> None:
     assert metrics["final_lr"] == pytest.approx(1e-2 * 0.05)
     with pytest.raises(ValueError, match="pos_weight"):
         train_proposer(model, samples, [], epochs=1, device="cpu", pos_weight=0.0)
+    with pytest.raises(ValueError, match="neg_peak_weight"):
+        train_proposer(model, samples, [], epochs=1, device="cpu", neg_peak_weight=-0.1)
 
 
 def test_train_proposer_one_epoch_cpu_and_site_leakage_guard(tmp_path: Path) -> None:
@@ -639,7 +641,9 @@ def test_augment_training_sample_reflects_terrain_without_zero_borders() -> None
         assert bool((terrain[:, -1, :] > 0.0).all())
         assert bool((terrain[:, :, 0] > 0.0).all())
         assert bool((terrain[:, :, -1] > 0.0).all())
-        assert np.allclose(terrain[7], 0.5)
+        support_band = terrain[BAND_SUPPORT_LOG]
+        assert float(support_band.min()) == pytest.approx(float(support_band.max()))
+        assert 0.25 <= float(support_band.flat[0]) <= 0.90
     negative = SiteTileSample(
         sample_id="neg",
         site_id="site_neg",
@@ -725,6 +729,77 @@ def test_augment_training_sample_is_deterministic_and_preserves_types() -> None:
     assert converted.class_mask.is_contiguous()
 
 
+def test_augment_training_sample_randomizes_support_band() -> None:
+    """Band 7 is constant, either unchanged or randomized inside [0.25, 0.90]."""
+    tile = 32
+    sample = _centered_positive_sample(tile)
+    unchanged = 0
+    randomized: list[float] = []
+    for seed in range(64):
+        augmented = augment_training_sample(sample, np.random.default_rng(seed))
+        terrain = _numpy(augmented.terrain)
+        assert terrain.shape == (NUM_BANDS, tile, tile)
+        assert terrain.dtype == np.float32
+        band = terrain[BAND_SUPPORT_LOG]
+        assert np.isfinite(band).all()
+        assert float(band.min()) == float(band.max())
+        value = float(band.flat[0])
+        if value == 0.0:
+            unchanged += 1
+        else:
+            assert 0.25 <= value <= 0.90
+            randomized.append(value)
+    assert unchanged > 0
+    assert len(randomized) > 1
+    assert len(set(randomized)) > 1
+    first = augment_training_sample(sample, np.random.default_rng(123))
+    second = augment_training_sample(sample, np.random.default_rng(123))
+    assert np.array_equal(_numpy(first.terrain), _numpy(second.terrain))
+
+
+def test_augment_training_sample_gaussian_smoothing_is_safe() -> None:
+    """Smoothing branch returns finite, contiguous float32 arrays of the same shape."""
+    tile = 32
+    base = _centered_positive_sample(tile)
+    terrain_array = np.zeros((NUM_BANDS, tile, tile), dtype=np.float32)
+    rows, columns = np.indices((tile, tile))
+    terrain_array[0] = (((rows + columns) % 2) * 2.0 - 1.0).astype(np.float32)
+    terrain_array[6] = 0.5
+    sample = SiteTileSample(
+        sample_id=base.sample_id,
+        site_id=base.site_id,
+        terrain=torch.from_numpy(terrain_array),
+        fg_mask=base.fg_mask,
+        class_mask=base.class_mask,
+        mean_slope_deg=base.mean_slope_deg,
+        mean_elevation_m=base.mean_elevation_m,
+        curvature_std=base.curvature_std,
+        is_positive=base.is_positive,
+    )
+    smoothed_seen = False
+    unsmoothed_seen = False
+    for seed in range(32):
+        augmented = augment_training_sample(sample, np.random.default_rng(seed))
+        assert isinstance(augmented.terrain, torch.Tensor)
+        assert augmented.terrain.dtype == torch.float32
+        assert augmented.terrain.is_contiguous()
+        array = _numpy(augmented.terrain)
+        assert array.shape == (NUM_BANDS, tile, tile)
+        assert array.dtype == np.float32
+        assert np.isfinite(array).all()
+        assert not np.isnan(array).any()
+        assert float(array[:6].min()) >= -1.0
+        assert float(array[:6].max()) <= 1.0
+        assert float(array[6].min()) >= 0.0
+        assert float(array[6].max()) <= 1.0
+        if float(np.abs(array[0]).max()) < 0.5:
+            smoothed_seen = True
+        else:
+            unsmoothed_seen = True
+    assert smoothed_seen
+    assert unsmoothed_seen
+
+
 def test_proposer_loss_negative_topk_suppression() -> None:
     """Negative-tile top-k penalty strongly punishes a localized high-logit blob."""
     fg_logits = torch.full((1, 1, 32, 32), -5.0, dtype=torch.float32, requires_grad=True)
@@ -746,10 +821,10 @@ def test_proposer_loss_negative_topk_suppression() -> None:
         class_logits,
         fg_mask,
         class_mask,
-        pos_weight=1.5,
+        pos_weight=4.0,
     )
     assert torch.isfinite(suppressed)
-    assert float((suppressed - baseline).detach()) > 1.0
+    assert float((suppressed - baseline).detach()) > 0.5
     assert torch.allclose(suppressed.detach(), explicit.detach())
     huge_topk = proposer_loss(
         fg_logits,
@@ -804,3 +879,49 @@ def test_proposer_loss_negative_topk_suppression() -> None:
             class_mask,
             neg_peak_topk=0,
         )
+
+
+def test_proposer_loss_defaults_use_rebalanced_weights() -> None:
+    """Default pos_weight is 4.0 and default neg_peak_weight is 0.15."""
+    fg_logits = torch.full((1, 1, 16, 16), -2.0, dtype=torch.float32)
+    with torch.no_grad():
+        fg_logits[0, 0, 4:8, 4:8] = 3.0
+    class_logits = torch.zeros(1, len(CLASS_NAMES), 16, 16, dtype=torch.float32)
+    class_mask = torch.zeros(1, 16, 16, dtype=torch.long)
+    positive_mask = torch.zeros(1, 1, 16, 16, dtype=torch.float32)
+    positive_mask[0, 0, 4:8, 4:8] = 1.0
+    positive_default = proposer_loss(fg_logits, class_logits, positive_mask, class_mask)
+    positive_new = proposer_loss(
+        fg_logits,
+        class_logits,
+        positive_mask,
+        class_mask,
+        pos_weight=4.0,
+    )
+    positive_old = proposer_loss(
+        fg_logits,
+        class_logits,
+        positive_mask,
+        class_mask,
+        pos_weight=1.5,
+    )
+    assert torch.allclose(positive_default, positive_new)
+    assert not torch.allclose(positive_default, positive_old)
+    negative_mask = torch.zeros(1, 1, 16, 16, dtype=torch.float32)
+    negative_default = proposer_loss(fg_logits, class_logits, negative_mask, class_mask)
+    negative_new = proposer_loss(
+        fg_logits,
+        class_logits,
+        negative_mask,
+        class_mask,
+        neg_peak_weight=0.15,
+    )
+    negative_old = proposer_loss(
+        fg_logits,
+        class_logits,
+        negative_mask,
+        class_mask,
+        neg_peak_weight=0.5,
+    )
+    assert torch.allclose(negative_default, negative_new)
+    assert not torch.allclose(negative_default, negative_old)
