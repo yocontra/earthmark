@@ -70,6 +70,7 @@ type HypothesisScores = dict[str, float]
 
 STACK_BAND_COUNT: Final = 8
 PREVIEW_PLATE_LRM_BAND: Final = 1
+ENCLOSURE_CLASS_NAMES: frozenset[str] = frozenset({"stone_ring", "rectangular_compound"})
 
 _PREFIXES: Final = ("model.", "module.", "student.", "terrain_encoder.")
 CRITIC_BACKENDS: Final = frozenset({"none", "auto", "mlx", "ollama"})
@@ -628,6 +629,49 @@ def _planted_aug_sample(
     )
 
 
+def _planted_crop_origin(
+    *,
+    full_size: int,
+    size: int,
+    center_yx: tuple[float, float] | None,
+    jitter: tuple[int, int],
+) -> tuple[int, int]:
+    max_origin = full_size - size
+    if center_yx is None:
+        return ((max_origin // 2), (max_origin // 2))
+    row_origin = round(center_yx[0]) - size // 2 + jitter[0]
+    col_origin = round(center_yx[1]) - size // 2 + jitter[1]
+    return (
+        min(max(row_origin, 0), max_origin),
+        min(max(col_origin, 0), max_origin),
+    )
+
+
+def _shift_planted_features(
+    features: Sequence[PlantedFeature],
+    *,
+    y0: int,
+    x0: int,
+    size: int,
+) -> list[PlantedFeature]:
+    shifted: list[PlantedFeature] = []
+    for feature in features:
+        center_row = feature.center_yx[0] - y0
+        center_col = feature.center_yx[1] - x0
+        if 0.0 <= center_row < size and 0.0 <= center_col < size:
+            shifted.append(replace(feature, center_yx=(center_row, center_col)))
+    return shifted
+
+
+def _planted_crop_jitter(*, seed: int, index: int, size: int) -> tuple[int, int]:
+    rng = np.random.default_rng(seed + index * 7919 + 13)
+    limit = size // 6
+    return (
+        int(rng.integers(-limit, limit + 1)),
+        int(rng.integers(-limit, limit + 1)),
+    )
+
+
 def build_planted_aug_samples(
     count: int,
     *,
@@ -641,6 +685,12 @@ def build_planted_aug_samples(
     decoys, density stratum ``>=5``) and ``count // 3`` negative tiles
     (alternating decoy-only and bare gentle-hill terrain). ``aerial`` is
     always ``None`` so terrain-only robustness is reinforced.
+
+    Odd positive indices plant features on a full-scale ``>= 512`` tile and crop
+    a ``size`` window centered on the cycling positive feature, matching the
+    physical extents used by ``planted-bench``. Even indices stay compact.
+    Decoy-only negatives alternate compact (``index % 4 == 0``) and full-scale
+    cropped around a decoy (``index % 4 == 2``).
     """
     if count < 0:
         msg = f"count must be non-negative, got {count}"
@@ -651,35 +701,67 @@ def build_planted_aug_samples(
     if not math.isfinite(resolution_m) or resolution_m <= 0.0:
         msg = f"resolution_m must be positive and finite, got {resolution_m}"
         raise ValueError(msg)
+    full_size = max(size * 2, 512)
     samples: list[SiteTileSample] = []
     for index in range(count):
-        base_dem = generate_synthetic_hill_dem(
-            size=size,
-            resolution_m=resolution_m,
-            seed=seed + index,
-            relief_m=1.0,
-        )
-        tile = inject_planted_features(
-            base_dem,
-            tile_id=f"planted_aug_{index:03d}",
-            resolution_m=resolution_m,
-            density_stratum=">=5",
-            seed=seed + index,
-        )
+        features: Sequence[PlantedFeature]
+        if index % 2 == 0:
+            base_dem = generate_synthetic_hill_dem(
+                size=size,
+                resolution_m=resolution_m,
+                seed=seed + index,
+                relief_m=1.0,
+            )
+            tile = inject_planted_features(
+                base_dem,
+                tile_id=f"planted_aug_{index:03d}",
+                resolution_m=resolution_m,
+                density_stratum=">=5",
+                seed=seed + index,
+            )
+            observed_dem = tile.dem_observed
+            support = tile.support_pts_m2
+            features = tile.features
+        else:
+            base_dem = generate_synthetic_hill_dem(
+                size=full_size,
+                resolution_m=resolution_m,
+                seed=seed + index,
+                relief_m=1.0,
+            )
+            tile = inject_planted_features(
+                base_dem,
+                tile_id=f"planted_aug_{index:03d}",
+                resolution_m=resolution_m,
+                density_stratum=">=5",
+                seed=seed + index,
+            )
+            positives = [feature for feature in tile.features if feature.is_positive]
+            target = positives[(index // 2) % len(positives)] if positives else None
+            y0, x0 = _planted_crop_origin(
+                full_size=full_size,
+                size=size,
+                center_yx=target.center_yx if target is not None else None,
+                jitter=_planted_crop_jitter(seed=seed, index=index, size=size),
+            )
+            observed_dem = tile.dem_observed[y0 : y0 + size, x0 : x0 + size]
+            support = tile.support_pts_m2[y0 : y0 + size, x0 : x0 + size]
+            features = _shift_planted_features(tile.features, y0=y0, x0=x0, size=size)
         samples.append(
             _planted_aug_sample(
                 sample_id=f"planted_aug_{index:03d}",
-                observed_dem=tile.dem_observed,
-                support=tile.support_pts_m2,
-                features=tile.features,
+                observed_dem=observed_dem,
+                support=support,
+                features=features,
                 resolution_m=resolution_m,
                 is_positive=True,
             )
         )
     negative_seed_offset = 10_000
     for index in range(count // 3):
+        base_size = full_size if index % 4 == 2 else size
         base_dem = generate_synthetic_hill_dem(
-            size=size,
+            size=base_size,
             resolution_m=resolution_m,
             seed=seed + negative_seed_offset + index,
             relief_m=1.0,
@@ -693,9 +775,26 @@ def build_planted_aug_samples(
                 positive_kinds=(),
                 seed=seed + negative_seed_offset + index,
             )
-            observed_dem = tile.dem_observed
-            support = tile.support_pts_m2
-            features: Sequence[PlantedFeature] = tile.features
+            if index % 4 == 2:
+                decoys = list(tile.features)
+                target = decoys[(index // 4) % len(decoys)] if decoys else None
+                y0, x0 = _planted_crop_origin(
+                    full_size=full_size,
+                    size=size,
+                    center_yx=target.center_yx if target is not None else None,
+                    jitter=_planted_crop_jitter(
+                        seed=seed + negative_seed_offset,
+                        index=index,
+                        size=size,
+                    ),
+                )
+                observed_dem = tile.dem_observed[y0 : y0 + size, x0 : x0 + size]
+                support = tile.support_pts_m2[y0 : y0 + size, x0 : x0 + size]
+                features = _shift_planted_features(tile.features, y0=y0, x0=x0, size=size)
+            else:
+                observed_dem = tile.dem_observed
+                support = tile.support_pts_m2
+                features = tile.features
         else:
             observed_dem = base_dem
             support = None
@@ -2282,6 +2381,7 @@ def _evaluate_box(
         section=section,
         vectors=vectors,
         geometry=geometry,
+        require_closure=box.class_name in ENCLOSURE_CLASS_NAMES,
     )
     return decision, section
 
