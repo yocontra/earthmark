@@ -39,7 +39,7 @@ from earthmark.pipeline.ingest import (
     find_matching_ept_urls,
     load_ept_index,
 )
-from earthmark.sources import US3DEP
+from earthmark.sources import US3DEP, VetoLayers
 from earthmark.terrain import CrossSectionReport, derive_fixed_metric_stack
 
 RESOLUTION_M = 0.5
@@ -2146,3 +2146,101 @@ def test_build_planted_aug_samples_localized_positive_masks_and_disjoint_sites()
     assert_site_disjoint(positives[:2], positives[2:], negatives)
     with pytest.raises(ValueError, match="site_id leakage"):
         assert_site_disjoint(positives[:1], positives[:1])
+
+
+def test_build_planted_aug_samples_multiscale_shapes_and_masks() -> None:
+    """Multi-scale planted tiles keep exact shapes and non-empty/zero masks."""
+    samples = build_planted_aug_samples(8, size=64, resolution_m=RESOLUTION_M, seed=7)
+    positives = [sample for sample in samples if sample.is_positive]
+    negatives = [sample for sample in samples if not sample.is_positive]
+    assert len(positives) == 8
+    assert len(negatives) == 2
+    assert [sample.sample_id for sample in positives] == [
+        f"planted_aug_{index:03d}" for index in range(8)
+    ]
+    assert [sample.sample_id for sample in negatives] == [
+        f"planted_aug_neg_{index:03d}" for index in range(2)
+    ]
+    for sample in samples:
+        terrain = np.asarray(sample.terrain, dtype=np.float32)
+        fg_mask = np.asarray(cast("np.ndarray", sample.fg_mask), dtype=np.float64)
+        class_mask = np.asarray(cast("np.ndarray", sample.class_mask), dtype=np.int64)
+        assert terrain.shape == (8, 64, 64)
+        assert fg_mask.shape == (64, 64)
+        assert class_mask.shape == (64, 64)
+        if sample.is_positive:
+            assert bool(fg_mask.any())
+            assert int(np.count_nonzero(fg_mask > 0.5)) > 0
+        else:
+            assert not bool(fg_mask.any())
+            assert not bool(class_mask.any())
+
+    cycling_classes = (
+        CLASS_NAMES.index("enclosure"),
+        CLASS_NAMES.index("compound"),
+        CLASS_NAMES.index("mound"),
+        CLASS_NAMES.index("linear_earthwork"),
+    )
+    for offset, index in enumerate((1, 3, 5, 7)):
+        sample = positives[index]
+        class_mask = np.asarray(cast("np.ndarray", sample.class_mask), dtype=np.int64)
+        assert cycling_classes[offset] in {int(value) for value in np.unique(class_mask)}
+
+
+def test_evaluate_box_closure_requires_enclosure_class() -> None:
+    """Closure veto fires for enclosures on a solid mound, not for mound class."""
+    size = 128
+    rows, cols = np.mgrid[0:size, 0:size]
+    center = (size - 1) / 2.0
+    mound = 1000.0 + 1.5 * np.exp(-(((rows - center) ** 2 + (cols - center) ** 2) / (2.0 * 6.0**2)))
+    flat = np.full(mound.shape, 1000.0, dtype=np.float64)
+    support = np.full(mound.shape, 8.0, dtype=np.float64)
+    terrain = np.zeros((8, size, size), dtype=np.float32)
+
+    def _tile(dem: np.ndarray) -> infer_module._EvalTile:
+        return infer_module._EvalTile(
+            site_id="closure_site",
+            role="test",
+            lat=35.0,
+            lon=-111.0,
+            bounds_32612=(0.0, 0.0, 64.0, 64.0),
+            resolution_m=RESOLUTION_M,
+            dem_path=None,
+            dem=dem,
+            terrain=terrain,
+            support=support,
+            aerial=None,
+            vectors_dir=None,
+            sensitivity="public",
+            references=(),
+        )
+
+    def _box(class_name: str) -> ProposerBox:
+        return ProposerBox(
+            bbox_yx=(center - 16.0, center - 16.0, center + 16.0, center + 16.0),
+            center_yx=(center, center),
+            radius_m=12.0,
+            score=0.9,
+            class_name=class_name,
+            area_m2=math.pi * 12.0 * 12.0,
+        )
+
+    vectors = VetoLayers()
+    ring_decision, _ = infer_module._evaluate_box(
+        _tile(mound),
+        _box("stone_ring"),
+        vectors=vectors,
+    )
+    assert "low_enclosure_closure" in ring_decision.reasons
+    mound_decision, _ = infer_module._evaluate_box(
+        _tile(mound),
+        _box("mound"),
+        vectors=vectors,
+    )
+    assert "low_enclosure_closure" not in mound_decision.reasons
+    flat_decision, _ = infer_module._evaluate_box(
+        _tile(flat),
+        _box("mound"),
+        vectors=vectors,
+    )
+    assert "insufficient_relief" in flat_decision.reasons
