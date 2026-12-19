@@ -250,13 +250,13 @@ def proposer_loss(
     fg_mask: Tensor,
     class_mask: Tensor,
     *,
-    pos_weight: float = 6.0,
+    pos_weight: float = 2.0,
     dice_weight: float = 1.0,
     ce_weight: float = 1.0,
 ) -> Tensor:
     """Weighted BCE plus soft Dice foreground loss plus multi-class cross entropy."""
-    if pos_weight <= 0.0:
-        msg = f"pos_weight must be positive, got {pos_weight}"
+    if not math.isfinite(pos_weight) or pos_weight <= 0.0:
+        msg = f"pos_weight must be positive and finite, got {pos_weight}"
         raise ValueError(msg)
     target = fg_mask.to(dtype=fg_logits.dtype)
     if target.ndim == fg_logits.ndim - 1:

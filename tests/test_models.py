@@ -374,6 +374,90 @@ def test_hard_negative_bank_rejects_positives_and_draws_wide_area() -> None:
     assert all(sample.sample_id == "wide" for sample in wide_drawn)
 
 
+def test_dino_cv_trainer_warmup_and_cosine_schedule() -> None:
+    """Optional schedule warms up linearly, then decays cosine to the floor."""
+    model = DinoCVModel(
+        backbone_name="resnet18",
+        in_channels=8,
+        embedding_dim=16,
+        hidden_dim=32,
+    )
+    trainer = DinoCVTrainer(
+        model,
+        lr=1e-3,
+        device="cpu",
+        total_epochs=4,
+        warmup_epochs=2,
+    )
+    assert trainer.lr_at_epoch(0) == pytest.approx(5e-4)
+    assert trainer.lr_at_epoch(1) == pytest.approx(1e-3)
+    assert trainer.lr_at_epoch(3) < 1e-3
+    assert trainer.lr_at_epoch(3) > 5e-5
+    assert trainer.lr_at_epoch(4) == pytest.approx(5e-5)
+    constant = DinoCVTrainer(model, lr=1e-3, device="cpu")
+    assert constant.lr_at_epoch(3) == pytest.approx(1e-3)
+
+
+def test_dino_cv_model_rejects_invalid_temperatures_and_momentum() -> None:
+    """Temperatures must be finite and positive and center momentum in [0, 1]."""
+    with pytest.raises(ValueError, match="teacher_temp"):
+        DinoCVModel(
+            backbone_name="resnet18",
+            in_channels=8,
+            embedding_dim=16,
+            hidden_dim=32,
+            teacher_temp=0.0,
+        )
+    with pytest.raises(ValueError, match="student_temp"):
+        DinoCVModel(
+            backbone_name="resnet18",
+            in_channels=8,
+            embedding_dim=16,
+            hidden_dim=32,
+            student_temp=math.nan,
+        )
+    with pytest.raises(ValueError, match="center_momentum"):
+        DinoCVModel(
+            backbone_name="resnet18",
+            in_channels=8,
+            embedding_dim=16,
+            hidden_dim=32,
+            center_momentum=1.5,
+        )
+
+
+def test_train_proposer_accepts_pos_weight_and_steps_cosine_lr() -> None:
+    """train_proposer forwards pos_weight and anneals LR from lr to lr * 0.05."""
+    torch.manual_seed(0)
+    model = _tiny_proposer(aerial_backbone=None)
+    samples = [
+        _sample(
+            "tr_pos",
+            "site_a",
+            positive=True,
+            fg_pixels=16,
+            class_value=1,
+            tile=64,
+        ),
+        _sample("tr_neg", "site_b", positive=False, tile=64),
+    ]
+    metrics = train_proposer(
+        model,
+        samples,
+        [],
+        epochs=2,
+        batch_size=2,
+        lr=1e-2,
+        device="cpu",
+        seed=0,
+        pos_weight=3.5,
+    )
+    assert math.isfinite(metrics["train_loss"])
+    assert metrics["final_lr"] == pytest.approx(1e-2 * 0.05)
+    with pytest.raises(ValueError, match="pos_weight"):
+        train_proposer(model, samples, [], epochs=1, device="cpu", pos_weight=0.0)
+
+
 def test_train_proposer_one_epoch_cpu_and_site_leakage_guard(tmp_path: Path) -> None:
     """One-epoch CPU proposer training returns finite losses and rejects site leakage."""
     torch.manual_seed(0)

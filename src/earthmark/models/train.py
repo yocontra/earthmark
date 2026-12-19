@@ -357,6 +357,7 @@ def _evaluate_loss(
     device: torch.device,
     *,
     batch_size: int,
+    pos_weight: float = 2.0,
 ) -> float:
     model.eval()
     total = 0.0
@@ -371,6 +372,7 @@ def _evaluate_loss(
                 output.class_logits,
                 fg_mask,
                 class_mask,
+                pos_weight=pos_weight,
             )
             total += float(loss.item()) * len(batch)
             seen += len(batch)
@@ -385,6 +387,7 @@ def _validate_train_args(
     lr: float,
     grad_accum_steps: int,
     max_steps: int | None,
+    pos_weight: float,
 ) -> None:
     if not train_samples:
         msg = "train_samples must not be empty"
@@ -400,6 +403,9 @@ def _validate_train_args(
         raise ValueError(msg)
     if lr <= 0.0:
         msg = f"lr must be positive, got {lr}"
+        raise ValueError(msg)
+    if not math.isfinite(pos_weight) or pos_weight <= 0.0:
+        msg = f"pos_weight must be positive and finite, got {pos_weight}"
         raise ValueError(msg)
     if max_steps is not None and max_steps <= 0:
         msg = f"max_steps must be positive, got {max_steps}"
@@ -417,6 +423,7 @@ def _train_one_epoch(
     rng: np.random.Generator,
     max_steps: int | None,
     global_steps: int,
+    pos_weight: float,
 ) -> tuple[float, int, bool]:
     model.train()
     order = rng.permutation(len(train_samples))
@@ -435,6 +442,7 @@ def _train_one_epoch(
             output.class_logits,
             fg_mask,
             class_mask,
+            pos_weight=pos_weight,
         )
         (loss / grad_accum_steps).backward()
         pending += 1
@@ -468,6 +476,7 @@ def train_proposer(
     device: str | torch.device | None = None,
     seed: int = 0,
     max_steps: int | None = None,
+    pos_weight: float = 2.0,
     save_path: str | Path | None = None,
 ) -> dict[str, float]:
     """Run the site-disjoint local proposer training loop and restore the best-val state."""
@@ -478,6 +487,7 @@ def train_proposer(
         lr=lr,
         grad_accum_steps=grad_accum_steps,
         max_steps=max_steps,
+        pos_weight=pos_weight,
     )
     assert_site_disjoint(train_samples, val_samples)
     resolved_device = device if isinstance(device, torch.device) else resolve_device(device)
@@ -485,6 +495,11 @@ def train_proposer(
     rng = np.random.default_rng(seed)
     trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer,
+        T_max=epochs,
+        eta_min=lr * 0.05,
+    )
     best_val_loss = math.inf
     best_state: dict[str, Tensor] | None = None
     final_train_loss = math.inf
@@ -500,9 +515,16 @@ def train_proposer(
             rng=rng,
             max_steps=max_steps,
             global_steps=global_steps,
+            pos_weight=pos_weight,
         )
         val_loss = (
-            _evaluate_loss(model, val_samples, resolved_device, batch_size=batch_size)
+            _evaluate_loss(
+                model,
+                val_samples,
+                resolved_device,
+                batch_size=batch_size,
+                pos_weight=pos_weight,
+            )
             if val_samples
             else final_train_loss
         )
@@ -511,6 +533,7 @@ def train_proposer(
             best_state = {
                 name: tensor.detach().clone() for name, tensor in model.state_dict().items()
             }
+        scheduler.step()
         if stop_early or (max_steps is not None and global_steps >= max_steps):
             break
     if best_state is not None:
@@ -520,7 +543,13 @@ def train_proposer(
         target.parent.mkdir(parents=True, exist_ok=True)
         torch.save(best_state if best_state is not None else model.state_dict(), target)
     final_val_loss = (
-        _evaluate_loss(model, val_samples, resolved_device, batch_size=batch_size)
+        _evaluate_loss(
+            model,
+            val_samples,
+            resolved_device,
+            batch_size=batch_size,
+            pos_weight=pos_weight,
+        )
         if val_samples
         else final_train_loss
     )
@@ -530,4 +559,5 @@ def train_proposer(
         "best_val_loss": float(best_val_loss),
         "steps": float(global_steps),
         "epochs": float(epochs),
+        "final_lr": float(optimizer.param_groups[0]["lr"]),
     }

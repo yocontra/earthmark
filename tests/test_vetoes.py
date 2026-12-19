@@ -185,6 +185,27 @@ def test_smooth_ring_not_flagged_as_striping() -> None:
     assert striping_ratio <= thresholds.max_striping_ratio
 
 
+def test_tilted_natural_hill_not_flagged_as_striping() -> None:
+    dem = _ring_dem()
+    _, x_m = _grid_meters()
+    tilt = math.tan(math.radians(10.0)) * x_m
+    _, striping_ratio = detect_seam_and_striping(dem + tilt)
+    assert striping_ratio < 8.0
+
+
+def test_periodic_sine_artifact_exceeds_striping_threshold() -> None:
+    rows, cols = np.mgrid[0:WINDOW_SIZE, 0:WINDOW_SIZE].astype(np.float64)
+    dem = 0.25 * np.sin(2.0 * np.pi * cols / 4.0) + 0.01 * rows
+    _, striping_ratio = detect_seam_and_striping(dem)
+    assert striping_ratio > 12.0
+    decision = VetoStack().evaluate(
+        dem,
+        support_pts_m2=8.0,
+        radius_m=RING_RADIUS_M,
+    )
+    assert "periodic_striping" in decision.reasons
+
+
 @pytest.mark.parametrize(
     ("layer", "geometry"),
     [
