@@ -18,7 +18,7 @@ from typer.testing import CliRunner
 from earthmark.cli import app
 from earthmark.evidence import EvidenceLedger
 from earthmark.jsonio import read_json, write_json
-from earthmark.models import DinoCVModel, DualStreamProposer, ProposerBox
+from earthmark.models import DinoCVModel, DualStreamProposer, ProposerBox, SiteTileSample
 from earthmark.pipeline import SitePlan, cluster_label_polygons, split_leakage_polygons
 from earthmark.pipeline import infer as infer_module
 from earthmark.pipeline import ingest as ingest_module
@@ -179,6 +179,47 @@ def test_load_ssl_encoder_weights_into_proposer(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="no SSL terrain encoder weights matched"):
         load_ssl_encoder_weights(other, checkpoint)
+
+
+def test_mine_false_positives_moves_model_to_target_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hard-negative mining moves the proposer onto the inference device first."""
+    model = DualStreamProposer(
+        terrain_backbone="resnet18",
+        aerial_backbone=None,
+        pretrained=False,
+        hidden_dim=16,
+    )
+    original_to = model.to
+    moved_to: list[tuple[Any, ...]] = []
+
+    def spy_to(*args: Any, **kwargs: Any) -> DualStreamProposer:
+        moved_to.append(args)
+        return original_to(*args, **kwargs)
+
+    monkeypatch.setattr(model, "to", spy_to)
+    sample = SiteTileSample(
+        sample_id="neg_0",
+        site_id="site_0",
+        terrain=torch.zeros(8, 8, 8, dtype=torch.float32),
+        fg_mask=torch.zeros(1, 8, 8, dtype=torch.float32),
+        class_mask=torch.zeros(8, 8, dtype=torch.long),
+        mean_slope_deg=5.0,
+        mean_elevation_m=1500.0,
+        curvature_std=0.1,
+        is_positive=False,
+    )
+    device = torch.device("cpu")
+    infer_module._mine_false_positives(
+        model,
+        [sample],
+        device=device,
+        score_threshold=0.5,
+        max_keep=4,
+        round_index=0,
+    )
+    assert moved_to == [(device,)]
 
 
 def test_build_critic_routes_mlx_model_to_mlx_model_kwarg() -> None:

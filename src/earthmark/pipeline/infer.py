@@ -218,6 +218,7 @@ def _predict_tile_boxes(
     score_threshold: float,
     device: torch.device,
 ) -> list[ProposerBox]:
+    model.to(device)
     model.eval()
     terrain_batch = terrain.to(device=device, dtype=torch.float32)
     if terrain_batch.ndim == 3:
@@ -310,6 +311,7 @@ def _mine_false_positives(
 ) -> list[SiteTileSample]:
     if max_keep <= 0:
         return []
+    model.to(device)
     model.eval()
     mined: list[tuple[float, str, SiteTileSample]] = []
     with torch.no_grad():
