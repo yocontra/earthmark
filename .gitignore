@@ -12,6 +12,7 @@ __pycache__/
 *.egg-info/
 data_v2/
 runs_v2/
+release/
 
 # Tooling caches
 .pytest_cache/
