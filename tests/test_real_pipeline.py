@@ -380,6 +380,24 @@ def test_cli_build_vlm_sft_from_synthetic_train_manifest(tmp_path: Path) -> None
     images: set[str] = set()
     for record in records:
         entry = _as_dict(record)
+        context = cast("str", entry["context"])
+        assert "positive=" not in context
+        for token in (
+            "site=",
+            "max_delta_z_m=",
+            "mean_rim_relief_m=",
+            "interior_delta_z_m=",
+            "closure_ratio=",
+            "mean_slope_deg=",
+            "support_pts_m2=",
+            "lrm_max_residual_m=",
+        ):
+            assert token in context
+        assert re.search(r"max_delta_z_m=-?\d+\.\d{3}", context)
+        assert re.search(r"closure_ratio=\d+\.\d{2}", context)
+        assert re.search(r"mean_slope_deg=\d+\.\d{2}", context)
+        assert re.search(r"support_pts_m2=\d+\.\d{2}", context)
+        assert re.search(r"lrm_max_residual_m=-?\d+\.\d{3}", context)
         verdict = _as_dict(entry["verdict"])
         observations = [cast("str", item) for item in _as_list(verdict["evidence_observations"])]
         assert observations
@@ -432,6 +450,10 @@ def test_cli_build_vlm_sft_from_synthetic_train_manifest(tmp_path: Path) -> None
         messages = _as_list(entry["messages"])
         roles = [_as_dict(message)["role"] for message in messages]
         assert roles == ["system", "user", "assistant"]
+        user_content = cast("str", _as_dict(messages[1])["content"])
+        assert "positive=" not in user_content
+        assert "max_delta_z_m=" in user_content
+        assert "lrm_max_residual_m=" in user_content
         verdict = _as_dict(json.loads(cast("str", _as_dict(messages[2])["content"])))
         assert verdict["backend"] == "plate_sft"
 
@@ -644,6 +666,24 @@ def test_cli_run_eval_offline_end_to_end(
     assert int(cast("int", summary["evidence_records"])) == 3
     assert int(cast("int", summary["public_catalog_records"])) == 2
     assert int(cast("int", summary["public_catalog_withheld"])) == 1
+    by_site = _as_dict(summary["by_site"])
+    assert set(by_site) == {"test_public_ring", "test_restricted_ring", "neg_control_ring"}
+    for site_id in ("test_public_ring", "test_restricted_ring"):
+        site = _as_dict(by_site[site_id])
+        assert site["role"] == "test"
+        assert int(cast("int", site["n_decoded"])) == 1
+        assert int(cast("int", site["n_veto_passed"])) == 1
+        assert int(cast("int", site["n_matched"])) == 1
+        assert int(cast("int", site["n_critic_verdicts"])) == 0
+        assert int(cast("int", site["n_critic_failures"])) == 0
+        assert float(cast("float", site["max_score"])) == pytest.approx(0.91)
+    negative = _as_dict(by_site["neg_control_ring"])
+    assert negative["role"] == "negative_control"
+    assert int(cast("int", negative["n_decoded"])) == 1
+    assert int(cast("int", negative["n_veto_passed"])) == 1
+    assert int(cast("int", negative["n_matched"])) == 0
+    assert int(cast("int", negative["n_critic_verdicts"])) == 0
+    assert float(cast("float", negative["max_score"])) == pytest.approx(0.91)
 
 
 def test_run_site_evaluation_handles_critic_value_error(
@@ -743,10 +783,12 @@ def test_run_site_evaluation_handles_critic_value_error(
             )
         ]
 
+    seen_contexts: list[str] = []
+
     class _StubCritic:
         @staticmethod
         def judge_plate(plate_path: Path | str, *, context: str = "") -> CriticVerdict:
-            del context
+            seen_contexts.append(context)
             if "test_a_ring" in Path(plate_path).name:
                 msg = "malformed critic verdict JSON"
                 raise ValueError(msg)
@@ -793,6 +835,34 @@ def test_run_site_evaluation_handles_critic_value_error(
     assert int(cast("int", persisted["n_critic_failures"])) == 1
     expected_warning = "critic failed for candidate test_a_ring__c000"
     assert any(expected_warning in record.message for record in caplog.records)
+    assert len(seen_contexts) == 2
+    for context in seen_contexts:
+        assert "candidate=" in context
+        assert "class=enclosure" in context
+        assert "score=0.910" in context
+        for token in (
+            "max_delta_z_m=",
+            "mean_rim_relief_m=",
+            "interior_delta_z_m=",
+            "closure_ratio=",
+            "mean_slope_deg=",
+            "support_pts_m2=",
+            "lrm_max_residual_m=",
+        ):
+            assert token in context
+        assert re.search(r"max_delta_z_m=-?\d+\.\d{3}", context)
+        assert re.search(r"closure_ratio=\d+\.\d{2}", context)
+        assert re.search(r"mean_slope_deg=\d+\.\d{2}", context)
+        assert re.search(r"support_pts_m2=\d+\.\d{2}", context)
+        assert re.search(r"lrm_max_residual_m=-?\d+\.\d{3}", context)
+    site_breakdown = _as_dict(persisted["by_site"])
+    assert set(site_breakdown) == {"test_a_ring", "test_b_ring"}
+    site_a = _as_dict(site_breakdown["test_a_ring"])
+    assert int(cast("int", site_a["n_critic_failures"])) == 1
+    assert int(cast("int", site_a["n_critic_verdicts"])) == 0
+    site_b = _as_dict(site_breakdown["test_b_ring"])
+    assert int(cast("int", site_b["n_critic_verdicts"])) == 1
+    assert int(cast("int", site_b["n_matched"])) == 1
     ledger = EvidenceLedger(out / "evidence.jsonl")
     records = ledger.read_all(verify=True)
     assert len(records) == 2

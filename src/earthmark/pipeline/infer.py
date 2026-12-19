@@ -1065,6 +1065,45 @@ def _load_sft_entry(
     }
 
 
+def _lrm_max_residual_m(stack: NDArray[np.float32]) -> float:
+    cfg = FixedMetricConfig()
+    return float(
+        np.max(np.asarray(stack[PREVIEW_PLATE_LRM_BAND], dtype=np.float64))
+        * cfg.clips_m[PREVIEW_PLATE_LRM_BAND]
+    )
+
+
+def _format_candidate_context(
+    *,
+    site_id: str,
+    class_name: str,
+    section: CrossSectionReport,
+    support_pts_m2: float,
+    lrm_max_residual_m: float,
+    candidate_id: str | None = None,
+    score: float | None = None,
+) -> str:
+    """Format the label-free measured candidate context shared by SFT and evaluation."""
+    parts: list[str] = []
+    if candidate_id is not None:
+        parts.append(f"candidate={candidate_id}")
+    parts.extend((f"site={site_id}", f"class={class_name}"))
+    if score is not None:
+        parts.append(f"score={score:.3f}")
+    parts.extend(
+        (
+            f"max_delta_z_m={section.max_delta_z_m:.3f}",
+            f"mean_rim_relief_m={section.mean_rim_relief_m:.3f}",
+            f"interior_delta_z_m={section.interior_delta_z_m:.3f}",
+            f"closure_ratio={section.closure_ratio:.2f}",
+            f"mean_slope_deg={section.mean_slope_deg:.2f}",
+            f"support_pts_m2={support_pts_m2:.2f}",
+            f"lrm_max_residual_m={lrm_max_residual_m:.3f}",
+        )
+    )
+    return " ".join(parts)
+
+
 def build_vlm_sft_from_train_manifest(
     train_manifest: Path,
     out_dir: Path,
@@ -1139,10 +1178,7 @@ def build_vlm_sft_from_train_manifest(
         )
         cfg = FixedMetricConfig()
         mean_slope_deg = float(np.mean(np.asarray(stack[6], dtype=np.float64)) * cfg.slope_max_deg)
-        lrm_max_residual_m = float(
-            np.max(np.asarray(stack[PREVIEW_PLATE_LRM_BAND], dtype=np.float64))
-            * cfg.clips_m[PREVIEW_PLATE_LRM_BAND]
-        )
+        lrm_max_residual_m = _lrm_max_residual_m(stack)
         if support is not None:
             clean_support = np.where(np.isfinite(support), np.maximum(support, 0.0), 0.0)
             mean_support_pts_m2 = float(np.mean(clean_support))
@@ -1172,10 +1208,15 @@ def build_vlm_sft_from_train_manifest(
             mean_elevation_m=mean_elevation_m,
             curvature_std=curvature_std,
         )
-        context = (
-            f"site={site_id} sample={sample_id} positive={positive} "
-            f"slope_deg={mean_slope_deg:.1f} support_pts_m2={mean_support_pts_m2:.2f} "
-            f"notes={notes}"
+        class_raw = mapping.get("class_name", mapping.get("class"))
+        class_name = class_raw if isinstance(class_raw, str) and class_raw else "unlabeled"
+        context = _format_candidate_context(
+            candidate_id=candidate_id,
+            site_id=site_id,
+            class_name=class_name,
+            section=section,
+            support_pts_m2=mean_support_pts_m2,
+            lrm_max_residual_m=lrm_max_residual_m,
         )
         records.append({"images": [str(plate_path)], "verdict": verdict, "context": context})
         manifest_records.append(
@@ -1618,9 +1659,10 @@ def _decode_filter_tiles(
     *,
     device: torch.device,
     score_threshold: float,
-) -> tuple[int, list[_Candidate]]:
+) -> tuple[dict[str, int], dict[str, float], list[_Candidate]]:
     to_wgs84 = Transformer.from_crs("EPSG:32612", "EPSG:4326", always_xy=True)
-    decoded_total = 0
+    decoded_by_site: dict[str, int] = {}
+    max_score_by_site: dict[str, float] = {}
     survivors: list[_Candidate] = []
     for tile in tiles:
         terrain_tensor = torch.as_tensor(np.ascontiguousarray(tile.terrain, dtype=np.float32))
@@ -1637,7 +1679,13 @@ def _decode_filter_tiles(
             score_threshold=score_threshold,
             device=device,
         )
-        decoded_total += len(boxes)
+        decoded_by_site[tile.site_id] = decoded_by_site.get(tile.site_id, 0) + len(boxes)
+        if boxes:
+            best_score = max(float(box.score) for box in boxes)
+            previous = max_score_by_site.get(tile.site_id)
+            max_score_by_site[tile.site_id] = (
+                best_score if previous is None else max(previous, best_score)
+            )
         vectors: VetoLayers | None = None
         if tile.vectors_dir is not None:
             vectors = load_veto_layers_from_dir(tile.vectors_dir)
@@ -1659,7 +1707,7 @@ def _decode_filter_tiles(
                 )
             )
     survivors.sort(key=lambda candidate: (-candidate.box.score, candidate.candidate_id))
-    return decoded_total, survivors
+    return decoded_by_site, max_score_by_site, survivors
 
 
 def _write_candidate_plate(candidate: _Candidate, plates_dir: Path) -> Path:
@@ -1690,24 +1738,30 @@ def _render_and_critic(
     critic_backend: str,
     critic_model: str | None,
     critic_adapter: Path | None,
-) -> tuple[list[_Candidate], int, int, int]:
+) -> tuple[list[_Candidate], int, dict[str, int], dict[str, int]]:
     plates_dir = out_dir / "plates"
     critic: LocalVLMCritic | None = None
     if critic_backend != "none":
         critic = _build_critic(critic_backend, model=critic_model, adapter=critic_adapter)
     updated: list[_Candidate] = []
     plates_written = 0
-    critic_verdicts = 0
-    critic_failures = 0
+    critic_verdicts_by_site: dict[str, int] = {}
+    critic_failures_by_site: dict[str, int] = {}
     for index, candidate in enumerate(candidates):
         sealed = candidate
         if index < max_critic_plates:
             plate_path = _write_candidate_plate(candidate, plates_dir)
             plates_written += 1
             if critic is not None:
-                context = (
-                    f"candidate={candidate.candidate_id} site={candidate.tile.site_id} "
-                    f"class={candidate.box.class_name} score={candidate.box.score:.3f}"
+                site_id = candidate.tile.site_id
+                context = _format_candidate_context(
+                    candidate_id=candidate.candidate_id,
+                    site_id=site_id,
+                    class_name=candidate.box.class_name,
+                    score=float(candidate.box.score),
+                    section=candidate.section,
+                    support_pts_m2=float(candidate.decision.metrics["support_pts_m2"]),
+                    lrm_max_residual_m=_lrm_max_residual_m(candidate.tile.terrain),
                 )
                 try:
                     verdict = critic.judge_plate(plate_path, context=context)
@@ -1718,12 +1772,12 @@ def _render_and_critic(
                         plate_path,
                         exc,
                     )
-                    critic_failures += 1
+                    critic_failures_by_site[site_id] = critic_failures_by_site.get(site_id, 0) + 1
                 else:
-                    critic_verdicts += 1
+                    critic_verdicts_by_site[site_id] = critic_verdicts_by_site.get(site_id, 0) + 1
                     sealed = replace(candidate, critic_verdict=verdict.model_dump(mode="json"))
         updated.append(sealed)
-    return updated, plates_written, critic_verdicts, critic_failures
+    return updated, plates_written, critic_verdicts_by_site, critic_failures_by_site
 
 
 def _evidence_record(candidate: _Candidate) -> EvidenceRecord:
@@ -1804,6 +1858,45 @@ def _site_metrics(
     }
 
 
+def _site_breakdown(
+    tiles: Sequence[_EvalTile],
+    survivors: Sequence[_Candidate],
+    *,
+    decoded_by_site: Mapping[str, int],
+    max_score_by_site: Mapping[str, float],
+    critic_verdicts_by_site: Mapping[str, int],
+    critic_failures_by_site: Mapping[str, int],
+) -> dict[str, dict[str, object]]:
+    tiles_by_site: dict[str, list[_EvalTile]] = {}
+    for tile in tiles:
+        tiles_by_site.setdefault(tile.site_id, []).append(tile)
+    survivors_by_site: dict[str, list[_Candidate]] = {}
+    for candidate in survivors:
+        survivors_by_site.setdefault(candidate.tile.site_id, []).append(candidate)
+    breakdown: dict[str, dict[str, object]] = {}
+    for site_id, site_tiles in tiles_by_site.items():
+        site_survivors = survivors_by_site.get(site_id, [])
+        references = [reference for tile in site_tiles for reference in _reference_items(tile)]
+        detections = [_detection_item(candidate) for candidate in site_survivors]
+        report = evaluate_site_detections(
+            references,
+            detections,
+            area_km2=_tile_area_km2(site_tiles),
+            resolution_m=float(np.mean([tile.resolution_m for tile in site_tiles])),
+            bootstrap_iters=1,
+        )
+        breakdown[site_id] = {
+            "role": site_tiles[0].role,
+            "n_decoded": int(decoded_by_site.get(site_id, 0)),
+            "n_veto_passed": len(site_survivors),
+            "n_matched": int(report.n_matched),
+            "n_critic_verdicts": int(critic_verdicts_by_site.get(site_id, 0)),
+            "n_critic_failures": int(critic_failures_by_site.get(site_id, 0)),
+            "max_score": float(max_score_by_site.get(site_id, 0.0)),
+        }
+    return breakdown
+
+
 def run_site_evaluation(
     *,
     checkpoint: Path,
@@ -1847,20 +1940,22 @@ def run_site_evaluation(
         hidden_dim=hidden_dim,
         device=device,
     )
-    decoded_total, survivors = _decode_filter_tiles(
+    decoded_by_site, max_score_by_site, survivors = _decode_filter_tiles(
         model,
         tiles,
         device=resolved_device,
         score_threshold=score_threshold,
     )
     out_dir.mkdir(parents=True, exist_ok=True)
-    survivors, plates_written, critic_verdicts, critic_failures = _render_and_critic(
-        survivors,
-        out_dir,
-        max_critic_plates=max_critic_plates,
-        critic_backend=critic_backend,
-        critic_model=critic_model,
-        critic_adapter=critic_adapter,
+    survivors, plates_written, critic_verdicts_by_site, critic_failures_by_site = (
+        _render_and_critic(
+            survivors,
+            out_dir,
+            max_critic_plates=max_critic_plates,
+            critic_backend=critic_backend,
+            critic_model=critic_model,
+            critic_adapter=critic_adapter,
+        )
     )
     ledger, sealed_records, catalog_payload = _seal_evidence(survivors, out_dir)
     summary: dict[str, object] = {
@@ -1871,12 +1966,12 @@ def run_site_evaluation(
         "hidden_dim": hidden_dim,
         "score_threshold": score_threshold,
         "n_tiles": len(tiles),
-        "n_decoded_candidates": decoded_total,
+        "n_decoded_candidates": sum(decoded_by_site.values()),
         "n_veto_passed": len(survivors),
         "critic_backend": critic_backend,
         "n_plates": plates_written,
-        "n_critic_verdicts": critic_verdicts,
-        "n_critic_failures": critic_failures,
+        "n_critic_verdicts": sum(critic_verdicts_by_site.values()),
+        "n_critic_failures": sum(critic_failures_by_site.values()),
         "evidence_records": len(sealed_records),
         "evidence_ledger_records": len(ledger.read_all(verify=True)),
         "public_catalog_records": int(cast("int", catalog_payload.get("record_count", 0))),
@@ -1885,5 +1980,13 @@ def run_site_evaluation(
         "public_catalog": str(out_dir / "public_catalog.json"),
     }
     summary.update(_site_metrics(tiles, survivors))
+    summary["by_site"] = _site_breakdown(
+        tiles,
+        survivors,
+        decoded_by_site=decoded_by_site,
+        max_score_by_site=max_score_by_site,
+        critic_verdicts_by_site=critic_verdicts_by_site,
+        critic_failures_by_site=critic_failures_by_site,
+    )
     write_json(out_dir / "eval_summary.json", summary)
     return summary
