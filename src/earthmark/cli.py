@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import math
 import platform
@@ -44,6 +45,14 @@ from earthmark.models import (
     resolve_device,
     train_proposer,
 )
+from earthmark.pipeline import (
+    build_proposer_detector,
+    build_vlm_sft_from_train_manifest,
+    ingest_southwest,
+    load_ssl_encoder_weights,
+    mine_hard_negatives_and_finetune,
+    run_site_evaluation,
+)
 from earthmark.sources import load_preserved_southwest_labels
 from earthmark.terrain import (
     DENSITY_STRATA,
@@ -70,6 +79,7 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
     from earthmark.eval import PlantedCalibrationReport
+    from earthmark.pipeline.infer import DetectorFn
 
 type BoxPx = tuple[float, float, float, float]
 
@@ -327,6 +337,24 @@ def _generate_planted_tiles(
         )
         adapted.append(_adapt_planted_tile(tile))
     return adapted
+
+
+def _run_planted_subset(
+    adapted: Sequence[_PlantedTileAdapter],
+    detector: DetectorFn | None,
+) -> PlantedCalibrationReport:
+    if detector is None:
+        return run_planted_calibration(
+            adapted,
+            relief_fn=_planted_relief_fn,
+            veto_fn=_planted_veto_fn,
+        )
+    return run_planted_calibration(
+        adapted,
+        relief_fn=_planted_relief_fn,
+        detector_fn=detector,
+        veto_fn=_planted_veto_fn,
+    )
 
 
 def _print_report_table(
@@ -1274,6 +1302,27 @@ def planted_bench_command(
         typer.Option("--resolution-m", help="Pixel size in metres."),
     ] = 0.5,
     seed: Annotated[int, typer.Option("--seed", help="Base random seed.")] = 42,
+    checkpoint: Annotated[
+        Path | None,
+        typer.Option("--checkpoint", help="Proposer checkpoint for learned detection."),
+    ] = None,
+    backbone: Annotated[
+        str,
+        typer.Option("--backbone", help="Terrain backbone matching the checkpoint."),
+    ] = "convnext_small",
+    aerial_backbone: Annotated[
+        str,
+        typer.Option("--aerial-backbone", help="Aerial backbone matching the checkpoint."),
+    ] = "resnet18",
+    hidden_dim: Annotated[
+        int,
+        typer.Option("--hidden-dim", help="FPN hidden dimension matching the checkpoint."),
+    ] = 128,
+    device: Annotated[str, typer.Option("--device", help="Device preference.")] = "auto",
+    score_threshold: Annotated[
+        float,
+        typer.Option("--score-threshold", help="Foreground probability threshold."),
+    ] = 0.35,
     out: Annotated[Path | None, typer.Option("--out", help="Optional report directory.")] = None,
 ) -> None:
     """Run the planted calibration benchmark with fixed-metric relief and vetoes."""
@@ -1283,27 +1332,35 @@ def planted_bench_command(
     if not math.isfinite(resolution_m) or resolution_m <= 0.0:
         msg = f"--resolution-m must be positive and finite, got {resolution_m}"
         raise typer.BadParameter(msg)
+    if not 0.0 <= score_threshold <= 1.0:
+        msg = f"--score-threshold must lie in [0, 1], got {score_threshold}"
+        raise typer.BadParameter(msg)
+    detector: DetectorFn | None = None
+    if checkpoint is not None:
+        if not checkpoint.is_file():
+            msg = f"--checkpoint file not found: {checkpoint}"
+            raise typer.BadParameter(msg)
+        detector = build_proposer_detector(
+            checkpoint,
+            backbone=backbone,
+            aerial_backbone=aerial_backbone,
+            hidden_dim=hidden_dim,
+            device=device,
+            score_threshold=score_threshold,
+        )
     adapted = _generate_planted_tiles(
         tiles,
         size=size,
         resolution_m=resolution_m,
         seed=seed,
     )
-    report = run_planted_calibration(
-        adapted,
-        relief_fn=_planted_relief_fn,
-        veto_fn=_planted_veto_fn,
-    )
+    report = _run_planted_subset(adapted, detector)
     by_stratum: dict[str, dict[str, int | float]] = {}
     for stratum_name, _, _ in DENSITY_STRATA:
         subset = [tile for tile in adapted if tile.density_stratum == stratum_name]
         if not subset:
             continue
-        stratum_report = run_planted_calibration(
-            subset,
-            relief_fn=_planted_relief_fn,
-            veto_fn=_planted_veto_fn,
-        )
+        stratum_report = _run_planted_subset(subset, detector)
         by_stratum[stratum_name] = _stratum_summary(stratum_report)
     _print_report_table(report, by_stratum)
     if out is not None:
@@ -1313,6 +1370,12 @@ def planted_bench_command(
             "size": size,
             "resolution_m": resolution_m,
             "seed": seed,
+            "checkpoint": None if checkpoint is None else str(checkpoint),
+            "backbone": backbone if checkpoint is not None else None,
+            "aerial_backbone": aerial_backbone if checkpoint is not None else None,
+            "hidden_dim": hidden_dim if checkpoint is not None else None,
+            "device": device if checkpoint is not None else None,
+            "score_threshold": score_threshold if checkpoint is not None else None,
         }
         payload["by_stratum"] = by_stratum
         write_json(out / "report.json", payload)
@@ -1447,6 +1510,84 @@ def pretrain_ssl_command(
     console.print(table)
 
 
+def _load_training_samples(
+    *,
+    manifest: Path | None,
+    synthetic: bool,
+    size: int,
+    resolution_m: float,
+    seed: int,
+) -> tuple[list[SiteTileSample], list[SiteTileSample]]:
+    if synthetic:
+        return _synthetic_train_fixture(
+            size=size,
+            resolution_m=resolution_m,
+            seed=seed,
+        )
+    if manifest is None:
+        msg = "provide exactly one of --manifest or --synthetic"
+        raise typer.BadParameter(msg)
+    return _load_train_manifest(manifest)
+
+
+def _build_training_model(
+    *,
+    backbone: str,
+    aerial_backbone: str,
+    pretrained: bool,
+    hidden_dim: int,
+    has_aerial: bool,
+    ssl_checkpoint: Path | None,
+) -> tuple[DualStreamProposer, int]:
+    model = DualStreamProposer(
+        terrain_backbone=backbone,
+        aerial_backbone=aerial_backbone if has_aerial else None,
+        pretrained=pretrained,
+        hidden_dim=hidden_dim,
+    )
+    ssl_matched = 0 if ssl_checkpoint is None else load_ssl_encoder_weights(model, ssl_checkpoint)
+    return model, ssl_matched
+
+
+def _train_from_samples(
+    *,
+    model: DualStreamProposer,
+    train_samples: Sequence[SiteTileSample],
+    val_samples: Sequence[SiteTileSample],
+    epochs: int,
+    batch_size: int,
+    lr: float,
+    device: str,
+    seed: int,
+    hard_neg_rounds: int,
+    save_path: Path,
+) -> dict[str, float]:
+    if hard_neg_rounds > 0:
+        return mine_hard_negatives_and_finetune(
+            model,
+            train_samples,
+            val_samples,
+            rounds=hard_neg_rounds,
+            epochs=epochs,
+            batch_size=batch_size,
+            lr=lr,
+            device=device,
+            seed=seed,
+            save_path=save_path,
+        )
+    return train_proposer(
+        model,
+        train_samples,
+        val_samples,
+        epochs=epochs,
+        batch_size=batch_size,
+        lr=lr,
+        device=device,
+        seed=seed,
+        save_path=save_path,
+    )
+
+
 @app.command("train")
 def train_command(
     *,
@@ -1470,6 +1611,25 @@ def train_command(
     lr: Annotated[float, typer.Option("--lr", help="Learning rate.")] = 1e-3,
     seed: Annotated[int, typer.Option("--seed", help="Random seed.")] = 42,
     device: Annotated[str, typer.Option("--device", help="Device preference.")] = "auto",
+    ssl_checkpoint: Annotated[
+        Path | None,
+        typer.Option("--ssl-checkpoint", help="DINO-CV encoder checkpoint for terrain init."),
+    ] = None,
+    pretrained: Annotated[
+        bool,
+        typer.Option(
+            "--pretrained/--no-pretrained",
+            help="Use pretrained timm weights (downloads weights).",
+        ),
+    ] = False,
+    aerial_backbone: Annotated[
+        str,
+        typer.Option("--aerial-backbone", help="Aerial stream timm backbone."),
+    ] = "resnet18",
+    hard_neg_rounds: Annotated[
+        int,
+        typer.Option("--hard-neg-rounds", help="Hard-negative mining fine-tune rounds."),
+    ] = 0,
     out: Annotated[Path | None, typer.Option("--out", help="Output directory.")] = None,
 ) -> None:
     """Train the dual-stream proposer with site-disjoint splits and topography matching."""
@@ -1482,36 +1642,43 @@ def train_command(
     if not math.isfinite(resolution_m) or resolution_m <= 0.0:
         msg = f"--resolution-m must be positive and finite, got {resolution_m}"
         raise typer.BadParameter(msg)
-    if synthetic:
-        train_samples, val_samples = _synthetic_train_fixture(
-            size=size,
-            resolution_m=resolution_m,
-            seed=seed,
-        )
-    else:
-        assert manifest is not None
-        train_samples, val_samples = _load_train_manifest(manifest)
+    if hard_neg_rounds < 0:
+        msg = f"--hard-neg-rounds must be non-negative, got {hard_neg_rounds}"
+        raise typer.BadParameter(msg)
+    if ssl_checkpoint is not None and not ssl_checkpoint.is_file():
+        msg = f"--ssl-checkpoint file not found: {ssl_checkpoint}"
+        raise typer.BadParameter(msg)
+    train_samples, val_samples = _load_training_samples(
+        manifest=manifest,
+        synthetic=synthetic,
+        size=size,
+        resolution_m=resolution_m,
+        seed=seed,
+    )
     train_samples = _apply_topography_sampler(train_samples, seed=seed)
     assert_site_disjoint(train_samples, val_samples)
     has_aerial = any(sample.aerial is not None for sample in [*train_samples, *val_samples])
     torch.manual_seed(seed)
-    model = DualStreamProposer(
-        terrain_backbone=backbone,
-        aerial_backbone=backbone if has_aerial else None,
-        pretrained=False,
+    model, ssl_matched = _build_training_model(
+        backbone=backbone,
+        aerial_backbone=aerial_backbone,
+        pretrained=pretrained,
         hidden_dim=hidden_dim,
+        has_aerial=has_aerial,
+        ssl_checkpoint=ssl_checkpoint,
     )
     destination = out if out is not None else Path("runs_v2/train")
     destination.mkdir(parents=True, exist_ok=True)
-    metrics = train_proposer(
-        model,
-        train_samples,
-        val_samples,
+    metrics = _train_from_samples(
+        model=model,
+        train_samples=train_samples,
+        val_samples=val_samples,
         epochs=epochs,
         batch_size=batch_size,
         lr=lr,
         device=device,
         seed=seed,
+        hard_neg_rounds=hard_neg_rounds,
         save_path=destination / "proposer.pt",
     )
     history: dict[str, object] = {
@@ -1521,6 +1688,11 @@ def train_command(
         "val_samples": len(val_samples),
         "backbone": backbone,
         "aerial": has_aerial,
+        "aerial_backbone": aerial_backbone if has_aerial else None,
+        "pretrained": pretrained,
+        "ssl_checkpoint": None if ssl_checkpoint is None else str(ssl_checkpoint),
+        "ssl_matched_tensors": ssl_matched,
+        "hard_neg_rounds": hard_neg_rounds,
     }
     write_json(destination / "history.json", history)
     table = Table(title="Proposer training", show_header=False)
@@ -1531,6 +1703,10 @@ def train_command(
     table.add_row("Train loss", f"{metrics['train_loss']:.4f}")
     table.add_row("Val loss", f"{metrics['val_loss']:.4f}")
     table.add_row("Best val loss", f"{metrics['best_val_loss']:.4f}")
+    if ssl_checkpoint is not None:
+        table.add_row("SSL matched tensors", str(ssl_matched))
+    if hard_neg_rounds > 0:
+        table.add_row("Hard-negative rounds", str(hard_neg_rounds))
     table.add_row("Checkpoint", str(destination / "proposer.pt"))
     console.print(table)
 
@@ -1587,6 +1763,206 @@ def export_vlm_sft_command(
     table.add_row("Records", str(count))
     table.add_row("JSONL", str(out_jsonl))
     table.add_row("Plates", str(destination / "plates"))
+    console.print(table)
+
+
+@app.command("ingest-sw")
+def ingest_sw_command(
+    *,
+    out: Annotated[
+        Path,
+        typer.Option("--out", help="Output directory for manifests, tiles, and vectors."),
+    ] = Path("runs_v2/ingest_sw"),
+    max_train_sites: Annotated[
+        int,
+        typer.Option("--max-train-sites", help="Maximum training sites."),
+    ] = 16,
+    max_val_sites: Annotated[
+        int,
+        typer.Option("--max-val-sites", help="Maximum validation sites."),
+    ] = 8,
+    max_neg_sites: Annotated[
+        int,
+        typer.Option("--max-neg-sites", help="Maximum negative-control sites."),
+    ] = 4,
+    max_ql1_sites: Annotated[
+        int,
+        typer.Option("--max-ql1-sites", help="Maximum non-test sites attempting QL1 LiDAR."),
+    ] = 4,
+    tile_size: Annotated[int, typer.Option("--tile-size", help="Tile side in pixels.")] = 256,
+    resolution_m: Annotated[
+        float,
+        typer.Option("--resolution-m", help="Pixel size in metres."),
+    ] = 0.5,
+    seed: Annotated[int, typer.Option("--seed", help="Random seed.")] = 42,
+    skip_overpass: Annotated[
+        bool,
+        typer.Option("--skip-overpass", help="Skip OSM Overpass vector fetching."),
+    ] = False,
+) -> None:
+    """Ingest US Southwest tiles, labels, NAIP, LiDAR/DEM, and OSM veto vectors."""
+    if tile_size <= 0:
+        msg = f"--tile-size must be positive, got {tile_size}"
+        raise typer.BadParameter(msg)
+    if not math.isfinite(resolution_m) or resolution_m <= 0.0:
+        msg = f"--resolution-m must be positive and finite, got {resolution_m}"
+        raise typer.BadParameter(msg)
+    summary = asyncio.run(
+        ingest_southwest(
+            out_dir=out,
+            max_train_sites=max_train_sites,
+            max_val_sites=max_val_sites,
+            max_neg_sites=max_neg_sites,
+            max_ql1_sites=max_ql1_sites,
+            tile_size=tile_size,
+            resolution_m=resolution_m,
+            seed=seed,
+            skip_overpass=skip_overpass,
+        )
+    )
+    split_counts = summary.get("split_counts")
+    table = Table(title="Southwest ingestion", show_header=False)
+    table.add_column("Item", style="bold")
+    table.add_column("Value")
+    table.add_row("Output", str(out))
+    table.add_row("Splits", str(split_counts))
+    table.add_row("Source modes", str(summary.get("source_mode_counts")))
+    table.add_row("NAIP hits", str(summary.get("naip_hits")))
+    table.add_row("Overpass hits", str(summary.get("overpass_hits")))
+    table.add_row("Skipped sites", str(len(cast("list[object]", summary.get("skipped_sites", [])))))
+    table.add_row("Disk bytes", str(summary.get("total_disk_bytes")))
+    console.print(table)
+
+
+@app.command("build-vlm-sft")
+def build_vlm_sft_command(
+    *,
+    train_manifest: Annotated[
+        Path,
+        typer.Option("--train-manifest", help="Ingested train_manifest.json path."),
+    ],
+    out: Annotated[
+        Path,
+        typer.Option("--out", help="Output directory for plates and dataset.jsonl."),
+    ] = Path("runs_v2/vlm_sft_real"),
+    max_pos: Annotated[
+        int,
+        typer.Option("--max-pos", help="Maximum positive train/val plates."),
+    ] = 12,
+    max_neg: Annotated[
+        int,
+        typer.Option("--max-neg", help="Maximum negative train/val plates."),
+    ] = 12,
+    seed: Annotated[int, typer.Option("--seed", help="Sampling seed.")] = 42,
+) -> None:
+    """Render real six-panel plates from train/val tiles and export VLM SFT JSONL."""
+    if not train_manifest.is_file():
+        msg = f"--train-manifest file not found: {train_manifest}"
+        raise typer.BadParameter(msg)
+    count = build_vlm_sft_from_train_manifest(
+        train_manifest,
+        out,
+        max_pos=max_pos,
+        max_neg=max_neg,
+        seed=seed,
+    )
+    table = Table(title="VLM SFT build", show_header=False)
+    table.add_column("Item", style="bold")
+    table.add_column("Value")
+    table.add_row("Records", str(count))
+    table.add_row("Manifest", str(out / "sft_manifest.json"))
+    table.add_row("JSONL", str(out / "dataset.jsonl"))
+    table.add_row("Plates", str(out / "plates"))
+    console.print(table)
+
+
+@app.command("run-eval")
+def run_eval_command(
+    *,
+    checkpoint: Annotated[
+        Path,
+        typer.Option("--checkpoint", help="Trained proposer checkpoint path."),
+    ],
+    test_manifest: Annotated[
+        Path,
+        typer.Option("--test-manifest", help="Ingested test_manifest.json path."),
+    ],
+    backbone: Annotated[
+        str,
+        typer.Option("--backbone", help="Terrain backbone matching the checkpoint."),
+    ] = "convnext_small",
+    aerial_backbone: Annotated[
+        str,
+        typer.Option("--aerial-backbone", help="Aerial backbone matching the checkpoint."),
+    ] = "resnet18",
+    hidden_dim: Annotated[
+        int,
+        typer.Option("--hidden-dim", help="FPN hidden dimension matching the checkpoint."),
+    ] = 128,
+    device: Annotated[str, typer.Option("--device", help="Device preference.")] = "auto",
+    score_threshold: Annotated[
+        float,
+        typer.Option("--score-threshold", help="Foreground probability threshold."),
+    ] = 0.35,
+    critic_backend: Annotated[
+        str,
+        typer.Option("--critic-backend", help="Critic backend: none, auto, mlx, or ollama."),
+    ] = "none",
+    critic_model: Annotated[
+        str | None,
+        typer.Option("--critic-model", help="Optional critic model override."),
+    ] = None,
+    critic_adapter: Annotated[
+        Path | None,
+        typer.Option("--critic-adapter", help="Optional LoRA adapter path."),
+    ] = None,
+    max_critic_plates: Annotated[
+        int,
+        typer.Option("--max-critic-plates", help="Maximum surviving candidates to render."),
+    ] = 8,
+    out: Annotated[Path, typer.Option("--out", help="Evaluation output directory.")] = Path(
+        "runs_v2/site_eval"
+    ),
+) -> None:
+    """Evaluate proposer, vetoes, plates, critic, sealed evidence, and catalog on test sites."""
+    for path, label in ((checkpoint, "--checkpoint"), (test_manifest, "--test-manifest")):
+        if not path.is_file():
+            msg = f"{label} file not found: {path}"
+            raise typer.BadParameter(msg)
+    if not 0.0 <= score_threshold <= 1.0:
+        msg = f"--score-threshold must lie in [0, 1], got {score_threshold}"
+        raise typer.BadParameter(msg)
+    if critic_backend not in {"none", "auto", "mlx", "ollama"}:
+        msg = f"unsupported --critic-backend {critic_backend!r}"
+        raise typer.BadParameter(msg)
+    summary = run_site_evaluation(
+        checkpoint=checkpoint,
+        test_manifest=test_manifest,
+        out_dir=out,
+        backbone=backbone,
+        aerial_backbone=aerial_backbone,
+        hidden_dim=hidden_dim,
+        device=device,
+        score_threshold=score_threshold,
+        critic_backend=critic_backend,
+        critic_model=critic_model,
+        critic_adapter=critic_adapter,
+        max_critic_plates=max_critic_plates,
+    )
+    table = Table(title="Site evaluation", show_header=False)
+    table.add_column("Item", style="bold")
+    table.add_column("Value")
+    table.add_row("Tiles", str(summary.get("n_tiles")))
+    table.add_row("Decoded candidates", str(summary.get("n_decoded_candidates")))
+    table.add_row("Veto passed", str(summary.get("n_veto_passed")))
+    table.add_row("Surviving test", str(summary.get("n_surviving_test")))
+    table.add_row("Surviving negative control", str(summary.get("n_surviving_negative_control")))
+    negative_fp = summary.get("negative_control_fp_per_km2")
+    negative_fp_value = float(negative_fp) if isinstance(negative_fp, (int, float)) else 0.0
+    table.add_row("Negative-control FP/km^2", f"{negative_fp_value:.4f}")
+    table.add_row("Evidence records", str(summary.get("evidence_records")))
+    table.add_row("Public catalog records", str(summary.get("public_catalog_records")))
+    table.add_row("Summary", str(out / "eval_summary.json"))
     console.print(table)
 
 

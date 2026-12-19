@@ -1,0 +1,37 @@
+"""Real-data pipeline: Southwest ingestion and site-level inference/evaluation."""
+
+from __future__ import annotations
+
+from earthmark.pipeline.infer import (
+    build_proposer_detector,
+    build_vlm_sft_from_train_manifest,
+    load_ssl_encoder_weights,
+    mine_hard_negatives_and_finetune,
+    run_site_evaluation,
+)
+from earthmark.pipeline.ingest import (
+    SiteCluster,
+    SitePlan,
+    SiteReference,
+    cluster_label_polygons,
+    fetch_overpass_vectors,
+    ingest_southwest,
+    is_within_leakage_radius,
+    split_leakage_polygons,
+)
+
+__all__ = [
+    "SiteCluster",
+    "SitePlan",
+    "SiteReference",
+    "build_proposer_detector",
+    "build_vlm_sft_from_train_manifest",
+    "cluster_label_polygons",
+    "fetch_overpass_vectors",
+    "ingest_southwest",
+    "is_within_leakage_radius",
+    "load_ssl_encoder_weights",
+    "mine_hard_negatives_and_finetune",
+    "run_site_evaluation",
+    "split_leakage_polygons",
+]
