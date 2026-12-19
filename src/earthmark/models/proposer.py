@@ -359,11 +359,17 @@ def _component_class_name(class_map: np.ndarray | None, component: np.ndarray) -
         return CLASS_NAMES[1]
     if class_map.ndim == 2:
         values = class_map[component]
-        counts = np.bincount(values)
-        class_index = int(np.argmax(counts))
+        positive = values[values > 0]
+        if positive.size:
+            counts = np.bincount(positive)
+            class_index = int(np.argmax(counts))
+        else:
+            class_index = 1
+    elif class_map.shape[0] <= 1:
+        return CLASS_NAMES[1]
     else:
-        means = class_map[:, component].mean(axis=1)
-        class_index = int(np.argmax(means))
+        means = class_map[1:, component].mean(axis=1)
+        class_index = 1 + int(np.argmax(means))
     return CLASS_NAMES[class_index] if class_index < len(CLASS_NAMES) else CLASS_NAMES[1]
 
 

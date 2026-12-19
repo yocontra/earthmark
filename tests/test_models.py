@@ -289,6 +289,35 @@ def test_decode_enclosures_filters_area_and_picks_class() -> None:
     assert box.area_m2 == pytest.approx(100.0)
 
 
+def test_decode_enclosures_never_labels_foreground_box_background() -> None:
+    """Background logits dominate box interior but positive classes still win."""
+    probability = np.zeros((32, 32), dtype=np.float32)
+    probability[8:24, 8:24] = 0.9
+    class_logits = np.full((len(CLASS_NAMES), 32, 32), -2.0, dtype=np.float32)
+    class_logits[0, 8:24, 8:24] = 5.0
+    class_logits[1, 8:24, 8:24] = 1.0
+    class_logits[2, 8:24, 8:24] = 2.0
+    boxes = decode_enclosures(probability, class_logits, resolution_m=1.0, min_area_m2=30.0)
+    assert len(boxes) == 1
+    assert boxes[0].class_name != "background"
+    assert boxes[0].class_name == "compound"
+
+    class_map = np.zeros((32, 32), dtype=np.int64)
+    class_map[10:12, 10:12] = 2
+    integer_boxes = decode_enclosures(probability, class_map, resolution_m=1.0, min_area_m2=30.0)
+    assert len(integer_boxes) == 1
+    assert integer_boxes[0].class_name == "compound"
+
+    background_only = np.zeros((32, 32), dtype=np.int64)
+    fallback_boxes = decode_enclosures(
+        probability,
+        background_only,
+        resolution_m=1.0,
+        min_area_m2=30.0,
+    )
+    assert fallback_boxes[0].class_name == "enclosure"
+
+
 def test_decode_enclosures_accepts_tensor_and_default_class() -> None:
     """Torch probability maps decode with default enclosure class."""
     probability = torch.zeros(1, 16, 16, dtype=torch.float32)
