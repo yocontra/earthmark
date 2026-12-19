@@ -25,6 +25,8 @@ from earthmark.models import (
     resolve_device,
     train_proposer,
 )
+from earthmark.models import train as train_module
+from earthmark.models.proposer import AERIAL_DROPOUT
 from earthmark.models.train import augment_training_sample
 
 if TYPE_CHECKING:
@@ -224,6 +226,26 @@ def test_dual_stream_proposer_forward_dual_and_terrain_only() -> None:
     assert terrain_output.fg_logits.shape == (2, 1, 64, 64)
     assert terrain_output.class_logits.shape == (2, len(CLASS_NAMES), 64, 64)
     assert torch.isfinite(terrain_output.class_logits).all()
+
+
+def test_dual_stream_proposer_terrain_norm_handles_small_amplitude_b1() -> None:
+    """Terrain BatchNorm yields varying terrain-only logits for B=1 in train and eval."""
+    assert math.isclose(AERIAL_DROPOUT, 0.50)
+    torch.manual_seed(0)
+    model = _tiny_proposer(aerial_backbone=None)
+    assert isinstance(model.terrain_norm, torch.nn.BatchNorm2d)
+    generator = torch.Generator().manual_seed(7)
+    terrain = torch.randn(1, NUM_BANDS, 64, 64, generator=generator) * 0.015
+    assert float(terrain.std()) == pytest.approx(0.015, rel=0.05)
+    for training in (True, False):
+        model.train(training)
+        output = model(terrain, None)
+        assert output.fg_logits.shape == (1, 1, 64, 64)
+        assert output.class_logits.shape == (1, len(CLASS_NAMES), 64, 64)
+        assert torch.isfinite(output.fg_logits).all()
+        assert torch.isfinite(output.class_logits).all()
+        assert float(output.fg_logits.detach().std()) > 1e-4
+        assert float(output.class_logits.detach().std()) > 1e-4
 
 
 def test_dual_stream_modality_dropout() -> None:
@@ -798,6 +820,28 @@ def test_augment_training_sample_gaussian_smoothing_is_safe() -> None:
             unsmoothed_seen = True
     assert smoothed_seen
     assert unsmoothed_seen
+
+
+def test_perturb_terrain_preserves_small_amplitude_snr() -> None:
+    """Band-relative noise keeps >10:1 signal-to-noise ratio on 0.015-amplitude bands."""
+    tile = 64
+    rows, columns = np.indices((tile, tile), dtype=np.float32)
+    wave = np.sin(2.0 * np.pi * (rows + columns) / tile).astype(np.float32)
+    wave = (0.015 / float(np.std(wave))) * wave
+    base = np.repeat(wave[np.newaxis], 7, axis=0).astype(np.float32)
+    base[BAND_SLOPE_DEG] += 0.5
+    for seed in range(16):
+        terrain = base.copy()
+        perturbed = train_module._perturb_terrain(terrain, np.random.default_rng(seed))
+        for band in range(7):
+            original = base[band].ravel()
+            output = perturbed[band].ravel()
+            gain = float(np.dot(output, original) / np.dot(original, original))
+            residual = output - gain * original
+            signal_std = float(np.std(gain * original))
+            noise_std = float(np.std(residual))
+            assert noise_std > 0.0
+            assert signal_std / noise_std > 10.0
 
 
 def test_proposer_loss_negative_topk_suppression() -> None:

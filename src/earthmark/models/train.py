@@ -105,8 +105,11 @@ def _perturb_terrain(terrain: np.ndarray, rng: np.random.Generator) -> np.ndarra
     width = int(terrain.shape[-1])
     if band_count > 0:
         scale = float(rng.uniform(0.95, 1.05))
-        noise = rng.normal(0.0, 0.01, size=(band_count, height, width)).astype(np.float32)
-        terrain[:band_count] = (terrain[:band_count] * scale + noise).astype(np.float32)
+        for band in range(band_count):
+            band_std = float(np.std(terrain[band]))
+            sigma = min(0.002, max(0.02 * band_std, 1e-4))
+            noise = rng.normal(0.0, sigma, size=(height, width)).astype(np.float32)
+            terrain[band] = (terrain[band] * scale + noise).astype(np.float32)
     if terrain.shape[0] >= 8 and rng.random() < 0.5:
         terrain[7] = np.float32(rng.uniform(0.25, 0.90))
     if rng.random() < 0.25:
