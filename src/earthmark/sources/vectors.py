@@ -9,7 +9,7 @@ import geopandas
 from pyproj import CRS
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
     from pathlib import Path
 
     from shapely.geometry.base import BaseGeometry
@@ -24,6 +24,10 @@ _LAYER_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("mines", ("mine", "quarry")),
 )
 _VECTOR_SUFFIXES: frozenset[str] = frozenset({".gpkg", ".geojson", ".parquet"})
+ARCHAEOLOGICAL_BUILDING_VALUES: frozenset[str] = frozenset({"ruins", "ruin"})
+ARCHAEOLOGICAL_HISTORIC_VALUES: frozenset[str] = frozenset(
+    {"ruins", "archaeological_site", "fort", "monument", "memorial", "heritage"}
+)
 VEHICULAR_HIGHWAY_TYPES: frozenset[str] = frozenset(
     {
         "motorway",
@@ -143,6 +147,18 @@ def _is_non_vehicular_highway(value: object) -> bool:
     return isinstance(value, str) and bool(value) and value not in VEHICULAR_HIGHWAY_TYPES
 
 
+def is_archaeological_building_tags(tags: Mapping[str, object]) -> bool:
+    """Return True when OSM tags describe an archaeological ruin or historic site."""
+    building = tags.get("building")
+    if isinstance(building, str) and building.strip().lower() in ARCHAEOLOGICAL_BUILDING_VALUES:
+        return True
+    historic = tags.get("historic")
+    if isinstance(historic, str) and historic.strip().lower() in ARCHAEOLOGICAL_HISTORIC_VALUES:
+        return True
+    ruins = tags.get("ruins")
+    return isinstance(ruins, str) and ruins.strip().lower() == "yes"
+
+
 def _iter_bucket_geometries(
     projected: geopandas.GeoDataFrame,
     attribute: str,
@@ -158,7 +174,30 @@ def _iter_bucket_geometries(
             if geometry is not None and not geometry.is_empty:
                 yield cast("BaseGeometry", geometry)
         return
+    if attribute == "buildings":
+        tag_columns = tuple(
+            column for column in ("building", "historic", "ruins") if column in projected.columns
+        )
+        if tag_columns:
+            yield from _iter_filtered_building_geometries(projected, tag_columns)
+            return
     for geometry in projected.geometry:
+        if geometry is not None and not geometry.is_empty:
+            yield cast("BaseGeometry", geometry)
+
+
+def _iter_filtered_building_geometries(
+    projected: geopandas.GeoDataFrame,
+    tag_columns: tuple[str, ...],
+) -> Iterator[BaseGeometry]:
+    for *values, geometry in zip(
+        *(projected[column] for column in tag_columns),
+        projected.geometry,
+        strict=True,
+    ):
+        row_tags = dict(zip(tag_columns, values, strict=True))
+        if is_archaeological_building_tags(row_tags):
+            continue
         if geometry is not None and not geometry.is_empty:
             yield cast("BaseGeometry", geometry)
 

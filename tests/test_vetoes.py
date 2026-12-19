@@ -285,3 +285,23 @@ def test_overpass_layer_ignores_non_vehicular_highways() -> None:
     for highway in ("residential", "primary", "service"):
         assert ingest_module._overpass_layer({"highway": highway}) == "roads"
     assert ingest_module._overpass_layer({"highway": "track", "building": "yes"}) == "buildings"
+
+
+def test_overpass_layer_excludes_archaeological_buildings() -> None:
+    for tags in (
+        {"building": "ruins"},
+        {"building": "ruin"},
+        {"building": "yes", "historic": "ruins"},
+        {"building": "yes", "historic": "archaeological_site"},
+        {"building": "yes", "ruins": "yes"},
+    ):
+        assert ingest_module._overpass_layer(tags) is None
+    for tags in (
+        {"building": "yes"},
+        {"building": "residential"},
+        {"building": "yes", "tourism": "museum"},
+        {"building": "yes", "amenity": "shelter"},
+        {"building": None},
+        {"building": float("nan")},
+    ):
+        assert ingest_module._overpass_layer(tags) == "buildings"

@@ -44,6 +44,7 @@ from earthmark.sources import (
     fetch_naip_rgba,
     load_preserved_southwest_labels,
 )
+from earthmark.sources.vectors import is_archaeological_building_tags
 from earthmark.terrain import (
     build_pdal_dfm_pipeline,
     derive_fixed_metric_stack,
@@ -1148,7 +1149,7 @@ async def _maybe_fetch_naip(
 def _overpass_layer(tags: Mapping[str, object]) -> str | None:
     if "highway" in tags and str(tags.get("highway", "")) in VEHICULAR_HIGHWAY_TYPES:
         return "roads"
-    if "building" in tags:
+    if "building" in tags and not is_archaeological_building_tags(tags):
         return "buildings"
     if tags.get("natural") == "water" or "waterway" in tags or tags.get("landuse") == "reservoir":
         return "water"

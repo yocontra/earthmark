@@ -19,14 +19,19 @@ from earthmark.sources.us_3dep import (
     enforce_cache_budget,
 )
 from earthmark.sources.vectors import (
+    ARCHAEOLOGICAL_BUILDING_VALUES,
+    ARCHAEOLOGICAL_HISTORIC_VALUES,
     NON_VEHICULAR_HIGHWAY_TYPES,
     VEHICULAR_HIGHWAY_TYPES,
     VetoLayers,
     build_overpass_query,
+    is_archaeological_building_tags,
     load_veto_layers_from_dir,
 )
 
 __all__ = [
+    "ARCHAEOLOGICAL_BUILDING_VALUES",
+    "ARCHAEOLOGICAL_HISTORIC_VALUES",
     "NON_VEHICULAR_HIGHWAY_TYPES",
     "TRANSFER_SOURCES",
     "US3DEP",
@@ -43,6 +48,7 @@ __all__ = [
     "build_overpass_query",
     "enforce_cache_budget",
     "fetch_naip_rgba",
+    "is_archaeological_building_tags",
     "load_preserved_southwest_labels",
     "load_veto_layers_from_dir",
 ]
