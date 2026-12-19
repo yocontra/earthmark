@@ -36,6 +36,143 @@ class SiteTileSample:
     aerial: np.ndarray | Tensor | None = None
 
 
+def _as_float_array(value: np.ndarray | Tensor) -> np.ndarray:
+    if isinstance(value, Tensor):
+        return np.array(value.detach().cpu().numpy(), dtype=np.float32, copy=True)
+    return np.array(value, dtype=np.float32, copy=True)
+
+
+def _as_long_array(value: np.ndarray | Tensor) -> np.ndarray:
+    if isinstance(value, Tensor):
+        return np.array(value.detach().cpu().numpy(), dtype=np.int64, copy=True)
+    return np.array(value, dtype=np.int64, copy=True)
+
+
+def _restore_array(array: np.ndarray, original: np.ndarray | Tensor) -> np.ndarray | Tensor:
+    if isinstance(original, Tensor):
+        return torch.from_numpy(array)
+    return array
+
+
+def _d4_transform(array: np.ndarray, *, rotations: int, flip: bool) -> np.ndarray:
+    result = array if rotations == 0 else np.rot90(array, k=rotations, axes=(-2, -1))
+    if flip:
+        result = np.flip(result, axis=-1)
+    return np.ascontiguousarray(result)
+
+
+def _shift_reflect(array: np.ndarray, dy: int, dx: int) -> np.ndarray:
+    height = int(array.shape[-2])
+    width = int(array.shape[-1])
+    pad_y = abs(dy)
+    pad_x = abs(dx)
+    if pad_y == 0 and pad_x == 0:
+        return np.ascontiguousarray(array)
+    pad_width = [(0, 0)] * (array.ndim - 2) + [(pad_y, pad_y), (pad_x, pad_x)]
+    if height <= 1 or width <= 1 or pad_y >= height or pad_x >= width:
+        padded = np.pad(array, pad_width, mode="edge")
+    else:
+        padded = np.pad(array, pad_width, mode="reflect")
+    start_y = pad_y - dy
+    start_x = pad_x - dx
+    return np.ascontiguousarray(padded[..., start_y : start_y + height, start_x : start_x + width])
+
+
+def _shift_zero(array: np.ndarray, dy: int, dx: int) -> np.ndarray:
+    height = int(array.shape[-2])
+    width = int(array.shape[-1])
+    pad_y = abs(dy)
+    pad_x = abs(dx)
+    if pad_y == 0 and pad_x == 0:
+        return np.ascontiguousarray(array)
+    pad_width = [(0, 0)] * (array.ndim - 2) + [(pad_y, pad_y), (pad_x, pad_x)]
+    padded = np.pad(array, pad_width, mode="constant", constant_values=0)
+    start_y = pad_y - dy
+    start_x = pad_x - dx
+    return np.ascontiguousarray(padded[..., start_y : start_y + height, start_x : start_x + width])
+
+
+def _inclusive_integers(rng: np.random.Generator, low: int, high: int) -> int:
+    low = min(low, high)
+    return int(rng.integers(low, high + 1))
+
+
+def augment_training_sample(sample: SiteTileSample, rng: np.random.Generator) -> SiteTileSample:
+    """Apply random D4, reflect-padded translation, and terrain jitter to one sample."""
+    terrain = _as_float_array(sample.terrain)
+    fg_mask = _as_float_array(sample.fg_mask)
+    class_mask = _as_long_array(sample.class_mask)
+    aerial: np.ndarray | None = None if sample.aerial is None else _as_float_array(sample.aerial)
+    height = int(terrain.shape[-2])
+    width = int(terrain.shape[-1])
+    rotations = int(rng.integers(0, 4))
+    flip = bool(rng.integers(0, 2) == 1)
+    terrain = _d4_transform(terrain, rotations=rotations, flip=flip)
+    fg_mask = _d4_transform(fg_mask, rotations=rotations, flip=flip)
+    class_mask = _d4_transform(class_mask, rotations=rotations, flip=flip)
+    if aerial is not None:
+        aerial = _d4_transform(aerial, rotations=rotations, flip=flip)
+    fg_map = fg_mask[0] if fg_mask.ndim == 3 else fg_mask
+    rows, columns = np.nonzero(fg_map > 0.5)
+    if rows.size > 0:
+        y0 = int(rows.min())
+        y1 = int(rows.max()) + 1
+        x0 = int(columns.min())
+        x1 = int(columns.max()) + 1
+    else:
+        y0, y1, x0, x1 = 0, 0, 0, 0
+    if y1 > y0 and x1 > x0:
+        if (y1 - y0) < int(0.75 * height) and (x1 - x0) < int(0.75 * width):
+            margin_y = min(8, y0, height - y1)
+            margin_x = min(8, x0, width - x1)
+            low_y = -y0 + margin_y
+            high_y = height - margin_y - y1
+            low_x = -x0 + margin_x
+            high_x = width - margin_x - x1
+        else:
+            low_y, high_y = -(height // 8), height // 8
+            low_x, high_x = -(width // 8), width // 8
+    else:
+        low_y, high_y = -(height // 3), height // 3
+        low_x, high_x = -(width // 3), width // 3
+    dy = _inclusive_integers(rng, low_y, high_y)
+    dx = _inclusive_integers(rng, low_x, high_x)
+    terrain = _shift_reflect(terrain, dy, dx)
+    if aerial is not None:
+        aerial = _shift_reflect(aerial, dy, dx)
+    fg_mask = _shift_zero(fg_mask, dy, dx)
+    class_mask = _shift_zero(class_mask, dy, dx)
+    band_count = min(int(terrain.shape[0]), 7)
+    if band_count > 0:
+        scale = float(rng.uniform(0.95, 1.05))
+        noise = rng.normal(0.0, 0.01, size=(band_count, height, width)).astype(np.float32)
+        jittered = (terrain[:band_count] * scale + noise).astype(np.float32)
+        signed_bands = min(6, band_count)
+        if signed_bands > 0:
+            terrain[:signed_bands] = np.clip(jittered[:signed_bands], -1.0, 1.0)
+        if band_count > 6:
+            terrain[6] = np.clip(jittered[6], 0.0, 1.0)
+    terrain = np.ascontiguousarray(terrain, dtype=np.float32)
+    fg_mask = np.ascontiguousarray(fg_mask, dtype=np.float32)
+    class_mask = np.ascontiguousarray(class_mask, dtype=np.int64)
+    restored_aerial: np.ndarray | Tensor | None = None
+    if aerial is not None and sample.aerial is not None:
+        aerial = np.ascontiguousarray(aerial, dtype=np.float32)
+        restored_aerial = _restore_array(aerial, sample.aerial)
+    return SiteTileSample(
+        sample_id=sample.sample_id,
+        site_id=sample.site_id,
+        terrain=_restore_array(terrain, sample.terrain),
+        fg_mask=_restore_array(fg_mask, sample.fg_mask),
+        class_mask=_restore_array(class_mask, sample.class_mask),
+        mean_slope_deg=sample.mean_slope_deg,
+        mean_elevation_m=sample.mean_elevation_m,
+        curvature_std=sample.curvature_std,
+        is_positive=sample.is_positive,
+        aerial=restored_aerial,
+    )
+
+
 def assert_site_disjoint(
     train: Iterable[SiteTileSample],
     val: Iterable[SiteTileSample],
@@ -357,7 +494,7 @@ def _evaluate_loss(
     device: torch.device,
     *,
     batch_size: int,
-    pos_weight: float = 2.0,
+    pos_weight: float = 1.5,
 ) -> float:
     model.eval()
     total = 0.0
@@ -424,6 +561,7 @@ def _train_one_epoch(
     max_steps: int | None,
     global_steps: int,
     pos_weight: float,
+    augment: bool = True,
 ) -> tuple[float, int, bool]:
     model.train()
     order = rng.permutation(len(train_samples))
@@ -434,7 +572,12 @@ def _train_one_epoch(
     stop_early = False
     for start in range(0, len(order), batch_size):
         indices = order[start : start + batch_size]
-        batch = [train_samples[int(index)] for index in indices]
+        batch = [
+            augment_training_sample(train_samples[int(index)], rng)
+            if augment
+            else train_samples[int(index)]
+            for index in indices
+        ]
         terrain, fg_mask, class_mask, aerial = _collate_samples(batch, device)
         output = model(terrain, aerial)
         loss = proposer_loss(
@@ -476,8 +619,9 @@ def train_proposer(
     device: str | torch.device | None = None,
     seed: int = 0,
     max_steps: int | None = None,
-    pos_weight: float = 2.0,
+    pos_weight: float = 1.5,
     save_path: str | Path | None = None,
+    augment: bool = True,
 ) -> dict[str, float]:
     """Run the site-disjoint local proposer training loop and restore the best-val state."""
     _validate_train_args(
@@ -516,6 +660,7 @@ def train_proposer(
             max_steps=max_steps,
             global_steps=global_steps,
             pos_weight=pos_weight,
+            augment=augment,
         )
         val_loss = (
             _evaluate_loss(
