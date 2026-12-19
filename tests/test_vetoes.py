@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 from shapely.geometry import LineString, Point, box
 
+from earthmark.pipeline import ingest as ingest_module
 from earthmark.vetoes import (
     SectionMetrics,
     SectionStats,
@@ -289,3 +290,11 @@ def test_d8_accumulation_routes_plane_to_global_minimum() -> None:
     accum = compute_d8_flow_accumulation(dem, resolution_m=1.0)
     assert accum.shape == dem.shape
     assert accum.max() == 256.0
+
+
+def test_overpass_layer_ignores_non_vehicular_highways() -> None:
+    for highway in ("track", "footway", "path", "steps"):
+        assert ingest_module._overpass_layer({"highway": highway}) is None
+    for highway in ("residential", "primary", "service"):
+        assert ingest_module._overpass_layer({"highway": highway}) == "roads"
+    assert ingest_module._overpass_layer({"highway": "track", "building": "yes"}) == "buildings"

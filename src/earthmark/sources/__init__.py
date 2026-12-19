@@ -18,11 +18,19 @@ from earthmark.sources.us_3dep import (
     aoi_bbox,
     enforce_cache_budget,
 )
-from earthmark.sources.vectors import VetoLayers, build_overpass_query, load_veto_layers_from_dir
+from earthmark.sources.vectors import (
+    NON_VEHICULAR_HIGHWAY_TYPES,
+    VEHICULAR_HIGHWAY_TYPES,
+    VetoLayers,
+    build_overpass_query,
+    load_veto_layers_from_dir,
+)
 
 __all__ = [
+    "NON_VEHICULAR_HIGHWAY_TYPES",
     "TRANSFER_SOURCES",
     "US3DEP",
+    "VEHICULAR_HIGHWAY_TYPES",
     "DemTile",
     "DownloadError",
     "LidarTile",

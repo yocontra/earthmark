@@ -28,6 +28,46 @@ aois:
     buffer_m: 1200
     role: test
     sensitivity: public
+  puerco_pueblo:
+    center: [34.97490, -109.79398]
+    buffer_m: 1200
+    role: test
+    sensitivity: public
+  agate_house_pueblo:
+    center: [34.80502, -109.86177]
+    buffer_m: 1200
+    role: test
+    sensitivity: public
+  crack_in_rock_pueblo:
+    center: [35.62881, -111.34315]
+    buffer_m: 1200
+    role: test
+    sensitivity: public
+  tusayan_ruin:
+    center: [36.01340, -111.86579]
+    buffer_m: 1200
+    role: test
+    sensitivity: public
+  goat_hill_site:
+    center: [32.80324, -109.91609]
+    buffer_m: 1200
+    role: test
+    sensitivity: public
+  honey_bee_village:
+    center: [32.44331, -110.96650]
+    buffer_m: 1200
+    role: test
+    sensitivity: public
+  presidio_terrenate:
+    center: [31.75018, -110.20208]
+    buffer_m: 1200
+    role: test
+    sensitivity: public
+  bright_angel_site:
+    center: [36.10136, -112.09094]
+    buffer_m: 1200
+    role: test
+    sensitivity: public
 
   # Validation sites.
   casa_grande:
