@@ -499,8 +499,8 @@ def _evaluate_loss(
     device: torch.device,
     *,
     batch_size: int,
-    pos_weight: float = 4.0,
-    neg_peak_weight: float = 0.15,
+    pos_weight: float = 3.0,
+    neg_peak_weight: float = 0.35,
 ) -> float:
     model.eval()
     total = 0.0
@@ -632,8 +632,8 @@ def train_proposer(
     device: str | torch.device | None = None,
     seed: int = 0,
     max_steps: int | None = None,
-    pos_weight: float = 4.0,
-    neg_peak_weight: float = 0.15,
+    pos_weight: float = 3.0,
+    neg_peak_weight: float = 0.35,
     save_path: str | Path | None = None,
     augment: bool = True,
 ) -> dict[str, float]:

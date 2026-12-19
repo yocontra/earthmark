@@ -25,6 +25,7 @@ from earthmark.models import (
     resolve_device,
     train_proposer,
 )
+from earthmark.models import proposer as proposer_module
 from earthmark.models import train as train_module
 from earthmark.models.proposer import AERIAL_DROPOUT
 from earthmark.models.train import augment_training_sample
@@ -862,7 +863,7 @@ def test_proposer_loss_negative_topk_suppression() -> None:
         class_logits,
         fg_mask,
         class_mask,
-        pos_weight=4.0,
+        pos_weight=3.0,
     )
     assert torch.isfinite(suppressed)
     assert float((suppressed - baseline).detach()) > 0.5
@@ -923,7 +924,7 @@ def test_proposer_loss_negative_topk_suppression() -> None:
 
 
 def test_proposer_loss_defaults_use_rebalanced_weights() -> None:
-    """Default pos_weight is 4.0 and default neg_peak_weight is 0.15."""
+    """Default pos_weight is 3.0 and default neg_peak_weight is 0.35."""
     fg_logits = torch.full((1, 1, 16, 16), -2.0, dtype=torch.float32)
     with torch.no_grad():
         fg_logits[0, 0, 4:8, 4:8] = 3.0
@@ -937,7 +938,7 @@ def test_proposer_loss_defaults_use_rebalanced_weights() -> None:
         class_logits,
         positive_mask,
         class_mask,
-        pos_weight=4.0,
+        pos_weight=3.0,
     )
     positive_old = proposer_loss(
         fg_logits,
@@ -955,7 +956,7 @@ def test_proposer_loss_defaults_use_rebalanced_weights() -> None:
         class_logits,
         negative_mask,
         class_mask,
-        neg_peak_weight=0.15,
+        neg_peak_weight=0.35,
     )
     negative_old = proposer_loss(
         fg_logits,
@@ -966,3 +967,97 @@ def test_proposer_loss_defaults_use_rebalanced_weights() -> None:
     )
     assert torch.allclose(negative_default, negative_new)
     assert not torch.allclose(negative_default, negative_old)
+
+
+def test_negative_peak_loss_penalizes_positive_tile_background_decoy() -> None:
+    """High-logit decoy in positive-tile background outside the halo is sharply penalized."""
+    target = torch.zeros(1, 1, 32, 32, dtype=torch.float32)
+    target[0, 0, 15:18, 15:18] = 1.0
+    quiet_logits = torch.full((1, 1, 32, 32), -5.0, dtype=torch.float32)
+    decoy_logits = quiet_logits.clone()
+    decoy_logits[0, 0, 2:10, 2:10] = 4.0
+    quiet = proposer_module._negative_peak_loss(
+        quiet_logits,
+        target,
+        neg_peak_weight=0.35,
+        neg_peak_topk=64,
+    )
+    decoy = proposer_module._negative_peak_loss(
+        decoy_logits,
+        target,
+        neg_peak_weight=0.35,
+        neg_peak_topk=64,
+    )
+    assert float(decoy) > 0.0
+    assert float(decoy - quiet) > 3.5
+
+
+def test_negative_peak_loss_ignores_logits_inside_target_and_halo() -> None:
+    """High logits inside target or its 3-pixel halo are never treated as background."""
+    target = torch.zeros(1, 1, 32, 32, dtype=torch.float32)
+    target[0, 0, 15:18, 15:18] = 1.0
+    quiet_logits = torch.full((1, 1, 32, 32), -5.0, dtype=torch.float32)
+    halo_logits = quiet_logits.clone()
+    halo_logits[0, 0, 12:21, 12:21] = 4.0
+    quiet = proposer_module._negative_peak_loss(
+        quiet_logits,
+        target,
+        neg_peak_weight=0.35,
+        neg_peak_topk=64,
+    )
+    halo = proposer_module._negative_peak_loss(
+        halo_logits,
+        target,
+        neg_peak_weight=0.35,
+        neg_peak_topk=64,
+    )
+    assert torch.allclose(halo, quiet)
+    no_fg = proposer_module._negative_peak_loss(
+        halo_logits,
+        torch.zeros_like(target),
+        neg_peak_weight=0.35,
+        neg_peak_topk=64,
+    )
+    assert float(no_fg) > 3.5
+
+
+def test_negative_peak_loss_all_foreground_tile_returns_zero() -> None:
+    """A tile with no background pixels after 7x7 dilation contributes finite zero loss."""
+    target = torch.ones(1, 1, 32, 32, dtype=torch.float32)
+    fg_logits = torch.full((1, 1, 32, 32), 4.0, dtype=torch.float32)
+    loss = proposer_module._negative_peak_loss(
+        fg_logits,
+        target,
+        neg_peak_weight=0.35,
+        neg_peak_topk=64,
+    )
+    assert torch.isfinite(loss)
+    assert float(loss) == 0.0
+
+
+def test_negative_peak_loss_pure_negative_tile_matches_topk_bce() -> None:
+    """Pure-negative tiles receive the exact top-k BCE-with-logits penalty."""
+    target = torch.zeros(1, 1, 16, 16, dtype=torch.float32)
+    fg_logits = torch.full((1, 1, 16, 16), -4.0, dtype=torch.float32)
+    with torch.no_grad():
+        fg_logits[0, 0, 2:5, 2:5] = 3.5
+        fg_logits[0, 0, 8:11, 9:12] = 1.25
+    loss = proposer_module._negative_peak_loss(
+        fg_logits,
+        target,
+        neg_peak_weight=0.35,
+        neg_peak_topk=10,
+    )
+    expected_peak = torch.topk(fg_logits.flatten(), k=10).values
+    expected = torch.nn.functional.binary_cross_entropy_with_logits(
+        expected_peak,
+        torch.zeros_like(expected_peak),
+    )
+    assert torch.allclose(loss, expected)
+    weighted_zero = proposer_module._negative_peak_loss(
+        fg_logits,
+        target,
+        neg_peak_weight=0.0,
+        neg_peak_topk=10,
+    )
+    assert float(weighted_zero) == 0.0

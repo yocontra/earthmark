@@ -253,16 +253,28 @@ def _negative_peak_loss(
     neg_peak_weight: float,
     neg_peak_topk: int,
 ) -> Tensor:
-    negative_tiles = target.amax(dim=(-3, -2, -1)) < 0.5
-    if neg_peak_weight <= 0.0 or not bool(negative_tiles.any()):
+    if neg_peak_weight <= 0.0:
         return fg_logits.new_zeros(())
-    negative_logits = fg_logits[negative_tiles].reshape(int(negative_tiles.sum()), -1)
-    topk = min(neg_peak_topk, negative_logits.shape[-1])
-    peak_logits = torch.topk(negative_logits, k=topk, dim=-1).values
-    return functional.binary_cross_entropy_with_logits(
-        peak_logits,
-        torch.zeros_like(peak_logits),
-    )
+    dilated_fg = functional.max_pool2d(target, kernel_size=7, stride=1, padding=3)
+    bg_mask = dilated_fg < 0.5
+    flat_logits = fg_logits.reshape(fg_logits.shape[0], -1)
+    flat_bg = bg_mask.reshape(bg_mask.shape[0], -1)
+    tile_losses: list[Tensor] = []
+    for b in range(fg_logits.shape[0]):
+        bg_logits = flat_logits[b][flat_bg[b]]
+        if bg_logits.numel() == 0:
+            continue
+        topk = min(neg_peak_topk, int(bg_logits.numel()))
+        peak_logits = torch.topk(bg_logits, k=topk).values
+        tile_losses.append(
+            functional.binary_cross_entropy_with_logits(
+                peak_logits,
+                torch.zeros_like(peak_logits),
+            ),
+        )
+    if not tile_losses:
+        return fg_logits.new_zeros(())
+    return torch.stack(tile_losses).mean()
 
 
 def proposer_loss(
@@ -271,16 +283,17 @@ def proposer_loss(
     fg_mask: Tensor,
     class_mask: Tensor,
     *,
-    pos_weight: float = 4.0,
+    pos_weight: float = 3.0,
     dice_weight: float = 1.0,
     ce_weight: float = 1.0,
-    neg_peak_weight: float = 0.15,
+    neg_peak_weight: float = 0.35,
     neg_peak_topk: int = 64,
 ) -> Tensor:
     """Weighted BCE plus soft Dice foreground loss plus multi-class cross entropy.
 
-    Negative tiles also receive a top-k peak penalty that pushes down their highest
-    foreground logits, suppressing localized false-positive blobs.
+    Both negative tiles and background pixels of positive tiles outside a 7x7
+    dilation of the foreground mask receive a top-k peak penalty that pushes down
+    their highest foreground logits, suppressing localized false-positive blobs.
     """
     if not math.isfinite(pos_weight) or pos_weight <= 0.0:
         msg = f"pos_weight must be positive and finite, got {pos_weight}"
