@@ -1,0 +1,1798 @@
+"""Real-data ingestion for US Southwest sites: clustering, rasters, masks, manifests."""
+
+from __future__ import annotations
+
+import logging
+import math
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
+
+import anyio
+import httpx
+import numpy as np
+import rasterio
+from pyproj import Transformer
+from rasterio.enums import Resampling
+from rasterio.features import rasterize
+from rasterio.transform import Affine
+from rasterio.transform import from_bounds as transform_from_bounds
+from rasterio.warp import reproject, transform_bounds
+from rasterio.windows import from_bounds as window_from_bounds
+from scipy import ndimage
+from shapely import STRtree
+from shapely.geometry import Point, Polygon, box, mapping
+from shapely.ops import unary_union
+
+from earthmark.config import ROOT, AoiRole, AoiSpec, RegionConfig, load_region_config
+from earthmark.jsonio import write_json
+from earthmark.models.proposer import CLASS_NAMES
+from earthmark.models.train import SiteTileSample, assert_site_disjoint
+from earthmark.sources import (
+    US3DEP,
+    DemTile,
+    LidarTile,
+    SourceError,
+    build_overpass_query,
+    enforce_cache_budget,
+    fetch_naip_rgba,
+    load_preserved_southwest_labels,
+)
+from earthmark.terrain import (
+    build_pdal_dfm_pipeline,
+    derive_fixed_metric_stack,
+    run_pdal_pipeline,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    import geopandas
+    from numpy.typing import NDArray
+    from shapely.geometry.base import BaseGeometry
+
+logger = logging.getLogger(__name__)
+
+type SourceMode = Literal["ql1_laz_dfm", "dem_1m_cog"]
+type Bounds32612 = tuple[float, float, float, float]
+
+CLUSTER_MERGE_RADIUS_M: Final = 2000.0
+LEAKAGE_MARGIN_M: Final = 2000.0
+DEFAULT_TILE_SIZE: Final = 256
+DEFAULT_RESOLUTION_M: Final = 0.5
+FALLBACK_DISK_RADIUS_M: Final = 15.0
+BACKGROUND_OFFSET_M: Final = 800.0
+QL1_CACHE_CAP_BYTES: Final = 1 << 30
+OVERPASS_URL: Final = "https://overpass-api.de/api/interpreter"
+USE_USER_AGENT: Final = "earthmark/0.2 (research)"
+OVERPASS_TIMEOUT_S: Final = 30.0
+NAIP_TIMEOUT_S: Final = 30.0
+VETO_LAYER_NAMES: Final = ("roads", "buildings", "water", "powerlines", "mines")
+PDAL_BOUNDS_PAD_M: Final = 8.0
+
+_ENCLOSURE_CLASS: Final = CLASS_NAMES.index("enclosure")
+_COMPOUND_CLASS: Final = CLASS_NAMES.index("compound")
+_MOUND_CLASS: Final = CLASS_NAMES.index("mound")
+_LINEAR_CLASS: Final = CLASS_NAMES.index("linear_earthwork")
+
+_BACKGROUND_OFFSETS_M: Final = (
+    (BACKGROUND_OFFSET_M, 0.0),
+    (0.0, BACKGROUND_OFFSET_M),
+    (-BACKGROUND_OFFSET_M, 0.0),
+    (0.0, -BACKGROUND_OFFSET_M),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SiteCluster:
+    """Connected cluster of preserved archaeological polygons in the metric CRS."""
+
+    cluster_id: str
+    geometry: BaseGeometry
+    polygons: tuple[BaseGeometry, ...]
+    center_32612: tuple[float, float]
+    lat: float
+    lon: float
+    total_area_m2: float
+
+
+@dataclass(frozen=True, slots=True)
+class SitePlan:
+    """One tile site selected for ingestion."""
+
+    site_id: str
+    role: str
+    lat: float
+    lon: float
+    center_32612: tuple[float, float]
+    is_positive: bool
+    sensitivity: str
+    named_aoi: bool
+    source_polygons: tuple[BaseGeometry, ...] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SiteReference:
+    """Reference feature localized within a site tile."""
+
+    item_id: str
+    site_id: str
+    lat: float
+    lon: float
+    radius_m: float
+    bbox_px: tuple[float, float, float, float]
+
+    def as_dict(self) -> dict[str, object]:
+        """Return a JSON-serializable mapping."""
+        return {
+            "item_id": self.item_id,
+            "site_id": self.site_id,
+            "lat": self.lat,
+            "lon": self.lon,
+            "radius_m": self.radius_m,
+            "bbox_px": list(self.bbox_px),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _LabelPolygon:
+    geometry: BaseGeometry
+    lat: float
+    lon: float
+
+
+@dataclass(frozen=True, slots=True)
+class _ProcessedSite:
+    entry: dict[str, object]
+    sample: SiteTileSample
+    split: str
+    source_mode: SourceMode
+    naip_hit: bool
+    overpass_hit: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _TileRasters:
+    dem: NDArray[np.float64]
+    support: NDArray[np.float32]
+    source_mode: SourceMode
+
+
+def _default_labels_path() -> Path:
+    relative = Path("data_v2/preserved_v1_labels/labels_arch.geojson")
+    for candidate in (Path.cwd() / relative, ROOT / relative):
+        if candidate.is_file():
+            return candidate
+    msg = f"preserved labels not found at {relative} under cwd or repository root"
+    raise FileNotFoundError(msg)
+
+
+def _make_transformers(metric_crs: str) -> tuple[Transformer, Transformer]:
+    to_metric = Transformer.from_crs("EPSG:4326", metric_crs, always_xy=True)
+    to_wgs84 = Transformer.from_crs(metric_crs, "EPSG:4326", always_xy=True)
+    return to_metric, to_wgs84
+
+
+def _aoi_center(aoi: AoiSpec) -> tuple[float, float]:
+    if aoi.center is not None:
+        return (float(aoi.center[0]), float(aoi.center[1]))
+    if aoi.bbox is None:
+        msg = "AOI defines neither center nor bbox"
+        raise ValueError(msg)
+    lon_min, lat_min, lon_max, lat_max = aoi.bbox
+    return ((lat_min + lat_max) / 2.0, (lon_min + lon_max) / 2.0)
+
+
+def _aoi_metric_geometry(aoi: AoiSpec, to_metric: Transformer) -> BaseGeometry:
+    lat, lon = _aoi_center(aoi)
+    x, y = to_metric.transform(lon, lat)
+    if aoi.center is not None:
+        return cast("BaseGeometry", Point(float(x), float(y)).buffer(float(aoi.buffer_m)))
+    if aoi.bbox is None:
+        msg = "AOI defines neither center nor bbox"
+        raise ValueError(msg)
+    lon_min, lat_min, lon_max, lat_max = aoi.bbox
+    xs, ys = to_metric.transform(
+        [lon_min, lon_max, lon_min, lon_max],
+        [lat_min, lat_min, lat_max, lat_max],
+    )
+    return cast(
+        "BaseGeometry",
+        box(float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys))),
+    )
+
+
+def split_leakage_polygons(
+    polygons: Sequence[BaseGeometry],
+    exclusion_geometries: Sequence[BaseGeometry],
+    *,
+    radius_m: float = LEAKAGE_MARGIN_M,
+) -> tuple[list[BaseGeometry], list[BaseGeometry]]:
+    """Split polygons into leakage-safe and excluded sets by metric AOI distance."""
+    if radius_m < 0.0:
+        msg = f"radius_m must be non-negative, got {radius_m}"
+        raise ValueError(msg)
+    kept: list[BaseGeometry] = []
+    excluded: list[BaseGeometry] = []
+    for polygon in polygons:
+        if polygon.is_empty:
+            continue
+        if any(polygon.distance(aoi) <= radius_m for aoi in exclusion_geometries):
+            excluded.append(polygon)
+        else:
+            kept.append(polygon)
+    return kept, excluded
+
+
+def is_within_leakage_radius(
+    geometry: BaseGeometry,
+    exclusion_geometries: Sequence[BaseGeometry],
+    *,
+    radius_m: float = LEAKAGE_MARGIN_M,
+) -> bool:
+    """Return True when ``geometry`` lies within ``radius_m`` of any exclusion AOI."""
+    return any(geometry.distance(aoi) <= radius_m for aoi in exclusion_geometries)
+
+
+def _find_root(parent: list[int], index: int) -> int:
+    root = index
+    while parent[root] != root:
+        root = int(parent[root])
+    while parent[index] != index:
+        next_index = int(parent[index])
+        parent[index] = root
+        index = next_index
+    return root
+
+
+def _connected_polygon_groups(
+    polygons: Sequence[BaseGeometry],
+    *,
+    merge_radius_m: float,
+) -> list[list[BaseGeometry]]:
+    count = len(polygons)
+    if count == 0:
+        return []
+    parent: list[int] = list(range(count))
+    tree = STRtree(polygons)
+    for index, polygon in enumerate(polygons):
+        query_geometry = polygon.buffer(merge_radius_m)
+        neighbors = cast("Sequence[object]", tree.query(query_geometry, predicate="intersects"))
+        for neighbor in neighbors:
+            neighbor_index = int(cast("int", neighbor))
+            if neighbor_index <= index:
+                continue
+            root_first = _find_root(parent, index)
+            root_second = _find_root(parent, neighbor_index)
+            if root_first != root_second:
+                parent[root_second] = root_first
+    groups: dict[int, list[BaseGeometry]] = {}
+    for index, polygon in enumerate(polygons):
+        groups.setdefault(_find_root(parent, index), []).append(polygon)
+    return list(groups.values())
+
+
+def _cluster_polygons(
+    polygons: Sequence[BaseGeometry],
+    *,
+    merge_radius_m: float,
+    to_wgs84: Transformer,
+) -> list[SiteCluster]:
+    groups = _connected_polygon_groups(polygons, merge_radius_m=merge_radius_m)
+    clusters: list[SiteCluster] = []
+    for members in groups:
+        merged = unary_union(members)
+        representative = merged.representative_point()
+        lon, lat = to_wgs84.transform(float(representative.x), float(representative.y))
+        clusters.append(
+            SiteCluster(
+                cluster_id="",
+                geometry=merged,
+                polygons=tuple(members),
+                center_32612=(float(representative.x), float(representative.y)),
+                lat=float(lat),
+                lon=float(lon),
+                total_area_m2=float(sum(polygon.area for polygon in members)),
+            )
+        )
+    clusters.sort(
+        key=lambda cluster: (
+            -cluster.total_area_m2,
+            cluster.center_32612[0],
+            cluster.center_32612[1],
+        )
+    )
+    return [
+        SiteCluster(
+            cluster_id=f"arch_cluster_{index:04d}",
+            geometry=cluster.geometry,
+            polygons=cluster.polygons,
+            center_32612=cluster.center_32612,
+            lat=cluster.lat,
+            lon=cluster.lon,
+            total_area_m2=cluster.total_area_m2,
+        )
+        for index, cluster in enumerate(clusters)
+    ]
+
+
+def cluster_label_polygons(
+    labels: geopandas.GeoDataFrame,
+    *,
+    metric_crs: str = "EPSG:32612",
+    merge_radius_m: float = CLUSTER_MERGE_RADIUS_M,
+    exclusion_geometries: Sequence[BaseGeometry] = (),
+    exclusion_radius_m: float = LEAKAGE_MARGIN_M,
+) -> tuple[list[SiteCluster], int]:
+    """Cluster label polygons in metric CRS, excluding leakage near held-out AOIs.
+
+    Returns ``(clusters, excluded_polygon_count)`` where every excluded polygon
+    lies within ``exclusion_radius_m`` of a supplied exclusion AOI geometry.
+    """
+    if merge_radius_m <= 0.0 or not math.isfinite(merge_radius_m):
+        msg = f"merge_radius_m must be positive and finite, got {merge_radius_m}"
+        raise ValueError(msg)
+    metric_labels = labels.to_crs(metric_crs)
+    raw_polygons: list[BaseGeometry] = []
+    for geometry in metric_labels.geometry:
+        if geometry is None or geometry.is_empty:
+            continue
+        raw_polygons.append(cast("BaseGeometry", geometry))
+    safe_polygons, excluded_polygons = split_leakage_polygons(
+        raw_polygons,
+        exclusion_geometries,
+        radius_m=exclusion_radius_m,
+    )
+    _to_metric, to_wgs84 = _make_transformers(metric_crs)
+    clusters = _cluster_polygons(
+        safe_polygons,
+        merge_radius_m=merge_radius_m,
+        to_wgs84=to_wgs84,
+    )
+    filtered: list[SiteCluster] = []
+    for cluster in clusters:
+        if is_within_leakage_radius(
+            cluster.geometry,
+            exclusion_geometries,
+            radius_m=exclusion_radius_m,
+        ):
+            continue
+        filtered.append(cluster)
+    return filtered, len(excluded_polygons)
+
+
+def _label_polygons(labels: geopandas.GeoDataFrame, *, metric_crs: str) -> list[_LabelPolygon]:
+    metric_labels = labels.to_crs(metric_crs)
+    _to_metric, to_wgs84 = _make_transformers(metric_crs)
+    has_lat = "lat" in metric_labels.columns
+    has_lon = "lon" in metric_labels.columns
+    records: list[_LabelPolygon] = []
+    for row_index, geometry in enumerate(metric_labels.geometry):
+        if geometry is None or geometry.is_empty:
+            continue
+        lat = math.nan
+        lon = math.nan
+        if has_lat and has_lon:
+            lat = float(metric_labels.iloc[row_index]["lat"])
+            lon = float(metric_labels.iloc[row_index]["lon"])
+        if not (math.isfinite(lat) and math.isfinite(lon)):
+            centroid = cast("BaseGeometry", geometry).centroid
+            lon, lat = to_wgs84.transform(float(centroid.x), float(centroid.y))
+        records.append(
+            _LabelPolygon(
+                geometry=cast("BaseGeometry", geometry),
+                lat=float(lat),
+                lon=float(lon),
+            )
+        )
+    return records
+
+
+def _bounds_wgs84(
+    bounds_32612: Bounds32612, to_wgs84: Transformer
+) -> tuple[float, float, float, float]:
+    min_x, min_y, max_x, max_y = bounds_32612
+    xs = [min_x, max_x, min_x, max_x, (min_x + max_x) / 2.0, (min_x + max_x) / 2.0]
+    ys = [min_y, min_y, max_y, max_y, min_y, max_y]
+    lons, lats = to_wgs84.transform(xs, ys)
+    return (float(min(lons)), float(min(lats)), float(max(lons)), float(max(lats)))
+
+
+def _tile_bounds(
+    center_32612: tuple[float, float],
+    *,
+    tile_size: int,
+    resolution_m: float,
+) -> Bounds32612:
+    half = tile_size * resolution_m / 2.0
+    center_x, center_y = center_32612
+    return (center_x - half, center_y - half, center_x + half, center_y + half)
+
+
+def _tile_transform(bounds: Bounds32612, tile_size: int) -> Affine:
+    return transform_from_bounds(*bounds, tile_size, tile_size)
+
+
+def _geometry_bbox_px(
+    geometry: BaseGeometry,
+    bounds: Bounds32612,
+    *,
+    tile_size: int,
+    resolution_m: float,
+) -> tuple[float, float, float, float]:
+    min_x, _min_y, _max_x, max_y = bounds
+    geom_min_x, geom_min_y, geom_max_x, geom_max_y = geometry.bounds
+    x_min = (geom_min_x - min_x) / resolution_m
+    x_max = (geom_max_x - min_x) / resolution_m
+    y_min = (max_y - geom_max_y) / resolution_m
+    y_max = (max_y - geom_min_y) / resolution_m
+    clamped = (
+        float(np.clip(x_min, 0.0, float(tile_size))),
+        float(np.clip(y_min, 0.0, float(tile_size))),
+        float(np.clip(x_max, 0.0, float(tile_size))),
+        float(np.clip(y_max, 0.0, float(tile_size))),
+    )
+    if clamped[2] <= clamped[0]:
+        clamped = (clamped[0], clamped[1], min(clamped[0] + 1.0, float(tile_size)), clamped[3])
+    if clamped[3] <= clamped[1]:
+        clamped = (clamped[0], clamped[1], clamped[2], min(clamped[1] + 1.0, float(tile_size)))
+    return clamped
+
+
+def _classify_polygon(geometry: BaseGeometry) -> int:
+    area = float(geometry.area)
+    perimeter = float(geometry.length)
+    circularity = 0.0
+    if perimeter > 0.0:
+        circularity = min(1.0, 4.0 * math.pi * area / (perimeter * perimeter))
+    aspect = 1.0
+    rectangle = geometry.minimum_rotated_rectangle
+    if isinstance(rectangle, Polygon):
+        coordinates = list(rectangle.exterior.coords)
+        edges = [
+            math.hypot(
+                coordinates[index + 1][0] - coordinates[index][0],
+                coordinates[index + 1][1] - coordinates[index][1],
+            )
+            for index in range(max(0, len(coordinates) - 2))
+        ]
+        if len(edges) >= 2:
+            long_edge = max(edges[:2])
+            short_edge = max(min(edges[:2]), 1e-9)
+            aspect = long_edge / short_edge
+    if aspect >= 4.0:
+        return _LINEAR_CLASS
+    if circularity >= 0.72:
+        return _ENCLOSURE_CLASS
+    if area < 150.0:
+        return _MOUND_CLASS
+    return _COMPOUND_CLASS
+
+
+def _rasterize_masks(
+    polygons: Sequence[BaseGeometry],
+    bounds: Bounds32612,
+    *,
+    tile_size: int,
+) -> tuple[NDArray[np.float32], NDArray[np.int64]]:
+    shapes: list[tuple[dict[str, object], int]] = []
+    for polygon in polygons:
+        if polygon.is_empty:
+            continue
+        class_index = _classify_polygon(polygon)
+        shapes.append((cast("dict[str, object]", mapping(polygon)), class_index))
+    if not shapes:
+        return (
+            np.zeros((tile_size, tile_size), dtype=np.float32),
+            np.zeros((tile_size, tile_size), dtype=np.int64),
+        )
+    grid = _tile_transform(bounds, tile_size)
+    raw = rasterize(
+        cast("Any", shapes),
+        out_shape=(tile_size, tile_size),
+        transform=grid,
+        fill=0,
+        dtype="int64",
+    )
+    class_mask = np.asarray(raw, dtype=np.int64)
+    fg_mask = (class_mask > 0).astype(np.float32)
+    return fg_mask, class_mask
+
+
+def _site_masks_and_references(
+    site: SitePlan,
+    *,
+    bounds: Bounds32612,
+    tile_size: int,
+    resolution_m: float,
+    label_polygons: Sequence[_LabelPolygon],
+    label_tree: STRtree,
+    to_wgs84: Transformer,
+) -> tuple[NDArray[np.float32], NDArray[np.int64], list[SiteReference]]:
+    zeros_fg = np.zeros((tile_size, tile_size), dtype=np.float32)
+    zeros_class = np.zeros((tile_size, tile_size), dtype=np.int64)
+    if not site.is_positive:
+        return zeros_fg, zeros_class, []
+    min_x, min_y, max_x, max_y = bounds
+    tile_box = box(min_x, min_y, max_x, max_y)
+    selected: list[_LabelPolygon] = []
+    if site.source_polygons is not None:
+        for polygon in site.source_polygons:
+            if polygon.intersects(tile_box):
+                centroid = polygon.centroid
+                lon, lat = to_wgs84.transform(float(centroid.x), float(centroid.y))
+                selected.append(_LabelPolygon(geometry=polygon, lat=float(lat), lon=float(lon)))
+    else:
+        indices = cast(
+            "Sequence[object]",
+            label_tree.query(tile_box, predicate="intersects"),
+        )
+        selected = [label_polygons[int(cast("int", index))] for index in indices]
+    if not selected:
+        if not site.named_aoi:
+            return zeros_fg, zeros_class, []
+        center_x, center_y = site.center_32612
+        disk = Point(center_x, center_y).buffer(FALLBACK_DISK_RADIUS_M)
+        fg_mask, class_mask = _rasterize_masks(
+            [disk],
+            bounds,
+            tile_size=tile_size,
+        )
+        reference = SiteReference(
+            item_id=f"{site.site_id}_ref_00",
+            site_id=site.site_id,
+            lat=site.lat,
+            lon=site.lon,
+            radius_m=FALLBACK_DISK_RADIUS_M,
+            bbox_px=_geometry_bbox_px(
+                disk,
+                bounds,
+                tile_size=tile_size,
+                resolution_m=resolution_m,
+            ),
+        )
+        return fg_mask, class_mask, [reference]
+    polygons = [record.geometry for record in selected]
+    fg_mask, class_mask = _rasterize_masks(
+        polygons,
+        bounds,
+        tile_size=tile_size,
+    )
+    references: list[SiteReference] = []
+    for index, record in enumerate(selected):
+        area = max(float(record.geometry.area), 1.0)
+        radius_m = max(math.sqrt(area / math.pi), 2.0 * resolution_m)
+        references.append(
+            SiteReference(
+                item_id=f"{site.site_id}_ref_{index:02d}",
+                site_id=site.site_id,
+                lat=record.lat,
+                lon=record.lon,
+                radius_m=radius_m,
+                bbox_px=_geometry_bbox_px(
+                    record.geometry,
+                    bounds,
+                    tile_size=tile_size,
+                    resolution_m=resolution_m,
+                ),
+            )
+        )
+    return fg_mask, class_mask, references
+
+
+def _fill_residual_nans(
+    array: NDArray[np.float64],
+    *,
+    max_missing_fraction: float = 0.5,
+) -> NDArray[np.float64]:
+    finite = np.isfinite(array)
+    if bool(finite.all()):
+        return np.asarray(array, dtype=np.float64)
+    if not bool(finite.any()):
+        msg = "raster window has no finite cells"
+        raise ValueError(msg)
+    missing_fraction = float((~finite).mean())
+    if missing_fraction > max_missing_fraction:
+        msg = f"raster window is {missing_fraction:.1%} missing; refusing to fill"
+        raise ValueError(msg)
+    indices: Any = ndimage.distance_transform_edt(
+        ~finite,
+        return_distances=False,
+        return_indices=True,
+    )
+    rows = np.asarray(indices[0], dtype=np.intp)
+    cols = np.asarray(indices[1], dtype=np.intp)
+    return np.asarray(array[rows, cols], dtype=np.float64)
+
+
+def _reproject_raster_to_grid(
+    raster_path: Path,
+    bounds: Bounds32612,
+    *,
+    metric_crs: str,
+    tile_size: int,
+    resampling: Resampling,
+) -> NDArray[np.float64]:
+    destination_transform = _tile_transform(bounds, tile_size)
+    with rasterio.open(raster_path) as source:
+        raw = np.asarray(source.read(1), dtype=np.float64)
+        nodata = source.nodata
+        source_crs = source.crs or rasterio.crs.CRS.from_string(metric_crs)
+        source_transform = source.transform
+    if nodata is not None and math.isfinite(float(nodata)):
+        raw[np.isclose(raw, float(nodata), rtol=0.0, atol=0.0)] = np.nan
+    destination = np.full((tile_size, tile_size), np.nan, dtype=np.float64)
+    reproject(
+        source=raw,
+        destination=destination,
+        src_transform=source_transform,
+        src_crs=source_crs,
+        dst_transform=destination_transform,
+        dst_crs=rasterio.crs.CRS.from_string(metric_crs),
+        resampling=resampling,
+        src_nodata=np.nan if bool(np.isnan(raw).any()) else None,
+        dst_nodata=np.nan,
+    )
+    return destination
+
+
+def _load_cog_window(
+    url: str,
+    *,
+    bounds: Bounds32612,
+    metric_crs: str,
+    tile_size: int,
+) -> NDArray[np.float64]:
+    min_x, min_y, max_x, max_y = bounds
+    destination_transform = _tile_transform(bounds, tile_size)
+    vsi_url = url if url.startswith("/vsicurl/") else f"/vsicurl/{url}"
+    with rasterio.open(vsi_url) as source:
+        source_crs = source.crs or rasterio.crs.CRS.from_string("EPSG:4326")
+        source_bounds = transform_bounds(
+            rasterio.crs.CRS.from_string(metric_crs),
+            source_crs,
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+            densify_pts=21,
+        )
+        left, bottom, right, top = source_bounds
+        pad_x = abs(float(source.transform.a)) * 4.0
+        pad_y = abs(float(source.transform.e)) * 4.0
+        read_window = (
+            window_from_bounds(
+                left - pad_x,
+                bottom - pad_y,
+                right + pad_x,
+                top + pad_y,
+                transform=source.transform,
+            )
+            .round_offsets()
+            .round_lengths()
+        )
+        fill_value = np.nan if source.nodata is None else float(source.nodata)
+        raw = np.asarray(
+            source.read(1, window=read_window, boundless=True, fill_value=fill_value),
+            dtype=np.float64,
+        )
+        nodata = source.nodata
+        window_transform = source.window_transform(read_window)
+    if nodata is not None and math.isfinite(float(nodata)):
+        raw[np.isclose(raw, float(nodata), rtol=0.0, atol=0.0)] = np.nan
+    destination = np.full((tile_size, tile_size), np.nan, dtype=np.float64)
+    reproject(
+        source=raw,
+        destination=destination,
+        src_transform=window_transform,
+        src_crs=source_crs,
+        dst_transform=destination_transform,
+        dst_crs=rasterio.crs.CRS.from_string(metric_crs),
+        resampling=Resampling.bilinear,
+        src_nodata=np.nan if bool(np.isnan(raw).any()) else None,
+        dst_nodata=np.nan,
+    )
+    return _fill_residual_nans(destination)
+
+
+def _bbox_overlap_area(first: Sequence[float], second: Sequence[float]) -> float:
+    width = min(first[2], second[2]) - max(first[0], second[0])
+    height = min(first[3], second[3]) - max(first[1], second[1])
+    if width <= 0.0 or height <= 0.0:
+        return 0.0
+    return float(width * height)
+
+
+def _sort_tiles_by_overlap[T: (DemTile, LidarTile)](
+    tiles: Sequence[T],
+    bbox_wgs84: tuple[float, float, float, float],
+) -> list[T]:
+    return sorted(
+        tiles,
+        key=lambda tile: (
+            -_bbox_overlap_area(tile.bbox, bbox_wgs84),
+            tile.tile_id,
+        ),
+    )
+
+
+def _run_pdal_sync(pipeline: Mapping[str, Any]) -> str:
+    return run_pdal_pipeline(pipeline, timeout_s=300.0)
+
+
+def _unlink_files(paths: Sequence[Path]) -> None:
+    for path in paths:
+        path.unlink(missing_ok=True)
+
+
+def _remove_tree(path: Path) -> None:
+    if path.exists():
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _ensure_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+
+
+async def _fetch_ql1_dfm(
+    us3dep: US3DEP,
+    *,
+    bbox_wgs84: tuple[float, float, float, float],
+    bounds: Bounds32612,
+    metric_crs: str,
+    tile_size: int,
+    resolution_m: float,
+    work_dir: Path,
+) -> _TileRasters:
+    tiles = await us3dep.query_lidar(bbox_wgs84, quality_level="QL1")
+    if not tiles:
+        msg = "no QL1 lidar tiles returned"
+        raise RuntimeError(msg)
+    ordered = _sort_tiles_by_overlap(tiles, bbox_wgs84)
+    intersecting = [tile for tile in ordered if _bbox_overlap_area(tile.bbox, bbox_wgs84) > 0.0]
+    selected = intersecting[:2]
+    if not selected:
+        msg = "no LAZ tile intersects the site window"
+        raise RuntimeError(msg)
+    min_x, min_y, max_x, max_y = bounds
+    pdal_bounds = (
+        min_x - PDAL_BOUNDS_PAD_M,
+        min_y - PDAL_BOUNDS_PAD_M,
+        max_x + PDAL_BOUNDS_PAD_M,
+        max_y + PDAL_BOUNDS_PAD_M,
+    )
+    dem_accumulator = np.full((tile_size, tile_size), np.nan, dtype=np.float64)
+    support_accumulator = np.zeros((tile_size, tile_size), dtype=np.float64)
+    support_scale = 1.0 / (resolution_m * resolution_m)
+    await anyio.to_thread.run_sync(_ensure_dir, work_dir)
+    for tile in selected:
+        safe_name = "".join(
+            character for character in str(tile.tile_id) if character.isalnum() or character in "-_"
+        )
+        stem = safe_name or "tile"
+        laz_path = work_dir / f"{stem}.laz"
+        dfm_path = work_dir / f"{stem}_dfm.tif"
+        support_path = work_dir / f"{stem}_support.tif"
+        dtm_path = work_dir / f"{stem}_dtm.tif"
+        try:
+            await us3dep.download(tile.url, laz_path, expected_size=int(tile.size_bytes))
+            pipeline = build_pdal_dfm_pipeline(
+                laz_path,
+                dfm_path,
+                support_path,
+                dtm_path,
+                resolution_m=resolution_m,
+                max_wall_height_m=2.5,
+                bounds=list(pdal_bounds),
+            )
+            await anyio.to_thread.run_sync(_run_pdal_sync, pipeline)
+            dem_part = _reproject_raster_to_grid(
+                dfm_path,
+                bounds,
+                metric_crs=metric_crs,
+                tile_size=tile_size,
+                resampling=Resampling.bilinear,
+            )
+            support_part = _reproject_raster_to_grid(
+                support_path,
+                bounds,
+                metric_crs=metric_crs,
+                tile_size=tile_size,
+                resampling=Resampling.nearest,
+            )
+            finite_part = np.isfinite(dem_part)
+            if not bool(finite_part.any()):
+                continue
+            missing_accumulator = ~np.isfinite(dem_accumulator)
+            fill_mask = missing_accumulator & finite_part
+            dem_accumulator[fill_mask] = dem_part[fill_mask]
+            support_finite = np.isfinite(support_part)
+            support_accumulator[support_finite] += support_part[support_finite] * support_scale
+        finally:
+            await anyio.to_thread.run_sync(
+                _unlink_files,
+                (laz_path, dfm_path, support_path, dtm_path),
+            )
+            _ = enforce_cache_budget(work_dir, QL1_CACHE_CAP_BYTES)
+    if not bool(np.isfinite(dem_accumulator).any()):
+        msg = "QL1 PDAL pipeline produced no finite DEM cells"
+        raise RuntimeError(msg)
+    dem = _fill_residual_nans(dem_accumulator)
+    support = np.nan_to_num(support_accumulator, nan=0.0, posinf=0.0, neginf=0.0)
+    support = np.maximum(support, 0.0)
+    return _TileRasters(
+        dem=dem,
+        support=np.asarray(support, dtype=np.float32),
+        source_mode="ql1_laz_dfm",
+    )
+
+
+async def _fetch_dem_cog(
+    us3dep: US3DEP,
+    *,
+    bbox_wgs84: tuple[float, float, float, float],
+    bounds: Bounds32612,
+    metric_crs: str,
+    tile_size: int,
+) -> _TileRasters:
+    tiles = await us3dep.query_dem(bbox_wgs84)
+    if not tiles:
+        msg = "no 1 m DEM tiles returned"
+        raise RuntimeError(msg)
+    ordered = _sort_tiles_by_overlap(tiles, bbox_wgs84)
+    last_error: Exception | None = None
+    for tile in ordered:
+        try:
+            dem = _load_cog_window(
+                str(tile.url),
+                bounds=bounds,
+                metric_crs=metric_crs,
+                tile_size=tile_size,
+            )
+        except (OSError, ValueError, rasterio.errors.RasterioError) as exc:
+            last_error = exc
+            continue
+        support = np.full((tile_size, tile_size), 4.0, dtype=np.float32)
+        return _TileRasters(dem=dem, support=support, source_mode="dem_1m_cog")
+    msg = f"all DEM COG windows failed: {last_error}"
+    raise RuntimeError(msg)
+
+
+async def _maybe_fetch_naip(
+    bbox_wgs84: tuple[float, float, float, float],
+    *,
+    tile_size: int,
+    site_id: str,
+) -> NDArray[np.float32] | None:
+    try:
+        aerial = await fetch_naip_rgba(
+            bbox_wgs84,
+            epsg=4326,
+            width=tile_size,
+            height=tile_size,
+            timeout_s=NAIP_TIMEOUT_S,
+        )
+    except (httpx.HTTPError, OSError, ValueError, RuntimeError) as exc:
+        logger.warning("NAIP fetch failed for %s: %s", site_id, exc)
+        return None
+    array = np.asarray(aerial, dtype=np.float32)
+    if array.shape != (4, tile_size, tile_size):
+        logger.warning("NAIP tile shape mismatch for %s: %s", site_id, array.shape)
+        return None
+    if not bool(np.isfinite(array).all()):
+        array = np.nan_to_num(array, nan=0.0, posinf=1.0, neginf=0.0).astype(np.float32)
+    return array
+
+
+def _overpass_layer(tags: Mapping[str, object]) -> str | None:
+    if "highway" in tags:
+        return "roads"
+    if "building" in tags:
+        return "buildings"
+    if tags.get("natural") == "water" or "waterway" in tags or tags.get("landuse") == "reservoir":
+        return "water"
+    if tags.get("power") in {"line", "minor_line"}:
+        return "powerlines"
+    if (
+        tags.get("landuse") == "quarry"
+        or tags.get("man_made") == "mine"
+        or tags.get("historic") == "mine"
+    ):
+        return "mines"
+    return None
+
+
+def _overpass_geometry(
+    element: Mapping[str, object],
+    layer: str,
+) -> dict[str, object] | None:
+    element_type = element.get("type")
+    if element_type == "node":
+        lat = element.get("lat")
+        lon = element.get("lon")
+        if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+            return {"type": "Point", "coordinates": [float(lon), float(lat)]}
+        return None
+    raw_geometry = element.get("geometry")
+    if not isinstance(raw_geometry, list):
+        return None
+    coordinates: list[list[float]] = []
+    for point in cast("list[object]", raw_geometry):
+        if not isinstance(point, dict):
+            continue
+        point_map = cast("dict[str, object]", point)
+        lat = point_map.get("lat")
+        lon = point_map.get("lon")
+        if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+            coordinates.append([float(lon), float(lat)])
+    if len(coordinates) < 2:
+        return None
+    closed = (
+        len(coordinates) >= 4
+        and coordinates[0][0] == coordinates[-1][0]
+        and coordinates[0][1] == coordinates[-1][1]
+    )
+    if closed and layer in {"buildings", "water"}:
+        return {"type": "Polygon", "coordinates": [coordinates]}
+    return {"type": "LineString", "coordinates": coordinates}
+
+
+def _parse_overpass_elements(
+    elements: Sequence[object],
+    features_by_layer: dict[str, list[dict[str, object]]],
+) -> None:
+    for raw_element in elements:
+        if not isinstance(raw_element, dict):
+            continue
+        element = cast("dict[str, object]", raw_element)
+        raw_tags = element.get("tags")
+        if not isinstance(raw_tags, dict):
+            continue
+        tags = cast("dict[str, object]", raw_tags)
+        layer = _overpass_layer(tags)
+        if layer is None:
+            continue
+        geometry = _overpass_geometry(element, layer)
+        if geometry is None:
+            continue
+        features_by_layer[layer].append(
+            {
+                "type": "Feature",
+                "properties": dict(tags),
+                "geometry": geometry,
+            }
+        )
+
+
+def _write_veto_geojson(
+    vectors_dir: Path,
+    features_by_layer: Mapping[str, list[dict[str, object]]],
+) -> None:
+    vectors_dir.mkdir(parents=True, exist_ok=True)
+    for name in VETO_LAYER_NAMES:
+        write_json(
+            vectors_dir / f"{name}.geojson",
+            {"type": "FeatureCollection", "features": features_by_layer[name]},
+        )
+
+
+async def _request_overpass(bbox_wgs84: tuple[float, float, float, float]) -> httpx.Response:
+    query = build_overpass_query(bbox_wgs84)
+    async with httpx.AsyncClient(timeout=OVERPASS_TIMEOUT_S, follow_redirects=True) as client:
+        return await client.post(
+            OVERPASS_URL,
+            data={"data": query},
+            headers={"User-Agent": USE_USER_AGENT},
+            timeout=OVERPASS_TIMEOUT_S,
+        )
+
+
+def _extract_overpass_response(
+    response: httpx.Response,
+    features_by_layer: dict[str, list[dict[str, object]]],
+    *,
+    site_id: str,
+) -> bool:
+    if response.status_code != 200:
+        logger.warning(
+            "Overpass returned status %s for %s; writing empty layers",
+            response.status_code,
+            site_id,
+        )
+        return False
+    payload = cast("object", response.json())
+    if not isinstance(payload, dict):
+        return False
+    elements = cast("dict[str, object]", payload).get("elements")
+    if not isinstance(elements, list):
+        return False
+    _parse_overpass_elements(cast("list[object]", elements), features_by_layer)
+    return True
+
+
+async def fetch_overpass_vectors(
+    bbox_wgs84: tuple[float, float, float, float],
+    vectors_dir: Path,
+    *,
+    site_id: str,
+) -> bool:
+    """Fetch OSM veto vectors and write the five GeoJSON layers; never raises."""
+    features_by_layer: dict[str, list[dict[str, object]]] = {name: [] for name in VETO_LAYER_NAMES}
+    hit = False
+    try:
+        response = await _request_overpass(bbox_wgs84)
+    except (httpx.HTTPError, OSError, ValueError) as exc:
+        logger.warning("Overpass fetch failed for %s: %s; writing empty layers", site_id, exc)
+    else:
+        hit = _extract_overpass_response(response, features_by_layer, site_id=site_id)
+    _write_veto_geojson(vectors_dir, features_by_layer)
+    return hit
+
+
+def _cap_plan(
+    region: RegionConfig,
+    clusters: Sequence[SiteCluster],
+    *,
+    max_train_sites: int,
+    max_val_sites: int,
+    max_neg_sites: int,
+    to_metric: Transformer,
+) -> tuple[list[SitePlan], list[SitePlan], list[SitePlan], list[SitePlan]]:
+    train_plans: list[SitePlan] = []
+    val_plans: list[SitePlan] = []
+    test_plans: list[SitePlan] = []
+    neg_plans: list[SitePlan] = []
+    for name in region.role_names("train"):
+        aoi = region.aoi(name)
+        lat, lon = _aoi_center(aoi)
+        center_x, center_y = to_metric.transform(lon, lat)
+        train_plans.append(
+            SitePlan(
+                site_id=name,
+                role="train",
+                lat=lat,
+                lon=lon,
+                center_32612=(float(center_x), float(center_y)),
+                is_positive=True,
+                sensitivity=aoi.sensitivity,
+                named_aoi=True,
+            )
+        )
+    for name in region.role_names("val"):
+        aoi = region.aoi(name)
+        lat, lon = _aoi_center(aoi)
+        center_x, center_y = to_metric.transform(lon, lat)
+        val_plans.append(
+            SitePlan(
+                site_id=name,
+                role="val",
+                lat=lat,
+                lon=lon,
+                center_32612=(float(center_x), float(center_y)),
+                is_positive=True,
+                sensitivity=aoi.sensitivity,
+                named_aoi=True,
+            )
+        )
+    for name in region.role_names("test"):
+        aoi = region.aoi(name)
+        lat, lon = _aoi_center(aoi)
+        center_x, center_y = to_metric.transform(lon, lat)
+        test_plans.append(
+            SitePlan(
+                site_id=name,
+                role="test",
+                lat=lat,
+                lon=lon,
+                center_32612=(float(center_x), float(center_y)),
+                is_positive=True,
+                sensitivity=aoi.sensitivity,
+                named_aoi=True,
+            )
+        )
+    for name in region.role_names("negative_control"):
+        aoi = region.aoi(name)
+        lat, lon = _aoi_center(aoi)
+        center_x, center_y = to_metric.transform(lon, lat)
+        neg_plans.append(
+            SitePlan(
+                site_id=name,
+                role="negative_control",
+                lat=lat,
+                lon=lon,
+                center_32612=(float(center_x), float(center_y)),
+                is_positive=False,
+                sensitivity=aoi.sensitivity,
+                named_aoi=False,
+                source_polygons=(),
+            )
+        )
+    train_plans = train_plans[: max(0, max_train_sites)]
+    val_plans = val_plans[: max(0, max_val_sites)]
+    neg_plans = neg_plans[: max(0, max_neg_sites)]
+    train_slots = max(0, max_train_sites - len(train_plans))
+    val_slots = max(0, max_val_sites - len(val_plans))
+    for cluster in clusters[:train_slots]:
+        train_plans.append(
+            SitePlan(
+                site_id=cluster.cluster_id,
+                role="train",
+                lat=cluster.lat,
+                lon=cluster.lon,
+                center_32612=cluster.center_32612,
+                is_positive=True,
+                sensitivity="public",
+                named_aoi=False,
+                source_polygons=cluster.polygons,
+            )
+        )
+    for cluster in clusters[train_slots : train_slots + val_slots]:
+        val_plans.append(
+            SitePlan(
+                site_id=cluster.cluster_id,
+                role="val",
+                lat=cluster.lat,
+                lon=cluster.lon,
+                center_32612=cluster.center_32612,
+                is_positive=True,
+                sensitivity="public",
+                named_aoi=False,
+                source_polygons=cluster.polygons,
+            )
+        )
+    return train_plans, val_plans, test_plans, neg_plans
+
+
+def _background_plans(
+    train_plans: Sequence[SitePlan],
+    *,
+    region: RegionConfig,
+    tile_size: int,
+    resolution_m: float,
+    label_tree: STRtree,
+    exclusion_geometries: Sequence[BaseGeometry],
+    to_wgs84: Transformer,
+) -> list[SitePlan]:
+    region_lon_min, region_lat_min, region_lon_max, region_lat_max = region.bounds
+    backgrounds: list[SitePlan] = []
+    for site in train_plans:
+        center_x, center_y = site.center_32612
+        chosen: SitePlan | None = None
+        for delta_x, delta_y in _BACKGROUND_OFFSETS_M:
+            candidate_x = center_x + delta_x
+            candidate_y = center_y + delta_y
+            bounds = _tile_bounds(
+                (candidate_x, candidate_y),
+                tile_size=tile_size,
+                resolution_m=resolution_m,
+            )
+            tile_box = box(*bounds)
+            if (
+                len(cast("Sequence[object]", label_tree.query(tile_box, predicate="intersects")))
+                > 0
+            ):
+                continue
+            if is_within_leakage_radius(tile_box, exclusion_geometries, radius_m=LEAKAGE_MARGIN_M):
+                continue
+            lon, lat = to_wgs84.transform(candidate_x, candidate_y)
+            if not (
+                region_lon_min <= float(lon) <= region_lon_max
+                and region_lat_min <= float(lat) <= region_lat_max
+            ):
+                continue
+            chosen = SitePlan(
+                site_id=f"{site.site_id}_bg",
+                role="train",
+                lat=float(lat),
+                lon=float(lon),
+                center_32612=(candidate_x, candidate_y),
+                is_positive=False,
+                sensitivity=site.sensitivity,
+                named_aoi=False,
+                source_polygons=(),
+            )
+            break
+        if chosen is not None:
+            backgrounds.append(chosen)
+    return backgrounds
+
+
+def _tile_metrics(
+    dem: NDArray[np.float64],
+    *,
+    resolution_m: float,
+) -> tuple[float, float, float]:
+    gradient_y, gradient_x = np.gradient(dem, resolution_m)
+    slope_deg = np.degrees(np.arctan(np.hypot(gradient_x, gradient_y)))
+    curvature = np.gradient(np.gradient(dem, resolution_m, axis=0), resolution_m, axis=0)
+    return (
+        float(np.mean(slope_deg)),
+        float(np.mean(dem)),
+        float(np.std(curvature)),
+    )
+
+
+def _relative_to(path: Path, base: Path) -> str:
+    try:
+        return str(path.relative_to(base))
+    except ValueError:
+        return str(path)
+
+
+async def _fetch_site_rasters(
+    us3dep: US3DEP,
+    *,
+    site: SitePlan,
+    bounds: Bounds32612,
+    bbox_wgs84: tuple[float, float, float, float],
+    metric_crs: str,
+    tile_size: int,
+    resolution_m: float,
+    use_ql1: bool,
+    work_dir: Path,
+) -> _TileRasters:
+    if use_ql1:
+        try:
+            return await _fetch_ql1_dfm(
+                us3dep,
+                bbox_wgs84=bbox_wgs84,
+                bounds=bounds,
+                metric_crs=metric_crs,
+                tile_size=tile_size,
+                resolution_m=resolution_m,
+                work_dir=work_dir,
+            )
+        except (
+            SourceError,
+            RuntimeError,
+            OSError,
+            ValueError,
+            TimeoutError,
+            rasterio.errors.RasterioError,
+        ) as exc:
+            logger.warning("QL1 fetch failed for %s; falling back to DEM: %s", site.site_id, exc)
+    return await _fetch_dem_cog(
+        us3dep,
+        bbox_wgs84=bbox_wgs84,
+        bounds=bounds,
+        metric_crs=metric_crs,
+        tile_size=tile_size,
+    )
+
+
+async def _process_site(
+    us3dep: US3DEP,
+    *,
+    site: SitePlan,
+    split: str,
+    out_dir: Path,
+    bounds: Bounds32612,
+    bbox_wgs84: tuple[float, float, float, float],
+    metric_crs: str,
+    tile_size: int,
+    resolution_m: float,
+    use_ql1: bool,
+    work_dir: Path,
+    label_polygons: Sequence[_LabelPolygon],
+    label_tree: STRtree,
+    to_wgs84: Transformer,
+    skip_overpass: bool,
+    skip_naip: bool,
+) -> _ProcessedSite:
+    rasters = await _fetch_site_rasters(
+        us3dep,
+        site=site,
+        bounds=bounds,
+        bbox_wgs84=bbox_wgs84,
+        metric_crs=metric_crs,
+        tile_size=tile_size,
+        resolution_m=resolution_m,
+        use_ql1=use_ql1,
+        work_dir=work_dir,
+    )
+    dem = np.asarray(rasters.dem, dtype=np.float64)
+    support = np.asarray(rasters.support, dtype=np.float32)
+    fg_mask, class_mask, references = _site_masks_and_references(
+        site,
+        bounds=bounds,
+        tile_size=tile_size,
+        resolution_m=resolution_m,
+        label_polygons=label_polygons,
+        label_tree=label_tree,
+        to_wgs84=to_wgs84,
+    )
+    stack = derive_fixed_metric_stack(dem, resolution_m, support_pts_m2=support)
+    aerial = (
+        None
+        if skip_naip
+        else await _maybe_fetch_naip(bbox_wgs84, tile_size=tile_size, site_id=site.site_id)
+    )
+    vectors_dir: Path | None = None
+    overpass_hit = False
+    if site.role in {"test", "negative_control"} and not skip_overpass:
+        vectors_dir = out_dir / "vectors" / site.site_id
+        overpass_hit = await fetch_overpass_vectors(
+            bbox_wgs84,
+            vectors_dir,
+            site_id=site.site_id,
+        )
+    mean_slope_deg, mean_elevation_m, curvature_std = _tile_metrics(
+        dem,
+        resolution_m=resolution_m,
+    )
+    site_dir = out_dir / "sites" / site.site_id
+    await anyio.to_thread.run_sync(_ensure_dir, site_dir)
+    np.save(site_dir / "dem.npy", dem.astype(np.float32))
+    np.save(site_dir / "support.npy", support.astype(np.float32))
+    np.save(site_dir / "terrain.npy", stack)
+    np.save(site_dir / "fg_mask.npy", fg_mask)
+    np.save(site_dir / "class_mask.npy", class_mask)
+    aerial_path: str | None = None
+    if aerial is not None:
+        np.save(site_dir / "aerial.npy", aerial.astype(np.float32))
+        aerial_path = _relative_to(site_dir / "aerial.npy", out_dir)
+    if split == "train" or site.role == "negative_control":
+        ssl_dir = out_dir / "ssl_stacks"
+        await anyio.to_thread.run_sync(_ensure_dir, ssl_dir)
+        np.save(ssl_dir / f"{site.site_id}.npy", stack)
+    entry: dict[str, object] = {
+        "site_id": site.site_id,
+        "sample_id": site.site_id,
+        "role": site.role,
+        "lat": site.lat,
+        "lon": site.lon,
+        "bounds_32612": list(bounds),
+        "resolution_m": resolution_m,
+        "source_mode": rasters.source_mode,
+        "dem": _relative_to(site_dir / "dem.npy", out_dir),
+        "terrain": _relative_to(site_dir / "terrain.npy", out_dir),
+        "support": _relative_to(site_dir / "support.npy", out_dir),
+        "aerial": aerial_path,
+        "vectors_dir": None if vectors_dir is None else _relative_to(vectors_dir, out_dir),
+        "references": [reference.as_dict() for reference in references],
+        "sensitivity": site.sensitivity,
+        "fg_mask": _relative_to(site_dir / "fg_mask.npy", out_dir),
+        "class_mask": _relative_to(site_dir / "class_mask.npy", out_dir),
+        "is_positive": site.is_positive,
+        "mean_slope_deg": mean_slope_deg,
+        "mean_elevation_m": mean_elevation_m,
+        "curvature_std": curvature_std,
+    }
+    sample = SiteTileSample(
+        sample_id=site.site_id,
+        site_id=site.site_id,
+        terrain=stack,
+        fg_mask=fg_mask,
+        class_mask=class_mask,
+        mean_slope_deg=mean_slope_deg,
+        mean_elevation_m=mean_elevation_m,
+        curvature_std=curvature_std,
+        is_positive=site.is_positive,
+        aerial=aerial,
+    )
+    return _ProcessedSite(
+        entry=entry,
+        sample=sample,
+        split=split,
+        source_mode=rasters.source_mode,
+        naip_hit=aerial is not None,
+        overpass_hit=overpass_hit,
+    )
+
+
+def _disk_usage_bytes(root: Path) -> int:
+    total = 0
+    for path in root.rglob("*"):
+        if path.is_file():
+            try:
+                total += path.stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+@dataclass(frozen=True, slots=True)
+class _IngestPreparation:
+    region: RegionConfig
+    resolved_labels: Path
+    metric_crs: str
+    to_wgs84: Transformer
+    label_polygons: list[_LabelPolygon]
+    label_tree: STRtree
+    train_sites: list[SitePlan]
+    val_plans: list[SitePlan]
+    test_plans: list[SitePlan]
+    neg_plans: list[SitePlan]
+    backgrounds: list[SitePlan]
+    ql1_site_ids: set[str]
+    excluded_polygon_count: int
+    cluster_count: int
+
+
+@dataclass(slots=True)
+class _IngestState:
+    train_entries: list[dict[str, object]] = field(default_factory=list)
+    val_entries: list[dict[str, object]] = field(default_factory=list)
+    test_entries: list[dict[str, object]] = field(default_factory=list)
+    neg_entries: list[dict[str, object]] = field(default_factory=list)
+    train_samples: list[SiteTileSample] = field(default_factory=list)
+    val_samples: list[SiteTileSample] = field(default_factory=list)
+    test_samples: list[SiteTileSample] = field(default_factory=list)
+    neg_samples: list[SiteTileSample] = field(default_factory=list)
+    skipped: list[dict[str, str]] = field(default_factory=list)
+    source_modes: dict[str, int] = field(
+        default_factory=lambda: {"ql1_laz_dfm": 0, "dem_1m_cog": 0}
+    )
+    source_modes_by_split: dict[str, dict[str, int]] = field(default_factory=dict)
+    naip_hits: int = 0
+    naip_attempts: int = 0
+    overpass_hits: int = 0
+    overpass_attempts: int = 0
+
+
+def _assign_ql1_ids(
+    *,
+    test_plans: Sequence[SitePlan],
+    train_plans: Sequence[SitePlan],
+    val_plans: Sequence[SitePlan],
+    neg_plans: Sequence[SitePlan],
+    max_ql1_sites: int,
+) -> set[str]:
+    ql1_ids = {site.site_id for site in test_plans}
+    candidates = [*train_plans, *val_plans, *neg_plans]
+    ql1_ids.update(site.site_id for site in candidates[:max_ql1_sites])
+    return ql1_ids
+
+
+def _count_excluded_clusters(
+    labels: geopandas.GeoDataFrame,
+    *,
+    metric_crs: str,
+    merge_radius_m: float,
+    exclusion_geometries: Sequence[BaseGeometry],
+    exclusion_radius_m: float,
+) -> int:
+    metric_labels = labels.to_crs(metric_crs)
+    polygons = [
+        cast("BaseGeometry", geometry)
+        for geometry in metric_labels.geometry
+        if geometry is not None and not geometry.is_empty
+    ]
+    _to_metric, to_wgs84 = _make_transformers(metric_crs)
+    clusters = _cluster_polygons(
+        polygons,
+        merge_radius_m=merge_radius_m,
+        to_wgs84=to_wgs84,
+    )
+    return sum(
+        1
+        for cluster in clusters
+        if is_within_leakage_radius(
+            cluster.geometry,
+            exclusion_geometries,
+            radius_m=exclusion_radius_m,
+        )
+    )
+
+
+def _prepare_ingest(
+    *,
+    region_name: str,
+    labels_path: Path | None,
+    max_train_sites: int,
+    max_val_sites: int,
+    max_neg_sites: int,
+    max_ql1_sites: int,
+    tile_size: int,
+    resolution_m: float,
+) -> _IngestPreparation:
+    region = load_region_config(region_name)
+    resolved_labels = labels_path if labels_path is not None else _default_labels_path()
+    labels = load_preserved_southwest_labels(resolved_labels)
+    metric_crs = region.metric_crs
+    to_metric, to_wgs84 = _make_transformers(metric_crs)
+    leakage_roles: tuple[AoiRole, ...] = ("test", "val")
+    exclusion_geometries = [
+        _aoi_metric_geometry(region.aoi(name), to_metric)
+        for role in leakage_roles
+        for name in region.role_names(role)
+    ]
+    clusters, excluded_polygon_count = cluster_label_polygons(
+        labels,
+        metric_crs=metric_crs,
+        merge_radius_m=CLUSTER_MERGE_RADIUS_M,
+        exclusion_geometries=exclusion_geometries,
+        exclusion_radius_m=LEAKAGE_MARGIN_M,
+    )
+    excluded_cluster_count = _count_excluded_clusters(
+        labels,
+        metric_crs=metric_crs,
+        merge_radius_m=CLUSTER_MERGE_RADIUS_M,
+        exclusion_geometries=exclusion_geometries,
+        exclusion_radius_m=LEAKAGE_MARGIN_M,
+    )
+    label_polygons = _label_polygons(labels, metric_crs=metric_crs)
+    label_tree = STRtree([record.geometry for record in label_polygons])
+    train_plans, val_plans, test_plans, neg_plans = _cap_plan(
+        region,
+        clusters,
+        max_train_sites=max_train_sites,
+        max_val_sites=max_val_sites,
+        max_neg_sites=max_neg_sites,
+        to_metric=to_metric,
+    )
+    backgrounds = _background_plans(
+        train_plans,
+        region=region,
+        tile_size=tile_size,
+        resolution_m=resolution_m,
+        label_tree=label_tree,
+        exclusion_geometries=exclusion_geometries,
+        to_wgs84=to_wgs84,
+    )
+    ql1_site_ids = _assign_ql1_ids(
+        test_plans=test_plans,
+        train_plans=train_plans,
+        val_plans=val_plans,
+        neg_plans=neg_plans,
+        max_ql1_sites=max_ql1_sites,
+    )
+    return _IngestPreparation(
+        region=region,
+        resolved_labels=resolved_labels,
+        metric_crs=metric_crs,
+        to_wgs84=to_wgs84,
+        label_polygons=label_polygons,
+        label_tree=label_tree,
+        train_sites=[*train_plans, *backgrounds],
+        val_plans=val_plans,
+        test_plans=test_plans,
+        neg_plans=neg_plans,
+        backgrounds=backgrounds,
+        ql1_site_ids=ql1_site_ids,
+        excluded_polygon_count=excluded_polygon_count,
+        cluster_count=excluded_cluster_count,
+    )
+
+
+def _record_processed(
+    state: _IngestState,
+    processed: _ProcessedSite,
+    *,
+    site: SitePlan,
+    skip_overpass: bool,
+    skip_naip: bool,
+) -> None:
+    state.source_modes[processed.source_mode] += 1
+    split_counts = state.source_modes_by_split.setdefault(
+        processed.split,
+        {"ql1_laz_dfm": 0, "dem_1m_cog": 0},
+    )
+    split_counts[processed.source_mode] += 1
+    if not skip_naip:
+        state.naip_attempts += 1
+    if processed.naip_hit:
+        state.naip_hits += 1
+    if site.role in {"test", "negative_control"} and not skip_overpass:
+        state.overpass_attempts += 1
+    if processed.overpass_hit:
+        state.overpass_hits += 1
+    targets: dict[str, tuple[list[dict[str, object]], list[SiteTileSample]]] = {
+        "train": (state.train_entries, state.train_samples),
+        "val": (state.val_entries, state.val_samples),
+        "test": (state.test_entries, state.test_samples),
+        "negative_control": (state.neg_entries, state.neg_samples),
+    }
+    entries, samples = targets[processed.split]
+    entries.append(processed.entry)
+    samples.append(processed.sample)
+
+
+async def _ingest_site_safe(
+    us3dep: US3DEP,
+    prep: _IngestPreparation,
+    site: SitePlan,
+    split: str,
+    *,
+    out_dir: Path,
+    tile_size: int,
+    resolution_m: float,
+    work_dir: Path,
+    skip_overpass: bool,
+    skip_naip: bool,
+) -> tuple[_ProcessedSite | None, str | None]:
+    bounds = _tile_bounds(
+        site.center_32612,
+        tile_size=tile_size,
+        resolution_m=resolution_m,
+    )
+    bbox_wgs84 = _bounds_wgs84(bounds, prep.to_wgs84)
+    try:
+        processed = await _process_site(
+            us3dep,
+            site=site,
+            split=split,
+            out_dir=out_dir,
+            bounds=bounds,
+            bbox_wgs84=bbox_wgs84,
+            metric_crs=prep.metric_crs,
+            tile_size=tile_size,
+            resolution_m=resolution_m,
+            use_ql1=site.site_id in prep.ql1_site_ids,
+            work_dir=work_dir,
+            label_polygons=prep.label_polygons,
+            label_tree=prep.label_tree,
+            to_wgs84=prep.to_wgs84,
+            skip_overpass=skip_overpass,
+            skip_naip=skip_naip,
+        )
+    except (
+        SourceError,
+        RuntimeError,
+        OSError,
+        ValueError,
+        TimeoutError,
+        rasterio.errors.RasterioError,
+    ) as exc:
+        logger.exception("Skipping site %s", site.site_id)
+        return None, str(exc)
+    return processed, None
+
+
+async def _run_ingest_loop(
+    prep: _IngestPreparation,
+    state: _IngestState,
+    *,
+    out_dir: Path,
+    tile_size: int,
+    resolution_m: float,
+    skip_overpass: bool,
+    skip_naip: bool,
+) -> None:
+    us3dep = US3DEP()
+    work_dir = out_dir / "_raw_cache"
+    ordered_groups: tuple[tuple[str, Sequence[SitePlan]], ...] = (
+        ("test", prep.test_plans),
+        ("negative_control", prep.neg_plans),
+        ("train", prep.train_sites),
+        ("val", prep.val_plans),
+    )
+    try:
+        for split, plans in ordered_groups:
+            for site in plans:
+                processed, error = await _ingest_site_safe(
+                    us3dep,
+                    prep,
+                    site,
+                    split,
+                    out_dir=out_dir,
+                    tile_size=tile_size,
+                    resolution_m=resolution_m,
+                    work_dir=work_dir,
+                    skip_overpass=skip_overpass,
+                    skip_naip=skip_naip,
+                )
+                if processed is None:
+                    state.skipped.append({"site_id": site.site_id, "reason": error or "unknown"})
+                    continue
+                _record_processed(
+                    state,
+                    processed,
+                    site=site,
+                    skip_overpass=skip_overpass,
+                    skip_naip=skip_naip,
+                )
+    finally:
+        await anyio.to_thread.run_sync(_remove_tree, work_dir)
+
+
+def _write_ingest_outputs(
+    prep: _IngestPreparation,
+    state: _IngestState,
+    *,
+    out_dir: Path,
+    tile_size: int,
+    resolution_m: float,
+    seed: int,
+) -> dict[str, object]:
+    assert_site_disjoint(
+        state.train_samples,
+        state.val_samples,
+        [*state.test_samples, *state.neg_samples],
+    )
+    write_json(
+        out_dir / "train_manifest.json",
+        {"train": state.train_entries, "val": state.val_entries},
+    )
+    write_json(
+        out_dir / "test_manifest.json",
+        {"test": state.test_entries, "negative_control": state.neg_entries},
+    )
+    ssl_dir = out_dir / "ssl_stacks"
+    ssl_stacks = sorted(path.name for path in ssl_dir.glob("*.npy")) if ssl_dir.is_dir() else []
+    summary: dict[str, object] = {
+        "region": prep.region.region,
+        "labels_path": str(prep.resolved_labels),
+        "tile_size": tile_size,
+        "resolution_m": resolution_m,
+        "seed": seed,
+        "split_counts": {
+            "train": len(state.train_entries),
+            "val": len(state.val_entries),
+            "test": len(state.test_entries),
+            "negative_control": len(state.neg_entries),
+        },
+        "source_mode_counts": state.source_modes,
+        "source_modes_by_split": state.source_modes_by_split,
+        "naip_hits": state.naip_hits,
+        "naip_attempts": state.naip_attempts,
+        "overpass_hits": state.overpass_hits,
+        "overpass_attempts": state.overpass_attempts,
+        "leakage_check": "passed",
+        "excluded_polygons_near_test_val": prep.excluded_polygon_count,
+        "excluded_clusters_near_test_val": prep.cluster_count,
+        "skipped_sites": state.skipped,
+        "ql1_site_ids": sorted(prep.ql1_site_ids),
+        "background_negative_sites": [plan.site_id for plan in prep.backgrounds],
+        "ssl_stacks": ssl_stacks,
+        "total_disk_bytes": _disk_usage_bytes(out_dir),
+    }
+    write_json(out_dir / "ingest_summary.json", summary)
+    return summary
+
+
+async def ingest_southwest(
+    *,
+    out_dir: Path,
+    region_name: str = "us_southwest",
+    labels_path: Path | None = None,
+    max_train_sites: int = 16,
+    max_val_sites: int = 8,
+    max_neg_sites: int = 4,
+    max_ql1_sites: int = 4,
+    tile_size: int = DEFAULT_TILE_SIZE,
+    resolution_m: float = DEFAULT_RESOLUTION_M,
+    seed: int = 42,
+    skip_overpass: bool = False,
+    skip_naip: bool = False,
+) -> dict[str, object]:
+    """Ingest US Southwest training/validation/test tiles and write manifests."""
+    if tile_size <= 0:
+        msg = f"tile_size must be positive, got {tile_size}"
+        raise ValueError(msg)
+    if not math.isfinite(resolution_m) or resolution_m <= 0.0:
+        msg = f"resolution_m must be positive and finite, got {resolution_m}"
+        raise ValueError(msg)
+    if max_train_sites < 0 or max_val_sites < 0 or max_neg_sites < 0 or max_ql1_sites < 0:
+        msg = "site caps must be non-negative"
+        raise ValueError(msg)
+    prep = _prepare_ingest(
+        region_name=region_name,
+        labels_path=labels_path,
+        max_train_sites=max_train_sites,
+        max_val_sites=max_val_sites,
+        max_neg_sites=max_neg_sites,
+        max_ql1_sites=max_ql1_sites,
+        tile_size=tile_size,
+        resolution_m=resolution_m,
+    )
+    await anyio.to_thread.run_sync(_ensure_dir, out_dir)
+    state = _IngestState()
+    await _run_ingest_loop(
+        prep,
+        state,
+        out_dir=out_dir,
+        tile_size=tile_size,
+        resolution_m=resolution_m,
+        skip_overpass=skip_overpass,
+        skip_naip=skip_naip,
+    )
+    return _write_ingest_outputs(
+        prep,
+        state,
+        out_dir=out_dir,
+        tile_size=tile_size,
+        resolution_m=resolution_m,
+        seed=seed,
+    )
