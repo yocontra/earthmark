@@ -18,6 +18,7 @@ from shapely.geometry import Point, box
 from typer.testing import CliRunner
 
 from earthmark.cli import app
+from earthmark.critic import HYPOTHESIS_NAMES, CriticVerdict
 from earthmark.evidence import EvidenceLedger
 from earthmark.jsonio import read_json, write_json
 from earthmark.models import (
@@ -643,6 +644,165 @@ def test_cli_run_eval_offline_end_to_end(
     assert int(cast("int", summary["evidence_records"])) == 3
     assert int(cast("int", summary["public_catalog_records"])) == 2
     assert int(cast("int", summary["public_catalog_withheld"])) == 1
+
+
+def test_run_site_evaluation_handles_critic_value_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """One malformed critic verdict is warned and counted without aborting the evaluation."""
+    manifest_dir = tmp_path / "test_data"
+    manifest_dir.mkdir()
+    dem = _ring_dem(128, ring_radius_m=12.0)
+    to_metric = Transformer.from_crs("EPSG:4326", "EPSG:32612", always_xy=True)
+    ring_radius_px = 12.0 / RESOLUTION_M
+    center_px = 128.0 / 2.0
+    bbox_px = [
+        center_px - ring_radius_px,
+        center_px - ring_radius_px,
+        center_px + ring_radius_px,
+        center_px + ring_radius_px,
+    ]
+
+    def site_entry(site_id: str, *, lat: float, lon: float) -> dict[str, object]:
+        paths = _write_npy_tile(manifest_dir, site_id, dem=dem, positive=True)
+        center_x, center_y = to_metric.transform(lon, lat)
+        half_m = 128.0 * RESOLUTION_M / 2.0
+        bounds_32612 = [
+            float(center_x) - half_m,
+            float(center_y) - half_m,
+            float(center_x) + half_m,
+            float(center_y) + half_m,
+        ]
+        _write_empty_vector_layers(manifest_dir / "vectors" / site_id)
+        return {
+            "site_id": site_id,
+            "sample_id": site_id,
+            "role": "test",
+            "lat": lat,
+            "lon": lon,
+            "bounds_32612": bounds_32612,
+            "resolution_m": RESOLUTION_M,
+            **paths,
+            "aerial": None,
+            "vectors_dir": f"vectors/{site_id}",
+            "references": [
+                {
+                    "item_id": f"{site_id}_ref_00",
+                    "site_id": site_id,
+                    "lat": lat,
+                    "lon": lon,
+                    "radius_m": 12.0,
+                    "bbox_px": bbox_px,
+                }
+            ],
+            "sensitivity": "public",
+            "is_positive": True,
+        }
+
+    manifest = manifest_dir / "test_manifest.json"
+    write_json(
+        manifest,
+        {
+            "test": [
+                site_entry("test_a_ring", lat=35.0, lon=-111.0),
+                site_entry("test_b_ring", lat=35.2, lon=-111.2),
+            ],
+            "negative_control": [],
+        },
+    )
+    checkpoint = _save_proposer_checkpoint(tmp_path / "proposer.pt", hidden_dim=8)
+
+    def fake_predict(
+        _model: DualStreamProposer,
+        terrain: torch.Tensor,
+        _aerial: torch.Tensor | None,
+        *,
+        resolution_m: float,
+        score_threshold: float,
+        device: torch.device,
+    ) -> list[ProposerBox]:
+        del score_threshold, device
+        center_y = int(terrain.shape[-2]) / 2.0
+        center_x = int(terrain.shape[-1]) / 2.0
+        half_px = 12.0 / resolution_m
+        return [
+            ProposerBox(
+                bbox_yx=(
+                    center_y - half_px,
+                    center_x - half_px,
+                    center_y + half_px,
+                    center_x + half_px,
+                ),
+                center_yx=(center_y, center_x),
+                radius_m=12.0,
+                score=0.91,
+                class_name="enclosure",
+                area_m2=math.pi * 12.0 * 12.0,
+            )
+        ]
+
+    class _StubCritic:
+        @staticmethod
+        def judge_plate(plate_path: Path | str, *, context: str = "") -> CriticVerdict:
+            del context
+            if "test_a_ring" in Path(plate_path).name:
+                msg = "malformed critic verdict JSON"
+                raise ValueError(msg)
+            return CriticVerdict.model_validate(
+                {
+                    "scores": dict.fromkeys(HYPOTHESIS_NAMES, 0.2),
+                    "winning_hypothesis": "natural_geology",
+                    "calibrated_arch_prob": 0.2,
+                    "evidence_observations": ["ring visible in DEM panel"],
+                    "falsifying_check": "field excavation",
+                    "backend": "stub",
+                }
+            )
+
+    def fake_build_critic(
+        _backend: str,
+        *,
+        model: str | None,
+        adapter: Path | None,
+    ) -> Any:
+        del model, adapter
+        return _StubCritic()
+
+    monkeypatch.setattr(infer_module, "_predict_tile_boxes", fake_predict)
+    monkeypatch.setattr(infer_module, "_build_critic", fake_build_critic)
+    out = tmp_path / "eval_out"
+    with caplog.at_level("WARNING"):
+        summary = infer_module.run_site_evaluation(
+            checkpoint=checkpoint,
+            test_manifest=manifest,
+            out_dir=out,
+            backbone="resnet18",
+            aerial_backbone=None,
+            hidden_dim=8,
+            device="cpu",
+            score_threshold=0.30,
+            critic_backend="ollama",
+            max_critic_plates=2,
+        )
+    assert int(cast("int", summary["n_plates"])) == 2
+    assert int(cast("int", summary["n_critic_verdicts"])) == 1
+    assert int(cast("int", summary["n_critic_failures"])) == 1
+    persisted = _read_json_object(out / "eval_summary.json")
+    assert int(cast("int", persisted["n_critic_failures"])) == 1
+    expected_warning = "critic failed for candidate test_a_ring__c000"
+    assert any(expected_warning in record.message for record in caplog.records)
+    ledger = EvidenceLedger(out / "evidence.jsonl")
+    records = ledger.read_all(verify=True)
+    assert len(records) == 2
+    assert all(record.verify_seal() for record in records)
+    by_site = {record.site_hint: record for record in records}
+    assert by_site["test_a_ring"].critic_verdict is None
+    scored_verdict = by_site["test_b_ring"].critic_verdict
+    assert isinstance(scored_verdict, dict)
+    assert scored_verdict["winning_hypothesis"] == "natural_geology"
+    assert len(sorted((out / "plates").glob("*.png"))) == 2
 
 
 def _polygon_geometry(
