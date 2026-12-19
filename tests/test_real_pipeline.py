@@ -18,6 +18,7 @@ from shapely.geometry import Point, box
 from typer.testing import CliRunner
 
 from earthmark.cli import app
+from earthmark.config import AoiSpec, RegionConfig
 from earthmark.critic import HYPOTHESIS_NAMES, CriticVerdict
 from earthmark.evidence import EvidenceLedger
 from earthmark.jsonio import read_json, write_json
@@ -1447,6 +1448,215 @@ async def test_skip_ql1_disables_test_aoi_ql1_fetching(
     )
     assert rasters.source_mode == "dem_1m_cog"
     assert calls == ["cog"]
+
+
+def test_background_negative_inherits_ql1_eligibility_from_parent() -> None:
+    """Paired *_bg negatives get QL1 whenever their parent site is selected."""
+    parent = _make_site("arch_cluster_0000", role="train")
+    background = SitePlan(
+        site_id=f"{parent.site_id}_bg",
+        role="train",
+        lat=parent.lat,
+        lon=parent.lon,
+        center_32612=(parent.center_32612[0] + 800.0, parent.center_32612[1]),
+        is_positive=False,
+        sensitivity=parent.sensitivity,
+        named_aoi=False,
+        source_polygons=(),
+    )
+    unselected_parent = _make_site("arch_cluster_0001", role="train")
+    unselected_background = SitePlan(
+        site_id=f"{unselected_parent.site_id}_bg",
+        role="train",
+        lat=unselected_parent.lat,
+        lon=unselected_parent.lon,
+        center_32612=(
+            unselected_parent.center_32612[0] + 800.0,
+            unselected_parent.center_32612[1],
+        ),
+        is_positive=False,
+        sensitivity=unselected_parent.sensitivity,
+        named_aoi=False,
+        source_polygons=(),
+    )
+    ql1_ids = ingest_module._assign_ql1_ids(
+        test_plans=[],
+        train_plans=[parent, unselected_parent],
+        val_plans=[],
+        neg_plans=[],
+        background_plans=[background, unselected_background],
+        max_ql1_sites=1,
+    )
+    assert ql1_ids == {"arch_cluster_0000", "arch_cluster_0000_bg"}
+    val_parent = _make_site("aoi_val_pair", role="val")
+    val_background = SitePlan(
+        site_id=f"{val_parent.site_id}_bg",
+        role="val",
+        lat=val_parent.lat,
+        lon=val_parent.lon,
+        center_32612=(val_parent.center_32612[0], val_parent.center_32612[1] + 800.0),
+        is_positive=False,
+        sensitivity=val_parent.sensitivity,
+        named_aoi=False,
+        source_polygons=(),
+    )
+    val_ql1_ids = ingest_module._assign_ql1_ids(
+        test_plans=[],
+        train_plans=[],
+        val_plans=[val_parent],
+        neg_plans=[],
+        background_plans=[val_background],
+        max_ql1_sites=1,
+    )
+    assert val_ql1_ids == {"aoi_val_pair", "aoi_val_pair_bg"}
+    assert (
+        ingest_module._assign_ql1_ids(
+            test_plans=[],
+            train_plans=[parent],
+            val_plans=[],
+            neg_plans=[],
+            background_plans=[background],
+            max_ql1_sites=1,
+            skip_ql1=True,
+        )
+        == set()
+    )
+
+
+def test_val_positive_sites_get_site_disjoint_background_negatives(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Val positives pair with val *_bg negatives kept clear of test/negative/train sites."""
+    to_metric = Transformer.from_crs("EPSG:4326", "EPSG:32612", always_xy=True)
+    to_wgs84 = Transformer.from_crs("EPSG:32612", "EPSG:4326", always_xy=True)
+    val_lat, val_lon = 32.1, -110.95
+    val_x, val_y = to_metric.transform(val_lon, val_lat)
+    train_lon, train_lat = to_wgs84.transform(val_x + 2100.0, val_y)
+    region = RegionConfig(
+        region="synthetic_val_bg",
+        name="Synthetic val background test",
+        metric_crs="EPSG:32612",
+        bounds=(-111.2, 31.9, -110.7, 32.3),
+        aois={
+            "train_site_alpha": AoiSpec(
+                center=(float(train_lat), float(train_lon)),
+                role="train",
+            ),
+            "val_site_alpha": AoiSpec(center=(val_lat, val_lon), role="val"),
+        },
+    )
+    labels = tmp_path / "labels.geojson"
+    write_json(
+        labels,
+        {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"name": "far_polygon"},
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [
+                            [
+                                [-100.0, 40.0],
+                                [-99.99, 40.0],
+                                [-99.99, 40.01],
+                                [-100.0, 40.0],
+                            ]
+                        ],
+                    },
+                }
+            ],
+        },
+    )
+
+    def fake_load_region_config(region_name: str) -> RegionConfig:
+        del region_name
+        return region
+
+    monkeypatch.setattr(ingest_module, "load_region_config", fake_load_region_config)
+    prep = ingest_module._prepare_ingest(
+        region_name=region.region,
+        labels_path=labels,
+        max_train_sites=1,
+        max_val_sites=1,
+        max_neg_sites=1,
+        max_ql1_sites=80,
+        tile_size=ingest_module.DEFAULT_TILE_SIZE,
+        resolution_m=ingest_module.DEFAULT_RESOLUTION_M,
+    )
+    assert [plan.site_id for plan in prep.val_plans] == ["val_site_alpha"]
+    assert [plan.site_id for plan in prep.val_backgrounds] == ["val_site_alpha_bg"]
+    val_background = prep.val_backgrounds[0]
+    assert val_background.role == "val"
+    assert not val_background.is_positive
+    assert val_background.sensitivity == prep.val_plans[0].sensitivity
+    assert val_background.center_32612 == pytest.approx(
+        (val_x, val_y + ingest_module.BACKGROUND_OFFSET_M)
+    )
+    assert "val_site_alpha_bg" in prep.ql1_site_ids
+    assert "val_site_alpha" in prep.ql1_site_ids
+    train_ids = {plan.site_id for plan in prep.train_sites}
+    assert train_ids.isdisjoint({plan.site_id for plan in (*prep.val_plans, *prep.val_backgrounds)})
+    tile = ingest_module.DEFAULT_TILE_SIZE
+    resolution = ingest_module.DEFAULT_RESOLUTION_M
+    val_box = box(
+        *ingest_module._tile_bounds(
+            val_background.center_32612, tile_size=tile, resolution_m=resolution
+        )
+    )
+    for plan in prep.train_sites:
+        train_box = box(
+            *ingest_module._tile_bounds(plan.center_32612, tile_size=tile, resolution_m=resolution)
+        )
+        assert val_box.distance(train_box) > ingest_module.LEAKAGE_MARGIN_M
+
+    def sample(site_id: str, *, is_positive: bool) -> SiteTileSample:
+        return SiteTileSample(
+            sample_id=site_id,
+            site_id=site_id,
+            terrain=np.zeros((1, 1), dtype=np.float32),
+            fg_mask=np.zeros((1, 1), dtype=np.float32),
+            class_mask=np.zeros((1, 1), dtype=np.int64),
+            mean_slope_deg=0.0,
+            mean_elevation_m=0.0,
+            curvature_std=0.0,
+            is_positive=is_positive,
+        )
+
+    assert_site_disjoint(
+        [sample(plan.site_id, is_positive=plan.is_positive) for plan in prep.train_sites],
+        [
+            sample(plan.site_id, is_positive=plan.is_positive)
+            for plan in (*prep.val_plans, *prep.val_backgrounds)
+        ],
+    )
+
+
+def test_localized_clusters_sort_before_oversized_clusters() -> None:
+    """Localized site-scale clusters (<= 7500 m^2) sort ahead of oversized clusters."""
+    oversized = box(100.0, 100.0, 400.0, 400.0)
+    localized_small = box(5000.0, 100.0, 5040.0, 140.0)
+    localized_large = box(10000.0, 100.0, 10050.0, 140.0)
+    labels = geopandas.GeoDataFrame(
+        {"name": ["oversized", "localized_small", "localized_large"]},
+        geometry=[oversized, localized_small, localized_large],
+        crs="EPSG:32612",
+    )
+    clusters, excluded_count = cluster_label_polygons(
+        labels,
+        metric_crs="EPSG:32612",
+        merge_radius_m=2000.0,
+    )
+    assert excluded_count == 0
+    assert len(clusters) == 3
+    assert [cluster.total_area_m2 for cluster in clusters] == pytest.approx(
+        [2000.0, 1600.0, 90000.0]
+    )
+    assert clusters[0].total_area_m2 <= ingest_module.LOCALIZED_CLUSTER_MAX_AREA_M2
+    assert clusters[1].total_area_m2 <= ingest_module.LOCALIZED_CLUSTER_MAX_AREA_M2
+    assert clusters[2].total_area_m2 > ingest_module.LOCALIZED_CLUSTER_MAX_AREA_M2
 
 
 @pytest.mark.parametrize(
