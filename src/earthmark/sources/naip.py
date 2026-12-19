@@ -7,6 +7,7 @@ from io import BytesIO
 from typing import TYPE_CHECKING, Final
 from urllib.parse import urlencode
 
+import anyio
 import httpx
 import numpy as np
 from PIL import Image
@@ -19,6 +20,8 @@ if TYPE_CHECKING:
 NAIP_EXPORT_URL: Final = (
     "https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPImagery/ImageServer/exportImage"
 )
+
+NAIP_RETRY_STATUS: Final = frozenset({429, 500, 502, 503, 504})
 
 
 def build_naip_export_url(
@@ -56,6 +59,32 @@ def build_naip_export_url(
     return f"{NAIP_EXPORT_URL}?{urlencode(params)}"
 
 
+async def _get_with_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    headers: dict[str, str],
+    timeout_s: float,
+    max_attempts: int,
+    retry_backoff_s: float,
+) -> httpx.Response:
+    """GET ``url`` with linear backoff on transient statuses and transport errors."""
+    attempt = 1
+    while True:
+        try:
+            response = await client.get(url, headers=headers, timeout=timeout_s)
+        except httpx.TransportError:
+            if attempt >= max_attempts:
+                raise
+        else:
+            if response.status_code not in NAIP_RETRY_STATUS or attempt >= max_attempts:
+                response.raise_for_status()
+                return response
+        if retry_backoff_s > 0.0:
+            await anyio.sleep(retry_backoff_s * attempt)
+        attempt += 1
+
+
 async def fetch_naip_rgba(
     bounds: BBox,
     *,
@@ -65,20 +94,43 @@ async def fetch_naip_rgba(
     bands: str = "0,1,2,3",
     client: httpx.AsyncClient | None = None,
     timeout_s: float = 60.0,
+    max_attempts: int = 3,
+    retry_backoff_s: float = 0.5,
 ) -> np.ndarray:
     """Fetch a NAIP tile as a ``(4, H, W)`` float32 RGBA array in ``[0, 1]``.
 
     Grayscale and three-band RGB responses are expanded to RGBA with opaque
     alpha. Pass ``client`` to reuse an existing ``httpx.AsyncClient``.
+    Transient HTTP statuses (429, 500, 502, 503, 504) and transport errors are
+    retried up to ``max_attempts`` times with linear backoff.
     """
+    if max_attempts < 1:
+        msg = f"max_attempts must be at least 1, got {max_attempts}"
+        raise ValueError(msg)
+    if retry_backoff_s < 0.0:
+        msg = f"retry_backoff_s must be non-negative, got {retry_backoff_s}"
+        raise ValueError(msg)
     url = build_naip_export_url(bounds, epsg=epsg, width=width, height=height, bands=bands)
     headers = {"User-Agent": USER_AGENT}
     if client is None:
         async with httpx.AsyncClient(timeout=timeout_s, follow_redirects=True) as owned:
-            response = await owned.get(url, headers=headers, timeout=timeout_s)
+            response = await _get_with_retry(
+                owned,
+                url,
+                headers=headers,
+                timeout_s=timeout_s,
+                max_attempts=max_attempts,
+                retry_backoff_s=retry_backoff_s,
+            )
     else:
-        response = await client.get(url, headers=headers, timeout=timeout_s)
-    response.raise_for_status()
+        response = await _get_with_retry(
+            client,
+            url,
+            headers=headers,
+            timeout_s=timeout_s,
+            max_attempts=max_attempts,
+            retry_backoff_s=retry_backoff_s,
+        )
     with Image.open(BytesIO(response.content)) as image:
         converted = image.convert("RGBA")
         if converted.size != (width, height):
