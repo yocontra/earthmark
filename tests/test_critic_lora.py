@@ -564,9 +564,19 @@ def test_verdict_decoding_schema_is_strict_and_llguidance_compatible():
     }
     assert properties["evidence_observations"] == {
         "type": "array",
-        "items": {"type": "string"},
+        "minItems": 1,
+        "maxItems": 3,
+        "items": {
+            "type": "string",
+            "maxLength": 220,
+            "pattern": r"^[\x20-\x7E]*$",
+        },
     }
-    assert properties["falsifying_check"] == {"type": "string"}
+    assert properties["falsifying_check"] == {
+        "type": "string",
+        "maxLength": 260,
+        "pattern": r"^[\x20-\x7E]*$",
+    }
 
 
 def test_verdict_decoding_schema_compiles_with_llguidance():
