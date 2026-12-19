@@ -244,19 +244,50 @@ class DualStreamProposer(nn.Module):
         return ProposerOutput(fg_logits=fg_logits, class_logits=class_logits)
 
 
+def _negative_peak_loss(
+    fg_logits: Tensor,
+    target: Tensor,
+    *,
+    neg_peak_weight: float,
+    neg_peak_topk: int,
+) -> Tensor:
+    negative_tiles = target.amax(dim=(-3, -2, -1)) < 0.5
+    if neg_peak_weight <= 0.0 or not bool(negative_tiles.any()):
+        return fg_logits.new_zeros(())
+    negative_logits = fg_logits[negative_tiles].reshape(int(negative_tiles.sum()), -1)
+    topk = min(neg_peak_topk, negative_logits.shape[-1])
+    peak_logits = torch.topk(negative_logits, k=topk, dim=-1).values
+    return functional.binary_cross_entropy_with_logits(
+        peak_logits,
+        torch.zeros_like(peak_logits),
+    )
+
+
 def proposer_loss(
     fg_logits: Tensor,
     class_logits: Tensor,
     fg_mask: Tensor,
     class_mask: Tensor,
     *,
-    pos_weight: float = 2.0,
+    pos_weight: float = 1.5,
     dice_weight: float = 1.0,
     ce_weight: float = 1.0,
+    neg_peak_weight: float = 0.5,
+    neg_peak_topk: int = 64,
 ) -> Tensor:
-    """Weighted BCE plus soft Dice foreground loss plus multi-class cross entropy."""
+    """Weighted BCE plus soft Dice foreground loss plus multi-class cross entropy.
+
+    Negative tiles also receive a top-k peak penalty that pushes down their highest
+    foreground logits, suppressing localized false-positive blobs.
+    """
     if not math.isfinite(pos_weight) or pos_weight <= 0.0:
         msg = f"pos_weight must be positive and finite, got {pos_weight}"
+        raise ValueError(msg)
+    if not math.isfinite(neg_peak_weight) or neg_peak_weight < 0.0:
+        msg = f"neg_peak_weight must be non-negative and finite, got {neg_peak_weight}"
+        raise ValueError(msg)
+    if neg_peak_topk < 1:
+        msg = f"neg_peak_topk must be at least 1, got {neg_peak_topk}"
         raise ValueError(msg)
     target = fg_mask.to(dtype=fg_logits.dtype)
     if target.ndim == fg_logits.ndim - 1:
@@ -291,7 +322,13 @@ def proposer_loss(
             align_corners=False,
         )
     ce = functional.cross_entropy(class_logits, labels)
-    return bce + dice_weight * dice + ce_weight * ce
+    neg_peak_loss = _negative_peak_loss(
+        fg_logits,
+        target,
+        neg_peak_weight=neg_peak_weight,
+        neg_peak_topk=neg_peak_topk,
+    )
+    return bce + dice_weight * dice + ce_weight * ce + neg_peak_weight * neg_peak_loss
 
 
 def _to_numpy(value: Tensor | np.ndarray) -> np.ndarray:

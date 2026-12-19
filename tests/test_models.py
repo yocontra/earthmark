@@ -25,6 +25,7 @@ from earthmark.models import (
     resolve_device,
     train_proposer,
 )
+from earthmark.models.train import augment_training_sample
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -550,3 +551,256 @@ def test_train_proposer_one_epoch_cpu_and_site_leakage_guard(tmp_path: Path) -> 
     leak_val = [_sample("l2", "site_shared", positive=False)]
     with pytest.raises(ValueError, match="site_id leakage"):
         train_proposer(model, leak_train, leak_val, epochs=1, device="cpu")
+
+
+def _numpy(value: np.ndarray | torch.Tensor) -> np.ndarray:
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().numpy()
+    return np.asarray(value)
+
+
+def _centered_positive_sample(tile: int = 64, *, constant_terrain: float = 0.0) -> SiteTileSample:
+    fg_mask = torch.zeros(1, tile, tile, dtype=torch.float32)
+    fg_mask[:, 28:36, 28:36] = 1.0
+    class_mask = torch.zeros(tile, tile, dtype=torch.long)
+    class_mask[28:36, 28:36] = 2
+    terrain = torch.full((NUM_BANDS, tile, tile), constant_terrain, dtype=torch.float32)
+    return SiteTileSample(
+        sample_id="pos",
+        site_id="site_quad",
+        terrain=terrain,
+        fg_mask=fg_mask,
+        class_mask=class_mask,
+        mean_slope_deg=5.0,
+        mean_elevation_m=1500.0,
+        curvature_std=0.1,
+        is_positive=True,
+    )
+
+
+def test_augment_training_sample_moves_mask_across_all_quadrants() -> None:
+    """D4 plus translation moves a centered positive mask into all four quadrants."""
+    tile = 64
+    sample = _centered_positive_sample(tile)
+    quadrants: set[tuple[bool, bool]] = set()
+    for seed in range(64):
+        augmented = augment_training_sample(sample, np.random.default_rng(seed))
+        mask = _numpy(augmented.fg_mask)
+        mask = mask[0] if mask.ndim == 3 else mask
+        rows, columns = np.nonzero(mask > 0.5)
+        assert rows.size > 0
+        center_y = (float(rows.min()) + float(rows.max()) + 1.0) / 2.0
+        center_x = (float(columns.min()) + float(columns.max()) + 1.0) / 2.0
+        quadrants.add((center_y >= tile / 2.0, center_x >= tile / 2.0))
+    assert len(quadrants) == 4
+
+
+def test_augment_training_sample_preserves_terrain_mask_alignment() -> None:
+    """Argmax of the shifted terrain peak stays inside the shifted masks."""
+    tile = 64
+    sample = _centered_positive_sample(tile)
+    terrain = torch.zeros(NUM_BANDS, tile, tile, dtype=torch.float32)
+    terrain[:, 30:34, 30:34] = 0.9
+    peak_sample = SiteTileSample(
+        sample_id=sample.sample_id,
+        site_id=sample.site_id,
+        terrain=terrain,
+        fg_mask=sample.fg_mask,
+        class_mask=sample.class_mask,
+        mean_slope_deg=sample.mean_slope_deg,
+        mean_elevation_m=sample.mean_elevation_m,
+        curvature_std=sample.curvature_std,
+        is_positive=sample.is_positive,
+    )
+    for seed in range(16):
+        augmented = augment_training_sample(peak_sample, np.random.default_rng(seed))
+        terrain_array = _numpy(augmented.terrain)
+        mask = _numpy(augmented.fg_mask)
+        mask = mask[0] if mask.ndim == 3 else mask
+        labels = _numpy(augmented.class_mask)
+        labels = labels[0] if labels.ndim == 3 else labels
+        peak_y, peak_x = np.unravel_index(
+            int(np.argmax(terrain_array[0])),
+            terrain_array.shape[-2:],
+        )
+        assert float(mask[peak_y, peak_x]) > 0.5
+        assert int(labels[peak_y, peak_x]) == 2
+
+
+def test_augment_training_sample_reflects_terrain_without_zero_borders() -> None:
+    """Reflect padding keeps constant terrain non-zero at all borders after shifting."""
+    tile = 64
+    sample = _centered_positive_sample(tile, constant_terrain=0.5)
+    for seed in range(8):
+        augmented = augment_training_sample(sample, np.random.default_rng(seed))
+        terrain = _numpy(augmented.terrain)
+        assert bool((terrain > 0.0).all())
+        assert bool((terrain[:, 0, :] > 0.0).all())
+        assert bool((terrain[:, -1, :] > 0.0).all())
+        assert bool((terrain[:, :, 0] > 0.0).all())
+        assert bool((terrain[:, :, -1] > 0.0).all())
+        assert np.allclose(terrain[7], 0.5)
+    negative = SiteTileSample(
+        sample_id="neg",
+        site_id="site_neg",
+        terrain=torch.full((NUM_BANDS, tile, tile), 0.5, dtype=torch.float32),
+        fg_mask=torch.zeros(1, tile, tile, dtype=torch.float32),
+        class_mask=torch.zeros(tile, tile, dtype=torch.long),
+        mean_slope_deg=5.0,
+        mean_elevation_m=1500.0,
+        curvature_std=0.1,
+        is_positive=False,
+    )
+    for seed in range(8):
+        augmented = augment_training_sample(negative, np.random.default_rng(seed))
+        terrain = _numpy(augmented.terrain)
+        assert bool((terrain[:, 0, :] > 0.0).all())
+        assert bool((terrain[:, -1, :] > 0.0).all())
+        assert bool((terrain[:, :, 0] > 0.0).all())
+        assert bool((terrain[:, :, -1] > 0.0).all())
+
+
+def test_augment_training_sample_is_deterministic_and_preserves_types() -> None:
+    """Same RNG seed gives identical arrays; numpy stays numpy and torch stays torch."""
+    rng = np.random.default_rng(5)
+    terrain = rng.uniform(-0.5, 0.5, size=(NUM_BANDS, 32, 32)).astype(np.float32)
+    fg_mask = np.zeros((1, 32, 32), dtype=np.float32)
+    fg_mask[:, 12:20, 12:20] = 1.0
+    class_mask = np.zeros((1, 32, 32), dtype=np.int64)
+    class_mask[:, 12:20, 12:20] = 3
+    aerial = rng.uniform(0.0, 1.0, size=(4, 32, 32)).astype(np.float32)
+    original_terrain = terrain.copy()
+    original_fg = fg_mask.copy()
+    original_class = class_mask.copy()
+    original_aerial = aerial.copy()
+    sample = SiteTileSample(
+        sample_id="det",
+        site_id="site_det",
+        terrain=terrain,
+        fg_mask=fg_mask,
+        class_mask=class_mask,
+        mean_slope_deg=5.0,
+        mean_elevation_m=1500.0,
+        curvature_std=0.1,
+        is_positive=True,
+        aerial=aerial,
+    )
+    first = augment_training_sample(sample, np.random.default_rng(123))
+    second = augment_training_sample(sample, np.random.default_rng(123))
+    assert isinstance(first.terrain, np.ndarray)
+    assert isinstance(first.fg_mask, np.ndarray)
+    assert isinstance(first.class_mask, np.ndarray)
+    first_aerial = first.aerial
+    second_aerial = second.aerial
+    assert isinstance(first_aerial, np.ndarray)
+    assert isinstance(second_aerial, np.ndarray)
+    assert np.array_equal(_numpy(first.terrain), _numpy(second.terrain))
+    assert np.array_equal(_numpy(first.fg_mask), _numpy(second.fg_mask))
+    assert np.array_equal(_numpy(first.class_mask), _numpy(second.class_mask))
+    assert np.array_equal(_numpy(first_aerial), _numpy(second_aerial))
+    assert np.array_equal(terrain, original_terrain)
+    assert np.array_equal(fg_mask, original_fg)
+    assert np.array_equal(class_mask, original_class)
+    assert np.array_equal(aerial, original_aerial)
+    tensor_sample = SiteTileSample(
+        sample_id="det_t",
+        site_id="site_det",
+        terrain=torch.from_numpy(terrain),
+        fg_mask=torch.from_numpy(fg_mask),
+        class_mask=torch.from_numpy(class_mask),
+        mean_slope_deg=5.0,
+        mean_elevation_m=1500.0,
+        curvature_std=0.1,
+        is_positive=True,
+        aerial=torch.from_numpy(aerial),
+    )
+    converted = augment_training_sample(tensor_sample, np.random.default_rng(9))
+    assert isinstance(converted.terrain, torch.Tensor)
+    assert isinstance(converted.fg_mask, torch.Tensor)
+    assert isinstance(converted.class_mask, torch.Tensor)
+    assert isinstance(converted.aerial, torch.Tensor)
+    assert converted.terrain.dtype == torch.float32
+    assert converted.class_mask.dtype == torch.int64
+    assert converted.terrain.is_contiguous()
+    assert converted.class_mask.is_contiguous()
+
+
+def test_proposer_loss_negative_topk_suppression() -> None:
+    """Negative-tile top-k penalty strongly punishes a localized high-logit blob."""
+    fg_logits = torch.full((1, 1, 32, 32), -5.0, dtype=torch.float32, requires_grad=True)
+    with torch.no_grad():
+        fg_logits[0, 0, 8:16, 8:16] = 4.0
+    class_logits = torch.zeros(1, len(CLASS_NAMES), 32, 32, dtype=torch.float32)
+    fg_mask = torch.zeros(1, 1, 32, 32, dtype=torch.float32)
+    class_mask = torch.zeros(1, 32, 32, dtype=torch.long)
+    suppressed = proposer_loss(fg_logits, class_logits, fg_mask, class_mask)
+    baseline = proposer_loss(
+        fg_logits,
+        class_logits,
+        fg_mask,
+        class_mask,
+        neg_peak_weight=0.0,
+    )
+    explicit = proposer_loss(
+        fg_logits,
+        class_logits,
+        fg_mask,
+        class_mask,
+        pos_weight=1.5,
+    )
+    assert torch.isfinite(suppressed)
+    assert float((suppressed - baseline).detach()) > 1.0
+    assert torch.allclose(suppressed.detach(), explicit.detach())
+    huge_topk = proposer_loss(
+        fg_logits,
+        class_logits,
+        fg_mask,
+        class_mask,
+        neg_peak_topk=10_000,
+    )
+    assert torch.isfinite(huge_topk)
+    suppressed.backward()
+    assert fg_logits.grad is not None
+    peak_grad = fg_logits.grad[0, 0, 8:16, 8:16]
+    background_grad = fg_logits.grad[0, 0, 20:28, 20:28]
+    assert float(peak_grad.mean() - background_grad.mean()) > 1e-4
+    positive_mask = torch.ones(1, 1, 32, 32, dtype=torch.float32)
+    positive_default = proposer_loss(
+        fg_logits.detach(),
+        class_logits,
+        positive_mask,
+        class_mask,
+    )
+    positive_zero = proposer_loss(
+        fg_logits.detach(),
+        class_logits,
+        positive_mask,
+        class_mask,
+        neg_peak_weight=0.0,
+    )
+    assert torch.isfinite(positive_default)
+    assert torch.allclose(positive_default.detach(), positive_zero.detach())
+    with pytest.raises(ValueError, match="neg_peak_weight"):
+        proposer_loss(
+            fg_logits.detach(),
+            class_logits,
+            fg_mask,
+            class_mask,
+            neg_peak_weight=-1.0,
+        )
+    with pytest.raises(ValueError, match="neg_peak_weight"):
+        proposer_loss(
+            fg_logits.detach(),
+            class_logits,
+            fg_mask,
+            class_mask,
+            neg_peak_weight=math.nan,
+        )
+    with pytest.raises(ValueError, match="neg_peak_topk"):
+        proposer_loss(
+            fg_logits.detach(),
+            class_logits,
+            fg_mask,
+            class_mask,
+            neg_peak_topk=0,
+        )
