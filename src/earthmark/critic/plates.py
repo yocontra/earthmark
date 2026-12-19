@@ -39,8 +39,8 @@ _SPOKE_COLORS: tuple[str, ...] = (
     "#db61a2",
     "#e3b341",
 )
-_FIGSIZE_IN = (12.0, 8.0)
-_DPI = 100
+_FIGSIZE_IN = (9.6, 6.4)
+_DPI = 80
 _LRM_WINDOW_M = 6.0
 _HILLSHADE_AZIMUTHS_DEG: tuple[float, ...] = (
     0.0,
