@@ -26,7 +26,8 @@ DEFAULT_MLX_MODEL = "mlx-community/Qwen2.5-VL-7B-Instruct-4bit"
 MLX_MEMORY_LIMIT_BYTES = 20_000_000_000
 MLX_CACHE_LIMIT_BYTES = 2_000_000_000
 
-CRITIC_SYSTEM_PROMPT = """Earthmark Stage 3 multi-witness critic for US Southwest archaeology.
+CRITIC_SYSTEM_PROMPT = (
+    """Earthmark Stage 3 multi-witness critic for US Southwest archaeology.
 Inspect the attached six-panel terrain plate: Fixed-Metric LRM 6 m, Chiba Red Relief,
 Multi-Azimuth Hillshade, NAIP RGB (or unavailable), Ground-Return Support density,
 and Detrended Radial Cross-Section.
@@ -61,6 +62,9 @@ Rules:
 - evidence_observations lists concrete visual and topographic evidence from the six panels.
 - falsifying_check names the deterministic test that would overturn the verdict.
 """
+    "Write all observations and checks in concise English using only numbers "
+    "present in the candidate context or visibly measured on the plate.\n"
+)
 
 CRITIC_USER_PROMPT = (
     "Score all five competing hypotheses for the attached six-panel terrain plate. "
@@ -79,7 +83,7 @@ class LocalVLMCritic:
         mlx_model: str = DEFAULT_MLX_MODEL,
         ollama_url: str = OLLAMA_GENERATE_URL,
         cache_dir: Path | str | None = None,
-        max_tokens: int = 1024,
+        max_tokens: int = 512,
         timeout_s: float = 120.0,
         http_client: httpx.Client | None = None,
         adapter_path: Path | str | None = None,
@@ -179,14 +183,20 @@ class LocalVLMCritic:
                 config = load_config(self.mlx_model)
                 self._mlx_cache = (self.mlx_model, adapter_key, model, processor, config)
             formatted_prompt = apply_chat_template(processor, config, prompt, num_images=1)
+            logits_processor = _build_verdict_logits_processor(processor)
+            generate_kwargs: dict[str, object] = {
+                "max_tokens": self.max_tokens,
+                "verbose": False,
+            }
+            if logits_processor is not None:
+                generate_kwargs["logits_processors"] = [logits_processor]
             mlx_generate = cast("Callable[..., object]", mlx_vlm.generate)
             output = mlx_generate(
                 model,
                 processor,
                 formatted_prompt,
                 str(plate_path),
-                max_tokens=self.max_tokens,
-                verbose=False,
+                **generate_kwargs,
             )
             if isinstance(output, str):
                 return output
@@ -250,6 +260,24 @@ def _clear_mlx_cache(mx: object) -> None:
     clear_cache = getattr(mx, "clear_cache", None)
     if callable(clear_cache):
         cast("Callable[[], object]", clear_cache)()
+
+
+def _build_verdict_logits_processor(processor: object) -> object | None:
+    """Build a JSON-schema logits processor for CriticVerdict, or None when unavailable."""
+    tokenizer = getattr(processor, "tokenizer", None)
+    if tokenizer is None:
+        return None
+    try:
+        importlib.import_module("llguidance")
+        from mlx_vlm.structured import (  # ruff: ignore[import-outside-top-level]
+            build_json_schema_logits_processor,
+        )
+    except ImportError:
+        return None
+    try:
+        return build_json_schema_logits_processor(tokenizer, CriticVerdict.model_json_schema())
+    except ImportError:
+        return None
 
 
 def _build_critic_prompt(*, context: str = "") -> str:

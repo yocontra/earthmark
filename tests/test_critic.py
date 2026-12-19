@@ -108,6 +108,18 @@ def test_critic_system_prompt_uses_placeholder_tokens():
     assert "<specific check that would overturn the verdict>" in CRITIC_SYSTEM_PROMPT
 
 
+def test_critic_system_prompt_requires_concise_context_grounded_english():
+    assert (
+        "Write all observations and checks in concise English using only numbers present in the "
+        "candidate context or visibly measured on the plate."
+    ) in CRITIC_SYSTEM_PROMPT
+
+
+def test_local_vlm_critic_default_max_tokens_is_512():
+    critic = LocalVLMCritic(backend="mlx")
+    assert critic.max_tokens == 512
+
+
 def test_parse_critic_verdict_extracts_fenced_and_prose_json():
     payload = _verdict_payload()
     fenced = (

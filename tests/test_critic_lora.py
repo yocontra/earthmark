@@ -21,6 +21,7 @@ from earthmark.critic import (
     prepare_mlx_vlm_dataset,
     run_mlx_vlm_lora_sft,
 )
+from earthmark.critic import vlm as critic_vlm
 
 
 def _verdict_payload() -> dict[str, object]:
@@ -407,3 +408,114 @@ def test_local_vlm_critic_reuses_loaded_mlx_model_across_plates(
     assert load_calls == [(("fake/model",), {})]
     assert len(generate_calls) == 2
     assert len(list(cache_dir.glob("*.json"))) == 2
+
+
+def _install_fake_mlx_vlm_with_structured(
+    monkeypatch: pytest.MonkeyPatch,
+    verdict_json: str,
+) -> SimpleNamespace:
+    processor_tokenizer = object()
+    processor = SimpleNamespace(tokenizer=processor_tokenizer)
+    built_processor = object()
+    generate_kwargs: list[dict[str, object]] = []
+    builder_calls: list[tuple[object, object]] = []
+
+    def fake_load(model: str, **kwargs: object) -> tuple[object, object]:
+        del model, kwargs
+        return object(), processor
+
+    def fake_generate(*args: object, **kwargs: object) -> SimpleNamespace:
+        del args
+        generate_kwargs.append(dict(kwargs))
+        return SimpleNamespace(text=verdict_json)
+
+    def fake_apply_chat_template(*args: object, **kwargs: object) -> str:
+        del args, kwargs
+        return "formatted prompt"
+
+    def fake_load_config(*args: object, **kwargs: object) -> dict[str, object]:
+        del args, kwargs
+        return {"model_type": "qwen2_5_vl"}
+
+    def fake_build_logits_processor(tokenizer: object, schema: object) -> object:
+        builder_calls.append((tokenizer, schema))
+        return built_processor
+
+    structured_module = ModuleType("mlx_vlm.structured")
+    setattr(structured_module, "build_json_schema_logits_processor", fake_build_logits_processor)  # ruff: ignore[set-attr-with-constant] - module stub
+    fake_pkg = ModuleType("mlx_vlm")
+    fake_pkg.__path__ = []
+    setattr(fake_pkg, "load", fake_load)  # ruff: ignore[set-attr-with-constant] - module stub
+    setattr(fake_pkg, "generate", fake_generate)  # ruff: ignore[set-attr-with-constant] - module stub
+    setattr(fake_pkg, "structured", structured_module)  # ruff: ignore[set-attr-with-constant] - module stub
+    prompt_module = ModuleType("mlx_vlm.prompt_utils")
+    setattr(prompt_module, "apply_chat_template", fake_apply_chat_template)  # ruff: ignore[set-attr-with-constant] - module stub
+    utils_module = ModuleType("mlx_vlm.utils")
+    setattr(utils_module, "load_config", fake_load_config)  # ruff: ignore[set-attr-with-constant] - module stub
+    setattr(fake_pkg, "prompt_utils", prompt_module)  # ruff: ignore[set-attr-with-constant] - module stub
+    setattr(fake_pkg, "utils", utils_module)  # ruff: ignore[set-attr-with-constant] - module stub
+    monkeypatch.setitem(sys.modules, "mlx_vlm", fake_pkg)
+    monkeypatch.setitem(sys.modules, "mlx_vlm.prompt_utils", prompt_module)
+    monkeypatch.setitem(sys.modules, "mlx_vlm.utils", utils_module)
+    monkeypatch.setitem(sys.modules, "mlx_vlm.structured", structured_module)
+    monkeypatch.setitem(sys.modules, "llguidance", ModuleType("llguidance"))
+    return SimpleNamespace(
+        processor_tokenizer=processor_tokenizer,
+        built_processor=built_processor,
+        generate_kwargs=generate_kwargs,
+        builder_calls=builder_calls,
+    )
+
+
+def test_build_verdict_logits_processor_returns_none_without_tokenizer():
+    assert critic_vlm._build_verdict_logits_processor(SimpleNamespace()) is None
+    assert critic_vlm._build_verdict_logits_processor(SimpleNamespace(tokenizer=None)) is None
+
+
+def test_build_verdict_logits_processor_returns_none_without_structured(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    fake_pkg = ModuleType("mlx_vlm")
+    fake_pkg.__path__ = []
+    monkeypatch.setitem(sys.modules, "mlx_vlm", fake_pkg)
+    monkeypatch.delitem(sys.modules, "mlx_vlm.structured", raising=False)
+    monkeypatch.setitem(sys.modules, "llguidance", ModuleType("llguidance"))
+    processor = SimpleNamespace(tokenizer=object())
+    assert critic_vlm._build_verdict_logits_processor(processor) is None
+
+
+def test_build_verdict_logits_processor_returns_none_without_llguidance(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _install_fake_mlx_vlm_with_structured(monkeypatch, "{}")
+    monkeypatch.setitem(sys.modules, "llguidance", None)
+    processor = SimpleNamespace(tokenizer=object())
+    assert critic_vlm._build_verdict_logits_processor(processor) is None
+
+
+def test_build_verdict_logits_processor_uses_schema_and_tokenizer(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    fake = _install_fake_mlx_vlm_with_structured(monkeypatch, "{}")
+    processor = SimpleNamespace(tokenizer=fake.processor_tokenizer)
+    built = critic_vlm._build_verdict_logits_processor(processor)
+    assert built is fake.built_processor
+    assert fake.builder_calls == [(fake.processor_tokenizer, CriticVerdict.model_json_schema())]
+
+
+def test_local_vlm_critic_mlx_passes_structured_logits_processor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    verdict_json = json.dumps(_verdict_payload())
+    fake = _install_fake_mlx_vlm_with_structured(monkeypatch, verdict_json)
+    plate = tmp_path / "plate.png"
+    plate.write_bytes(b"plate")
+
+    critic = LocalVLMCritic(backend="mlx", mlx_model="fake/model")
+    verdict = critic.judge_plate(plate)
+
+    assert verdict.winning_hypothesis == "archaeological_earthwork"
+    assert len(fake.generate_kwargs) == 1
+    assert fake.generate_kwargs[0]["max_tokens"] == 512
+    assert fake.generate_kwargs[0]["logits_processors"] == [fake.built_processor]
+    assert fake.builder_calls == [(fake.processor_tokenizer, CriticVerdict.model_json_schema())]
