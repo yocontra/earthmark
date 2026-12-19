@@ -7,6 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -36,6 +37,15 @@ def _verdict_payload() -> dict[str, object]:
         "falsifying_check": "ground-truth survey shows no compaction anomaly",
         "backend": "unknown",
     }
+
+
+def _schema_contains_key(value: object, key: str) -> bool:
+    if isinstance(value, dict):
+        mapping = cast("dict[str, object]", value)
+        return key in mapping or any(_schema_contains_key(item, key) for item in mapping.values())
+    if isinstance(value, list):
+        return any(_schema_contains_key(item, key) for item in cast("list[object]", value))
+    return False
 
 
 def _make_sft(tmp_path: Path, count: int) -> tuple[Path, list[Path]]:
@@ -493,6 +503,68 @@ def test_build_verdict_logits_processor_returns_none_without_llguidance(
     assert critic_vlm._build_verdict_logits_processor(processor) is None
 
 
+def test_verdict_decoding_schema_is_strict_and_llguidance_compatible():
+    schema = critic_vlm._verdict_decoding_schema()
+
+    assert not _schema_contains_key(schema, "propertyNames")
+    assert not _schema_contains_key(schema, "$defs")
+    assert not _schema_contains_key(schema, "$ref")
+
+    properties = cast("dict[str, object]", schema["properties"])
+    assert set(properties) == {
+        "scores",
+        "winning_hypothesis",
+        "calibrated_arch_prob",
+        "evidence_observations",
+        "falsifying_check",
+    }
+    assert schema["required"] == [
+        "scores",
+        "winning_hypothesis",
+        "calibrated_arch_prob",
+        "evidence_observations",
+        "falsifying_check",
+    ]
+    assert schema["additionalProperties"] is False
+    assert "backend" not in properties
+
+    scores = cast("dict[str, object]", properties["scores"])
+    scores_properties = cast("dict[str, object]", scores["properties"])
+    assert list(scores_properties) == list(HYPOTHESIS_NAMES)
+    assert all(
+        value == {"type": "number", "minimum": 0.0, "maximum": 1.0}
+        for value in scores_properties.values()
+    )
+    assert scores["required"] == list(HYPOTHESIS_NAMES)
+    assert scores["additionalProperties"] is False
+
+    assert properties["winning_hypothesis"] == {
+        "type": "string",
+        "enum": list(HYPOTHESIS_NAMES),
+    }
+    assert properties["calibrated_arch_prob"] == {
+        "type": "number",
+        "minimum": 0.0,
+        "maximum": 1.0,
+    }
+    assert properties["evidence_observations"] == {
+        "type": "array",
+        "items": {"type": "string"},
+    }
+    assert properties["falsifying_check"] == {"type": "string"}
+
+
+def test_verdict_decoding_schema_compiles_with_llguidance():
+    llguidance = pytest.importorskip("llguidance")
+    schema = critic_vlm._verdict_decoding_schema()
+    compiler = llguidance.JsonCompiler(separators=(", ", ": "), whitespace_pattern="")
+    grammar = compiler.compile(json.dumps(schema))
+
+    assert grammar
+    assert not llguidance.LLMatcher.validate_grammar(grammar, None)
+    assert all(name in grammar for name in HYPOTHESIS_NAMES)
+
+
 def test_build_verdict_logits_processor_uses_schema_and_tokenizer(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -500,7 +572,17 @@ def test_build_verdict_logits_processor_uses_schema_and_tokenizer(
     processor = SimpleNamespace(tokenizer=fake.processor_tokenizer)
     built = critic_vlm._build_verdict_logits_processor(processor)
     assert built is fake.built_processor
-    assert fake.builder_calls == [(fake.processor_tokenizer, CriticVerdict.model_json_schema())]
+    assert len(fake.builder_calls) == 1
+    tokenizer, schema = fake.builder_calls[0]
+    assert tokenizer is fake.processor_tokenizer
+    assert schema == critic_vlm._verdict_decoding_schema()
+    assert not _schema_contains_key(schema, "propertyNames")
+    schema_properties = cast("dict[str, object]", cast("dict[str, object]", schema)["properties"])
+    assert "backend" not in schema_properties
+    assert cast("dict[str, object]", schema)["additionalProperties"] is False
+    scores = cast("dict[str, object]", schema_properties["scores"])
+    assert scores["required"] == list(HYPOTHESIS_NAMES)
+    assert scores["additionalProperties"] is False
 
 
 def test_local_vlm_critic_mlx_passes_structured_logits_processor(
@@ -518,4 +600,4 @@ def test_local_vlm_critic_mlx_passes_structured_logits_processor(
     assert len(fake.generate_kwargs) == 1
     assert fake.generate_kwargs[0]["max_tokens"] == 512
     assert fake.generate_kwargs[0]["logits_processors"] == [fake.built_processor]
-    assert fake.builder_calls == [(fake.processor_tokenizer, CriticVerdict.model_json_schema())]
+    assert fake.builder_calls == [(fake.processor_tokenizer, critic_vlm._verdict_decoding_schema())]

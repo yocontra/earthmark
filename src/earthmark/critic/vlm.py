@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Literal, cast
 import httpx
 from pydantic import ValidationError
 
-from earthmark.critic.hypotheses import CriticVerdict, parse_critic_verdict
+from earthmark.critic.hypotheses import HYPOTHESIS_NAMES, CriticVerdict, parse_critic_verdict
 from earthmark.hashing import sha256_bytes, sha256_file
 
 if TYPE_CHECKING:
@@ -262,6 +262,50 @@ def _clear_mlx_cache(mx: object) -> None:
         cast("Callable[[], object]", clear_cache)()
 
 
+def _verdict_decoding_schema() -> dict[str, object]:
+    """Return an explicit llguidance-compatible JSON schema for CriticVerdict.
+
+    Pydantic emits ``propertyNames`` with a ``$ref`` for the ``dict`` key type,
+    which llguidance rejects. Spell out every hypothesis property instead so
+    decoding strictly enforces all scores and omits the derived ``backend``.
+    """
+    hypothesis_names = list(HYPOTHESIS_NAMES)
+    unit_score_schema: dict[str, object] = {
+        "type": "number",
+        "minimum": 0.0,
+        "maximum": 1.0,
+    }
+    return {
+        "type": "object",
+        "properties": {
+            "scores": {
+                "type": "object",
+                "properties": {name: dict(unit_score_schema) for name in HYPOTHESIS_NAMES},
+                "required": hypothesis_names,
+                "additionalProperties": False,
+            },
+            "winning_hypothesis": {
+                "type": "string",
+                "enum": hypothesis_names,
+            },
+            "calibrated_arch_prob": dict(unit_score_schema),
+            "evidence_observations": {
+                "type": "array",
+                "items": {"type": "string"},
+            },
+            "falsifying_check": {"type": "string"},
+        },
+        "required": [
+            "scores",
+            "winning_hypothesis",
+            "calibrated_arch_prob",
+            "evidence_observations",
+            "falsifying_check",
+        ],
+        "additionalProperties": False,
+    }
+
+
 def _build_verdict_logits_processor(processor: object) -> object | None:
     """Build a JSON-schema logits processor for CriticVerdict, or None when unavailable."""
     tokenizer = getattr(processor, "tokenizer", None)
@@ -275,7 +319,7 @@ def _build_verdict_logits_processor(processor: object) -> object | None:
     except ImportError:
         return None
     try:
-        return build_json_schema_logits_processor(tokenizer, CriticVerdict.model_json_schema())
+        return build_json_schema_logits_processor(tokenizer, _verdict_decoding_schema())
     except ImportError:
         return None
 
