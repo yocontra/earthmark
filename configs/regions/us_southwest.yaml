@@ -68,6 +68,56 @@ aois:
     buffer_m: 1200
     role: test
     sensitivity: public
+  homolovi_ii_pueblo:
+    center: [35.08509, -110.64275]
+    buffer_m: 1200
+    role: test
+    sensitivity: public
+  squaw_creek_pueblo:
+    center: [34.13264, -112.00585]
+    buffer_m: 1200
+    role: test
+    sensitivity: public
+  university_indian_ruin:
+    center: [32.25720, -110.84746]
+    buffer_m: 1200
+    role: test
+    sensitivity: public
+  calabazas_mission:
+    center: [31.45222, -110.95929]
+    buffer_m: 1200
+    role: test
+    sensitivity: public
+  guevavi_mission:
+    center: [31.40883, -110.90178]
+    buffer_m: 1200
+    role: test
+    sensitivity: public
+  safford_valley_grids:
+    center: [32.92819, -109.80716]
+    buffer_m: 1200
+    role: test
+    sensitivity: public
+  blythe_intaglios:
+    center: [33.79513, -114.53516]
+    buffer_m: 1200
+    role: test
+    sensitivity: public
+  two_room_ruin:
+    center: [35.17295, -111.50856]
+    buffer_m: 1200
+    role: test
+    sensitivity: public
+  murray_springs_clovis:
+    center: [31.57051, -110.17929]
+    buffer_m: 1200
+    role: test
+    sensitivity: public
+  fort_mohave_twins:
+    center: [35.00940, -114.60828]
+    buffer_m: 1200
+    role: test
+    sensitivity: public
 
   # Validation sites.
   casa_grande:
@@ -165,5 +215,45 @@ aois:
     sensitivity: public
   neg_forest_east:
     bbox: [-112.161175, 36.491017, -112.138825, 36.508983]
+    role: negative_control
+    sensitivity: public
+  neg_sonoran_bajada:
+    center: [32.3500, -111.3500]
+    buffer_m: 1200
+    role: negative_control
+    sensitivity: public
+  neg_cinder_cone:
+    center: [35.3450, -111.4200]
+    buffer_m: 1200
+    role: negative_control
+    sensitivity: public
+  neg_mogollon_pine:
+    center: [34.4300, -111.2000]
+    buffer_m: 1200
+    role: negative_control
+    sensitivity: public
+  neg_gila_alluvial:
+    center: [33.1200, -111.6500]
+    buffer_m: 1200
+    role: negative_control
+    sensitivity: public
+  neg_vermilion_bench:
+    center: [36.7500, -111.8200]
+    buffer_m: 1200
+    role: negative_control
+    sensitivity: public
+  neg_san_pedro_wash:
+    center: [31.8800, -110.2200]
+    buffer_m: 1200
+    role: negative_control
+    sensitivity: public
+  neg_yavapai_ranch:
+    center: [34.5800, -112.4000]
+    buffer_m: 1200
+    role: negative_control
+    sensitivity: public
+  neg_cochise_playa:
+    center: [32.1600, -109.8500]
+    buffer_m: 1200
     role: negative_control
     sensitivity: public

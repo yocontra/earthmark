@@ -37,6 +37,16 @@ EXPECTED_TEST_NAMES = frozenset(
         "honey_bee_village",
         "presidio_terrenate",
         "bright_angel_site",
+        "homolovi_ii_pueblo",
+        "squaw_creek_pueblo",
+        "university_indian_ruin",
+        "calabazas_mission",
+        "guevavi_mission",
+        "safford_valley_grids",
+        "blythe_intaglios",
+        "two_room_ruin",
+        "murray_springs_clovis",
+        "fort_mohave_twins",
     }
 )
 EXPECTED_VAL_NAMES = frozenset({"casa_grande", "tuzigoot", "sears_kay"})
@@ -65,6 +75,14 @@ EXPECTED_NEGATIVE_NAMES = frozenset(
         "neg_modern_earthworks",
         "neg_urban_phx",
         "neg_forest_east",
+        "neg_sonoran_bajada",
+        "neg_cinder_cone",
+        "neg_mogollon_pine",
+        "neg_gila_alluvial",
+        "neg_vermilion_bench",
+        "neg_san_pedro_wash",
+        "neg_yavapai_ranch",
+        "neg_cochise_playa",
     }
 )
 
@@ -240,10 +258,10 @@ def test_region_role_groups_are_curated_and_disjoint() -> None:
     assert set(val_aois) == EXPECTED_VAL_NAMES
     assert set(train_aois) == EXPECTED_TRAIN_NAMES
     assert set(negative_aois) == EXPECTED_NEGATIVE_NAMES
-    assert len(test_aois) >= 4
+    assert len(test_aois) == 22
     assert len(val_aois) == 3
     assert len(train_aois) >= 10
-    assert len(negative_aois) >= 8
+    assert len(negative_aois) == 16
     assert config.role_names("val") == ("casa_grande", "tuzigoot", "sears_kay")
 
     groups = [set(test_aois), set(val_aois), set(train_aois), set(negative_aois)]

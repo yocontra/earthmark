@@ -20,6 +20,8 @@ from shapely.geometry import LineString, Point, Polygon
 from earthmark.config import load_region_config
 from earthmark.geo import bbox_around
 from earthmark.sources import (
+    ARCHAEOLOGICAL_BUILDING_VALUES,
+    ARCHAEOLOGICAL_HISTORIC_VALUES,
     NON_VEHICULAR_HIGHWAY_TYPES,
     TRANSFER_SOURCES,
     US3DEP,
@@ -33,6 +35,7 @@ from earthmark.sources import (
     build_overpass_query,
     enforce_cache_budget,
     fetch_naip_rgba,
+    is_archaeological_building_tags,
     load_preserved_southwest_labels,
     load_veto_layers_from_dir,
     us_3dep,
@@ -531,6 +534,107 @@ def test_load_veto_layers_from_dir_filters_non_vehicular_highways(tmp_path: Path
 
     kept_rows = {round(float(geometry.bounds[1])) for geometry in layers.roads}
     assert kept_rows == {0, 1, 2, 7, 8, 9, 100}
+
+
+def test_is_archaeological_building_tags_detects_ruins_and_historic_sites() -> None:
+    assert tuple(sorted(ARCHAEOLOGICAL_BUILDING_VALUES)) == ("ruin", "ruins")
+    assert tuple(sorted(ARCHAEOLOGICAL_HISTORIC_VALUES)) == (
+        "archaeological_site",
+        "fort",
+        "heritage",
+        "memorial",
+        "monument",
+        "ruins",
+    )
+    for tags in (
+        {"building": "ruins"},
+        {"building": "ruin"},
+        {"building": " RUINS "},
+        {"historic": "ruins"},
+        {"building": "yes", "historic": "archaeological_site"},
+        {"building": "yes", "historic": "fort"},
+        {"building": "yes", "historic": "monument"},
+        {"building": "yes", "historic": "memorial"},
+        {"building": "yes", "historic": "heritage"},
+        {"building": "yes", "ruins": "yes"},
+        {"ruins": " YES "},
+    ):
+        assert is_archaeological_building_tags(tags), tags
+    for tags in (
+        {},
+        {"building": "yes"},
+        {"building": "residential"},
+        {"building": "commercial"},
+        {"building": "parking"},
+        {"building": "yes", "tourism": "museum"},
+        {"building": "yes", "amenity": "shelter"},
+        {"building": None},
+        {"historic": None, "ruins": None},
+        {"building": np.nan, "historic": np.nan, "ruins": np.nan},
+        {"building": 1},
+        {"ruins": "no"},
+    ):
+        assert not is_archaeological_building_tags(tags), tags
+
+
+def test_load_veto_layers_from_dir_filters_archaeological_buildings(
+    tmp_path: Path,
+) -> None:
+    source_dir = tmp_path / "vectors"
+    source_dir.mkdir()
+    records: list[dict[str, object]] = [
+        {"building": "yes", "historic": None, "ruins": None, "tourism": None, "amenity": None},
+        {
+            "building": "residential",
+            "historic": None,
+            "ruins": None,
+            "tourism": None,
+            "amenity": None,
+        },
+        {"building": "ruin", "historic": None, "ruins": None, "tourism": None, "amenity": None},
+        {"building": "ruins", "historic": None, "ruins": None, "tourism": None, "amenity": None},
+        {"building": "yes", "historic": "ruins", "ruins": None, "tourism": None, "amenity": None},
+        {
+            "building": "yes",
+            "historic": "archaeological_site",
+            "ruins": None,
+            "tourism": None,
+            "amenity": None,
+        },
+        {"building": "yes", "historic": None, "ruins": "yes", "tourism": None, "amenity": None},
+        {"building": None, "historic": "ruins", "ruins": None, "tourism": None, "amenity": None},
+        {"building": np.nan, "historic": None, "ruins": None, "tourism": None, "amenity": None},
+        {
+            "building": "yes",
+            "historic": None,
+            "ruins": None,
+            "tourism": "museum",
+            "amenity": None,
+        },
+        {
+            "building": "yes",
+            "historic": None,
+            "ruins": None,
+            "tourism": None,
+            "amenity": "shelter",
+        },
+    ]
+    geometries = [
+        Polygon([(0.0, float(index)), (0.0, index + 0.5), (0.5, index + 0.5), (0.5, float(index))])
+        for index in range(len(records))
+    ]
+    buildings = geopandas.GeoDataFrame(records, geometry=geometries, crs="EPSG:4326")
+    buildings.to_parquet(source_dir / "buildings.parquet")
+    untagged = geopandas.GeoDataFrame(
+        geometry=[Polygon([(0.0, 100.0), (0.0, 100.5), (0.5, 100.5), (0.5, 100.0)])],
+        crs="EPSG:4326",
+    )
+    untagged.to_file(source_dir / "buildings_untagged.geojson", driver="GeoJSON")
+
+    layers = load_veto_layers_from_dir(source_dir, target_crs="EPSG:4326")
+
+    kept_rows = {round(float(geometry.bounds[1])) for geometry in layers.buildings}
+    assert kept_rows == {0, 1, 8, 9, 10, 100}
 
 
 # ---------------------------------------------------------------- transfer
