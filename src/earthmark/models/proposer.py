@@ -25,7 +25,7 @@ CLASS_NAMES: tuple[str, ...] = (
     "linear_earthwork",
 )
 AERIAL_CHANNELS = 4
-AERIAL_DROPOUT = 0.30
+AERIAL_DROPOUT = 0.50
 DINOV3_SAT493M_BACKBONE = "vit_large_patch16_dinov3.sat493m"
 
 
@@ -97,6 +97,7 @@ class DualStreamProposer(nn.Module):
         self.num_classes = num_classes
         self.hidden_dim = hidden_dim
         self.aerial_dropout = aerial_dropout
+        self.terrain_norm = nn.BatchNorm2d(in_channels)
         self.terrain_encoder = TerrainEncoder(
             terrain_backbone,
             in_channels=in_channels,
@@ -223,7 +224,8 @@ class DualStreamProposer(nn.Module):
             msg = f"expected {self.in_channels} terrain channels, got {terrain.shape[1]}"
             raise ValueError(msg)
         input_size = (terrain.shape[-2], terrain.shape[-1])
-        terrain_features = self.terrain_encoder.forward_features(terrain)
+        normalized_terrain = self.terrain_norm(terrain)
+        terrain_features = self.terrain_encoder.forward_features(normalized_terrain)
         aerial_projected = self._encode_aerial(terrain, aerial)
         features = self._top_down(self._fuse_levels(terrain_features, aerial_projected))
         fg_logits = cast("Tensor", self.fg_head(features))
