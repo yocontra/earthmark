@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from types import ModuleType, SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import httpx
 import numpy as np
@@ -20,6 +22,8 @@ from earthmark.critic import (
     parse_critic_verdict,
     render_six_panel_plate,
 )
+from earthmark.critic import vlm as critic_vlm
+from earthmark.critic.hypotheses import is_verdict_consistent
 from earthmark.critic.vlm import OLLAMA_GENERATE_URL
 
 if TYPE_CHECKING:
@@ -79,6 +83,56 @@ def _validation_payload(scores: dict[str, float] | None = None) -> dict[str, obj
     return payload
 
 
+def _all_zero_verdict_payload() -> dict[str, object]:
+    payload = _verdict_payload()
+    payload["scores"] = dict.fromkeys(HYPOTHESIS_NAMES, 0.0)
+    payload["calibrated_arch_prob"] = 0.0
+    return payload
+
+
+def _install_fake_mlx_vlm(
+    monkeypatch: pytest.MonkeyPatch,
+    responses: list[str],
+) -> tuple[
+    list[tuple[tuple[object, ...], dict[str, object]]],
+    list[tuple[tuple[object, ...], dict[str, object]]],
+]:
+    template_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    generate_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    response_iter = iter(responses)
+
+    def fake_load(model: str, **kwargs: object) -> tuple[object, object]:
+        del model, kwargs
+        return object(), object()
+
+    def fake_generate(*args: object, **kwargs: object) -> SimpleNamespace:
+        generate_calls.append((args, dict(kwargs)))
+        return SimpleNamespace(text=next(response_iter))
+
+    def fake_apply_chat_template(*args: object, **kwargs: object) -> str:
+        template_calls.append((args, dict(kwargs)))
+        return "formatted prompt"
+
+    def fake_load_config(*args: object, **kwargs: object) -> dict[str, object]:
+        del args, kwargs
+        return {"model_type": "qwen2_5_vl"}
+
+    fake_pkg = ModuleType("mlx_vlm")
+    fake_pkg.__path__ = []
+    setattr(fake_pkg, "load", fake_load)  # ruff: ignore[set-attr-with-constant] - module stub
+    setattr(fake_pkg, "generate", fake_generate)  # ruff: ignore[set-attr-with-constant] - module stub
+    prompt_module = ModuleType("mlx_vlm.prompt_utils")
+    setattr(prompt_module, "apply_chat_template", fake_apply_chat_template)  # ruff: ignore[set-attr-with-constant] - module stub
+    utils_module = ModuleType("mlx_vlm.utils")
+    setattr(utils_module, "load_config", fake_load_config)  # ruff: ignore[set-attr-with-constant] - module stub
+    setattr(fake_pkg, "prompt_utils", prompt_module)  # ruff: ignore[set-attr-with-constant] - module stub
+    setattr(fake_pkg, "utils", utils_module)  # ruff: ignore[set-attr-with-constant] - module stub
+    monkeypatch.setitem(sys.modules, "mlx_vlm", fake_pkg)
+    monkeypatch.setitem(sys.modules, "mlx_vlm.prompt_utils", prompt_module)
+    monkeypatch.setitem(sys.modules, "mlx_vlm.utils", utils_module)
+    return template_calls, generate_calls
+
+
 def test_verdict_requires_all_five_hypotheses():
     valid = CriticVerdict.model_validate(_validation_payload())
     assert set(valid.scores) == set(HYPOTHESIS_NAMES)
@@ -130,6 +184,158 @@ def test_parse_critic_verdict_rejects_non_dict_and_invalid_schema():
         parse_critic_verdict("no verdict here")
     with pytest.raises(ValueError, match="invalid critic verdict schema"):
         parse_critic_verdict(json.dumps({"scores": {}}))
+
+
+def test_critic_system_prompt_avoids_zero_placeholders():
+    assert ": 0.0" not in CRITIC_SYSTEM_PROMPT
+    for name in HYPOTHESIS_NAMES:
+        assert name in CRITIC_SYSTEM_PROMPT
+    for field in (
+        "winning_hypothesis",
+        "calibrated_arch_prob",
+        "evidence_observations",
+        "falsifying_check",
+    ):
+        assert field in CRITIC_SYSTEM_PROMPT
+    assert "Never output 0.0 for all five hypotheses" in CRITIC_SYSTEM_PROMPT
+    assert "concise English" in CRITIC_SYSTEM_PROMPT
+
+
+def test_build_critic_messages_matches_sft_entry():
+    sample_verdict = CriticVerdict.model_validate(_verdict_payload())
+    messages = critic_vlm._build_critic_messages(context="max_delta_z_m=1.0")
+    entry = critic_vlm._build_sft_entry(
+        {
+            "images": ["p.png"],
+            "context": "max_delta_z_m=1.0",
+            "verdict": sample_verdict,
+        }
+    )
+    assert messages == cast("list[dict[str, str]]", entry["messages"])[:2]
+    assert len(messages) == 2
+    assert [message["role"] for message in messages] == ["system", "user"]
+
+
+def test_is_verdict_consistent_accepts_valid_verdicts():
+    assert is_verdict_consistent(CriticVerdict.model_validate(_verdict_payload()))
+
+    payload = _verdict_payload()
+    scores = _sample_scores()
+    scores["archaeological_earthwork"] = 0.2
+    scores["natural_geology"] = 0.9
+    payload["scores"] = scores
+    payload["winning_hypothesis"] = "natural_geology"
+    payload["calibrated_arch_prob"] = 0.1
+    assert is_verdict_consistent(CriticVerdict.model_validate(payload))
+
+
+def test_is_verdict_consistent_rejects_degenerate_and_mismatched_verdicts():
+    zero = CriticVerdict.model_validate(_all_zero_verdict_payload())
+    assert is_verdict_consistent(zero) is False
+
+    wrong_winner = _verdict_payload()
+    scores = _sample_scores()
+    scores["archaeological_earthwork"] = 0.2
+    scores["natural_geology"] = 0.9
+    wrong_winner["scores"] = scores
+    assert is_verdict_consistent(CriticVerdict.model_validate(wrong_winner)) is False
+
+    low_arch = _verdict_payload()
+    low_arch["calibrated_arch_prob"] = 0.2
+    assert is_verdict_consistent(CriticVerdict.model_validate(low_arch)) is False
+
+    high_non_arch = _verdict_payload()
+    scores = _sample_scores()
+    scores["archaeological_earthwork"] = 0.2
+    scores["natural_geology"] = 0.9
+    high_non_arch["scores"] = scores
+    high_non_arch["winning_hypothesis"] = "natural_geology"
+    high_non_arch["calibrated_arch_prob"] = 0.8
+    assert is_verdict_consistent(CriticVerdict.model_validate(high_non_arch)) is False
+
+
+def test_generate_mlx_passes_messages_and_temperature_to_chat_template(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    plate = tmp_path / "plate.png"
+    plate.write_bytes(b"plate")
+    template_calls, generate_calls = _install_fake_mlx_vlm(monkeypatch, [json.dumps({})])
+    critic = LocalVLMCritic(backend="mlx", mlx_model="fake/model")
+
+    raw = critic._generate_mlx(plate, context="max_delta_z_m=1.0", temperature=0.2)
+
+    assert raw == "{}"
+    assert len(template_calls) == 1
+    template_args, template_kwargs = template_calls[0]
+    messages = template_args[2]
+    assert isinstance(messages, list)
+    typed_messages = cast("list[dict[str, str]]", messages)
+    assert typed_messages == critic_vlm._build_critic_messages(context="max_delta_z_m=1.0")
+    assert len(typed_messages) == 2
+    assert [message["role"] for message in typed_messages] == ["system", "user"]
+    assert template_kwargs["num_images"] == 1
+    assert generate_calls[0][1]["temperature"] == 0.2
+    assert generate_calls[0][1]["max_tokens"] == 512
+
+
+def test_local_vlm_critic_mlx_retries_degenerate_verdict(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    plate = tmp_path / "plate.png"
+    plate.write_bytes(b"plate")
+    _, generate_calls = _install_fake_mlx_vlm(
+        monkeypatch,
+        [json.dumps(_all_zero_verdict_payload()), json.dumps(_verdict_payload())],
+    )
+    critic = LocalVLMCritic(backend="mlx", mlx_model="fake/model")
+
+    verdict = critic.judge_plate(plate, context="max_delta_z_m=1.0")
+
+    assert verdict.winning_hypothesis == "archaeological_earthwork"
+    assert verdict.scores["archaeological_earthwork"] == 0.8
+    assert len(generate_calls) == 2
+    assert generate_calls[0][1]["temperature"] == 0.0
+    assert generate_calls[1][1]["temperature"] == 0.2
+
+
+def test_local_vlm_critic_mlx_retries_inconsistent_winner(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    plate = tmp_path / "plate.png"
+    plate.write_bytes(b"plate")
+    inconsistent = _verdict_payload()
+    scores = _sample_scores()
+    scores["archaeological_earthwork"] = 0.2
+    scores["natural_geology"] = 0.9
+    inconsistent["scores"] = scores
+    _, generate_calls = _install_fake_mlx_vlm(
+        monkeypatch,
+        [json.dumps(inconsistent), json.dumps(_verdict_payload())],
+    )
+    critic = LocalVLMCritic(backend="mlx", mlx_model="fake/model")
+
+    verdict = critic.judge_plate(plate)
+
+    assert verdict.winning_hypothesis == "archaeological_earthwork"
+    assert len(generate_calls) == 2
+    assert generate_calls[0][1]["temperature"] == 0.0
+    assert generate_calls[1][1]["temperature"] == 0.2
+
+
+def test_local_vlm_critic_mlx_raises_when_retry_stays_all_zero(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    plate = tmp_path / "plate.png"
+    plate.write_bytes(b"plate")
+    _, generate_calls = _install_fake_mlx_vlm(
+        monkeypatch,
+        [json.dumps(_all_zero_verdict_payload()), json.dumps(_all_zero_verdict_payload())],
+    )
+    critic = LocalVLMCritic(backend="mlx", mlx_model="fake/model")
+
+    with pytest.raises(ValueError, match="degenerate all-zero hypothesis scores"):
+        critic.judge_plate(plate)
+    assert len(generate_calls) == 2
 
 
 def test_render_six_panel_plate_uses_fallbacks_without_optional_layers(tmp_path: Path):
