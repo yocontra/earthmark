@@ -6,6 +6,7 @@ import logging
 import math
 import shutil
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
@@ -22,11 +23,12 @@ from rasterio.warp import reproject, transform_bounds
 from rasterio.windows import from_bounds as window_from_bounds
 from scipy import ndimage
 from shapely import STRtree
-from shapely.geometry import Point, Polygon, box, mapping
+from shapely.errors import GEOSException
+from shapely.geometry import Point, Polygon, box, mapping, shape
 from shapely.ops import unary_union
 
 from earthmark.config import ROOT, AoiRole, AoiSpec, RegionConfig, load_region_config
-from earthmark.jsonio import write_json
+from earthmark.jsonio import read_json, write_json
 from earthmark.models.proposer import CLASS_NAMES
 from earthmark.models.train import SiteTileSample, assert_site_disjoint
 from earthmark.sources import (
@@ -54,7 +56,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-type SourceMode = Literal["ql1_laz_dfm", "dem_1m_cog"]
+type SourceMode = Literal["ql1_ept_dfm", "ql1_laz_dfm", "dem_1m_cog"]
 type Bounds32612 = tuple[float, float, float, float]
 
 CLUSTER_MERGE_RADIUS_M: Final = 2000.0
@@ -65,6 +67,13 @@ FALLBACK_DISK_RADIUS_M: Final = 15.0
 BACKGROUND_OFFSET_M: Final = 800.0
 QL1_CACHE_CAP_BYTES: Final = 1 << 30
 OVERPASS_URL: Final = "https://overpass-api.de/api/interpreter"
+EPT_RESOURCES_URL: Final = (
+    "https://raw.githubusercontent.com/hobuinc/usgs-lidar/master/boundaries/resources.geojson"
+)
+EPT_S3_BASE_URL: Final = "https://s3-us-west-2.amazonaws.com"
+EPT_RESOURCES_TIMEOUT_S: Final = 30.0
+EPT_PDAL_TIMEOUT_S: Final = 60.0
+EPT_MIN_VALID_FRACTION: Final = 0.5
 USE_USER_AGENT: Final = "earthmark/0.2 (research)"
 OVERPASS_TIMEOUT_S: Final = 30.0
 NAIP_TIMEOUT_S: Final = 30.0
@@ -157,6 +166,12 @@ class _TileRasters:
     dem: NDArray[np.float64]
     support: NDArray[np.float32]
     source_mode: SourceMode
+
+
+@dataclass(frozen=True, slots=True)
+class _EptIndex:
+    urls: tuple[str, ...]
+    tree: STRtree
 
 
 def _default_labels_path() -> Path:
@@ -613,10 +628,11 @@ def _reproject_raster_to_grid(
     metric_crs: str,
     tile_size: int,
     resampling: Resampling,
+    band: int = 1,
 ) -> NDArray[np.float64]:
     destination_transform = _tile_transform(bounds, tile_size)
     with rasterio.open(raster_path) as source:
-        raw = np.asarray(source.read(1), dtype=np.float64)
+        raw = np.asarray(source.read(band), dtype=np.float64)
         nodata = source.nodata
         source_crs = source.crs or rasterio.crs.CRS.from_string(metric_crs)
         source_transform = source.transform
@@ -733,6 +749,263 @@ def _remove_tree(path: Path) -> None:
 
 def _ensure_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
+
+
+def _empty_ept_index() -> _EptIndex:
+    return _EptIndex(urls=(), tree=STRtree([]))
+
+
+def _normalize_ept_url(raw_url: str) -> str | None:
+    candidate = raw_url.strip()
+    if not candidate:
+        return None
+    if candidate.startswith("s3://"):
+        candidate = f"{EPT_S3_BASE_URL}/{candidate.removeprefix('s3://')}"
+    elif "://" not in candidate:
+        candidate = f"{EPT_S3_BASE_URL}/{candidate.lstrip('/')}"
+    candidate = candidate.rstrip("/")
+    if not candidate.endswith("/ept.json"):
+        candidate = f"{candidate}/ept.json"
+    if not candidate.startswith(("http://", "https://")):
+        return None
+    return candidate
+
+
+def _ept_url_from_name(raw_name: str) -> str | None:
+    candidate = raw_name.strip()
+    if not candidate:
+        return None
+    if "://" not in candidate:
+        relative = candidate.removeprefix("usgs-lidar-public/").lstrip("/")
+        candidate = f"usgs-lidar-public/{relative}"
+    return _normalize_ept_url(candidate)
+
+
+def _parse_ept_resources(payload: object) -> _EptIndex:
+    if not isinstance(payload, dict):
+        return _empty_ept_index()
+    features = cast("dict[str, object]", payload).get("features")
+    if not isinstance(features, list):
+        return _empty_ept_index()
+    urls: list[str] = []
+    geometries: list[BaseGeometry] = []
+    for raw_feature in cast("list[object]", features):
+        if not isinstance(raw_feature, dict):
+            continue
+        feature = cast("dict[str, object]", raw_feature)
+        raw_geometry = feature.get("geometry")
+        if not isinstance(raw_geometry, dict):
+            continue
+        try:
+            geometry = cast("BaseGeometry", shape(cast("Any", raw_geometry)))
+        except GEOSException, TypeError, ValueError, AttributeError:
+            continue
+        if geometry.is_empty:
+            continue
+        properties = feature.get("properties")
+        props = cast("dict[str, object]", properties) if isinstance(properties, dict) else {}
+        raw_url = props.get("url")
+        ept_url = _normalize_ept_url(raw_url) if isinstance(raw_url, str) else None
+        if ept_url is None:
+            raw_name = props.get("name")
+            ept_url = _ept_url_from_name(raw_name) if isinstance(raw_name, str) else None
+        if ept_url is None:
+            continue
+        urls.append(ept_url)
+        geometries.append(geometry)
+    return _EptIndex(urls=tuple(urls), tree=STRtree(geometries))
+
+
+def load_ept_index(cache_path: Path) -> _EptIndex:
+    """Load the Hobu/USGS EPT boundary index, caching the GeoJSON on disk."""
+    if not cache_path.is_file():
+        try:
+            with httpx.Client(
+                timeout=EPT_RESOURCES_TIMEOUT_S,
+                follow_redirects=True,
+                headers={"User-Agent": USE_USER_AGENT},
+            ) as client:
+                response = client.get(EPT_RESOURCES_URL)
+                response.raise_for_status()
+            _ensure_dir(cache_path.parent)
+            cache_path.write_bytes(response.content)
+        except (httpx.HTTPError, OSError) as exc:
+            logger.warning(
+                "EPT resources index unavailable at %s: %s; continuing without EPT",
+                EPT_RESOURCES_URL,
+                exc,
+            )
+            return _empty_ept_index()
+    try:
+        payload = read_json(cache_path)
+    except (OSError, ValueError) as exc:
+        logger.warning("Failed to parse EPT resources cache %s: %s", cache_path, exc)
+        return _empty_ept_index()
+    return _parse_ept_resources(payload)
+
+
+def find_matching_ept_urls(
+    ept_index: _EptIndex,
+    bbox_wgs84: tuple[float, float, float, float],
+) -> list[str]:
+    """Return EPT URLs whose boundary intersects the WGS84 bounding box."""
+    if not ept_index.urls:
+        return []
+    min_lon, min_lat, max_lon, max_lat = bbox_wgs84
+    query_geometry = box(min_lon, min_lat, max_lon, max_lat)
+    candidate_indices = cast("Sequence[object]", ept_index.tree.query(query_geometry))
+    geometries = cast("Sequence[BaseGeometry]", ept_index.tree.geometries)
+    ranked: list[tuple[float, int, str]] = []
+    seen: set[str] = set()
+    for raw_index in candidate_indices:
+        index = int(cast("int", raw_index))
+        if index >= len(ept_index.urls) or index >= len(geometries):
+            continue
+        geometry = geometries[index]
+        if not geometry.intersects(query_geometry):
+            continue
+        url = ept_index.urls[index]
+        if url in seen:
+            continue
+        seen.add(url)
+        overlap = float(geometry.intersection(query_geometry).area)
+        ranked.append((overlap, index, url))
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    return [url for _overlap, _index, url in ranked]
+
+
+def build_ept_dfm_pipeline(
+    ept_url: str,
+    bounds_32612: Bounds32612,
+    *,
+    metric_crs: str = "EPSG:32612",
+    resolution_m: float = DEFAULT_RESOLUTION_M,
+    out_tif: Path,
+    buffer_m: float = 32.0,
+) -> dict[str, Any]:
+    """Build a PDAL pipeline streaming ground-classified EPT returns to DFM/count."""
+    min_x, min_y, max_x, max_y = bounds_32612
+    buffered = (
+        min_x - buffer_m,
+        min_y - buffer_m,
+        max_x + buffer_m,
+        max_y + buffer_m,
+    )
+    transformer = Transformer.from_crs(metric_crs, "EPSG:3857", always_xy=True)
+    xs, ys = transformer.transform(
+        [buffered[0], buffered[2], buffered[0], buffered[2]],
+        [buffered[1], buffered[1], buffered[3], buffered[3]],
+    )
+    xmin = min(float(value) for value in xs)
+    xmax = max(float(value) for value in xs)
+    ymin = min(float(value) for value in ys)
+    ymax = max(float(value) for value in ys)
+    bounds_text = f"([{xmin},{xmax}],[{ymin},{ymax}])"
+    return {
+        "pipeline": [
+            {"type": "readers.ept", "filename": ept_url, "bounds": bounds_text},
+            {"type": "filters.reprojection", "out_srs": metric_crs},
+            {"type": "filters.range", "limits": "Classification[2:2]"},
+            {
+                "type": "writers.gdal",
+                "filename": str(out_tif),
+                "resolution": resolution_m,
+                "output_type": "idw,count",
+                "gdaldriver": "GTiff",
+            },
+        ]
+    }
+
+
+def _run_ept_pdal_sync(pipeline: Mapping[str, Any]) -> str:
+    return run_pdal_pipeline(pipeline, timeout_s=EPT_PDAL_TIMEOUT_S)
+
+
+def _load_ept_dem_counts(
+    out_tif: Path,
+    *,
+    bounds: Bounds32612,
+    metric_crs: str,
+    tile_size: int,
+    resolution_m: float,
+) -> tuple[NDArray[np.float64], NDArray[np.float32]]:
+    dem = _reproject_raster_to_grid(
+        out_tif,
+        bounds,
+        metric_crs=metric_crs,
+        tile_size=tile_size,
+        resampling=Resampling.bilinear,
+        band=1,
+    )
+    counts = _reproject_raster_to_grid(
+        out_tif,
+        bounds,
+        metric_crs=metric_crs,
+        tile_size=tile_size,
+        resampling=Resampling.nearest,
+        band=2,
+    )
+    valid_fraction = float(np.isfinite(dem).mean())
+    if valid_fraction < EPT_MIN_VALID_FRACTION:
+        msg = f"EPT DEM valid fraction {valid_fraction:.2f} below {EPT_MIN_VALID_FRACTION:.2f}"
+        raise RuntimeError(msg)
+    filled = _fill_residual_nans(dem)
+    scale = 1.0 / (resolution_m * resolution_m)
+    support_array = np.nan_to_num(counts * scale, nan=0.0, posinf=0.0, neginf=0.0)
+    support_array = np.maximum(support_array, 0.0)
+    return filled, np.asarray(support_array, dtype=np.float32)
+
+
+async def _fetch_ept_dfm(
+    ept_urls: Sequence[str],
+    *,
+    bounds: Bounds32612,
+    metric_crs: str,
+    tile_size: int,
+    resolution_m: float,
+    work_dir: Path,
+) -> _TileRasters:
+    if not ept_urls:
+        msg = "no matching EPT URLs"
+        raise RuntimeError(msg)
+    await anyio.to_thread.run_sync(_ensure_dir, work_dir)
+    last_error: Exception | None = None
+    for candidate_index, ept_url in enumerate(ept_urls[:2]):
+        out_tif = work_dir / f"ept_{candidate_index}_dfm.tif"
+        try:
+            pipeline = build_ept_dfm_pipeline(
+                ept_url,
+                bounds,
+                metric_crs=metric_crs,
+                resolution_m=resolution_m,
+                out_tif=out_tif,
+            )
+            await anyio.to_thread.run_sync(_run_ept_pdal_sync, pipeline)
+            dem, support = await anyio.to_thread.run_sync(
+                partial(
+                    _load_ept_dem_counts,
+                    out_tif,
+                    bounds=bounds,
+                    metric_crs=metric_crs,
+                    tile_size=tile_size,
+                    resolution_m=resolution_m,
+                )
+            )
+        except (
+            RuntimeError,
+            OSError,
+            ValueError,
+            TimeoutError,
+            rasterio.errors.RasterioError,
+        ) as exc:
+            last_error = exc
+            logger.warning("EPT fetch failed for %s: %s", ept_url, exc)
+            continue
+        finally:
+            await anyio.to_thread.run_sync(_unlink_files, (out_tif,))
+        return _TileRasters(dem=dem, support=support, source_mode="ql1_ept_dfm")
+    msg = f"all EPT candidates failed: {last_error}"
+    raise RuntimeError(msg)
 
 
 async def _fetch_ql1_dfm(
@@ -1231,27 +1504,57 @@ async def _fetch_site_rasters(
     resolution_m: float,
     use_ql1: bool,
     work_dir: Path,
+    ept_index: _EptIndex | None = None,
+    allow_slow_laz: bool = False,
 ) -> _TileRasters:
     if use_ql1:
-        try:
-            return await _fetch_ql1_dfm(
-                us3dep,
-                bbox_wgs84=bbox_wgs84,
-                bounds=bounds,
-                metric_crs=metric_crs,
-                tile_size=tile_size,
-                resolution_m=resolution_m,
-                work_dir=work_dir,
-            )
-        except (
-            SourceError,
-            RuntimeError,
-            OSError,
-            ValueError,
-            TimeoutError,
-            rasterio.errors.RasterioError,
-        ) as exc:
-            logger.warning("QL1 fetch failed for %s; falling back to DEM: %s", site.site_id, exc)
+        ept_urls = find_matching_ept_urls(ept_index, bbox_wgs84) if ept_index is not None else []
+        if ept_urls:
+            try:
+                return await _fetch_ept_dfm(
+                    ept_urls,
+                    bounds=bounds,
+                    metric_crs=metric_crs,
+                    tile_size=tile_size,
+                    resolution_m=resolution_m,
+                    work_dir=work_dir,
+                )
+            except (
+                RuntimeError,
+                OSError,
+                ValueError,
+                TimeoutError,
+                rasterio.errors.RasterioError,
+            ) as exc:
+                logger.warning(
+                    "EPT fetch failed for %s; falling back: %s",
+                    site.site_id,
+                    exc,
+                )
+        if allow_slow_laz:
+            try:
+                return await _fetch_ql1_dfm(
+                    us3dep,
+                    bbox_wgs84=bbox_wgs84,
+                    bounds=bounds,
+                    metric_crs=metric_crs,
+                    tile_size=tile_size,
+                    resolution_m=resolution_m,
+                    work_dir=work_dir,
+                )
+            except (
+                SourceError,
+                RuntimeError,
+                OSError,
+                ValueError,
+                TimeoutError,
+                rasterio.errors.RasterioError,
+            ) as exc:
+                logger.warning(
+                    "QL1 LAZ fetch failed for %s; falling back to DEM: %s",
+                    site.site_id,
+                    exc,
+                )
     return await _fetch_dem_cog(
         us3dep,
         bbox_wgs84=bbox_wgs84,
@@ -1279,6 +1582,8 @@ async def _process_site(
     to_wgs84: Transformer,
     skip_overpass: bool,
     skip_naip: bool,
+    ept_index: _EptIndex | None = None,
+    allow_slow_laz: bool = False,
 ) -> _ProcessedSite:
     rasters = await _fetch_site_rasters(
         us3dep,
@@ -1290,6 +1595,8 @@ async def _process_site(
         resolution_m=resolution_m,
         use_ql1=use_ql1,
         work_dir=work_dir,
+        ept_index=ept_index,
+        allow_slow_laz=allow_slow_laz,
     )
     dem = np.asarray(rasters.dem, dtype=np.float64)
     support = np.asarray(rasters.support, dtype=np.float32)
@@ -1422,7 +1729,7 @@ class _IngestState:
     neg_samples: list[SiteTileSample] = field(default_factory=list)
     skipped: list[dict[str, str]] = field(default_factory=list)
     source_modes: dict[str, int] = field(
-        default_factory=lambda: {"ql1_laz_dfm": 0, "dem_1m_cog": 0}
+        default_factory=lambda: {"ql1_ept_dfm": 0, "ql1_laz_dfm": 0, "dem_1m_cog": 0}
     )
     source_modes_by_split: dict[str, dict[str, int]] = field(default_factory=dict)
     naip_hits: int = 0
@@ -1438,7 +1745,10 @@ def _assign_ql1_ids(
     val_plans: Sequence[SitePlan],
     neg_plans: Sequence[SitePlan],
     max_ql1_sites: int,
+    skip_ql1: bool = False,
 ) -> set[str]:
+    if skip_ql1:
+        return set()
     ql1_ids = {site.site_id for site in test_plans}
     candidates = [*train_plans, *val_plans, *neg_plans]
     ql1_ids.update(site.site_id for site in candidates[:max_ql1_sites])
@@ -1486,6 +1796,7 @@ def _prepare_ingest(
     max_ql1_sites: int,
     tile_size: int,
     resolution_m: float,
+    skip_ql1: bool = False,
 ) -> _IngestPreparation:
     region = load_region_config(region_name)
     resolved_labels = labels_path if labels_path is not None else _default_labels_path()
@@ -1537,6 +1848,7 @@ def _prepare_ingest(
         val_plans=val_plans,
         neg_plans=neg_plans,
         max_ql1_sites=max_ql1_sites,
+        skip_ql1=skip_ql1,
     )
     return _IngestPreparation(
         region=region,
@@ -1567,7 +1879,7 @@ def _record_processed(
     state.source_modes[processed.source_mode] += 1
     split_counts = state.source_modes_by_split.setdefault(
         processed.split,
-        {"ql1_laz_dfm": 0, "dem_1m_cog": 0},
+        {"ql1_ept_dfm": 0, "ql1_laz_dfm": 0, "dem_1m_cog": 0},
     )
     split_counts[processed.source_mode] += 1
     if not skip_naip:
@@ -1601,6 +1913,8 @@ async def _ingest_site_safe(
     work_dir: Path,
     skip_overpass: bool,
     skip_naip: bool,
+    ept_index: _EptIndex | None = None,
+    allow_slow_laz: bool = False,
 ) -> tuple[_ProcessedSite | None, str | None]:
     bounds = _tile_bounds(
         site.center_32612,
@@ -1626,6 +1940,8 @@ async def _ingest_site_safe(
             to_wgs84=prep.to_wgs84,
             skip_overpass=skip_overpass,
             skip_naip=skip_naip,
+            ept_index=ept_index,
+            allow_slow_laz=allow_slow_laz,
         )
     except (
         SourceError,
@@ -1649,9 +1965,14 @@ async def _run_ingest_loop(
     resolution_m: float,
     skip_overpass: bool,
     skip_naip: bool,
+    allow_slow_laz: bool = False,
 ) -> None:
     us3dep = US3DEP()
     work_dir = out_dir / "_raw_cache"
+    ept_index = await anyio.to_thread.run_sync(
+        load_ept_index,
+        out_dir / "_ept_resources.geojson",
+    )
     ordered_groups: tuple[tuple[str, Sequence[SitePlan]], ...] = (
         ("test", prep.test_plans),
         ("negative_control", prep.neg_plans),
@@ -1672,6 +1993,8 @@ async def _run_ingest_loop(
                     work_dir=work_dir,
                     skip_overpass=skip_overpass,
                     skip_naip=skip_naip,
+                    ept_index=ept_index,
+                    allow_slow_laz=allow_slow_laz,
                 )
                 if processed is None:
                     state.skipped.append({"site_id": site.site_id, "reason": error or "unknown"})
@@ -1750,12 +2073,14 @@ async def ingest_southwest(
     max_train_sites: int = 16,
     max_val_sites: int = 8,
     max_neg_sites: int = 4,
-    max_ql1_sites: int = 4,
+    max_ql1_sites: int = 80,
     tile_size: int = DEFAULT_TILE_SIZE,
     resolution_m: float = DEFAULT_RESOLUTION_M,
     seed: int = 42,
     skip_overpass: bool = False,
     skip_naip: bool = False,
+    skip_ql1: bool = False,
+    allow_slow_laz: bool = False,
 ) -> dict[str, object]:
     """Ingest US Southwest training/validation/test tiles and write manifests."""
     if tile_size <= 0:
@@ -1776,6 +2101,7 @@ async def ingest_southwest(
         max_ql1_sites=max_ql1_sites,
         tile_size=tile_size,
         resolution_m=resolution_m,
+        skip_ql1=skip_ql1,
     )
     await anyio.to_thread.run_sync(_ensure_dir, out_dir)
     state = _IngestState()
@@ -1787,6 +2113,7 @@ async def ingest_southwest(
         resolution_m=resolution_m,
         skip_overpass=skip_overpass,
         skip_naip=skip_naip,
+        allow_slow_laz=allow_slow_laz,
     )
     return _write_ingest_outputs(
         prep,
