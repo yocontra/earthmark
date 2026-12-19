@@ -56,8 +56,10 @@ from earthmark.pipeline.infer import (
     CRITIC_BACKENDS,
     build_planted_aug_samples,
     clamped_window,
+    filter_oversized_positive_samples,
     render_plate,
     safe_name,
+    train_proposer_from_manifest,
 )
 from earthmark.pipeline.ingest import refresh_overpass_vectors
 from earthmark.sources import load_preserved_southwest_labels
@@ -1533,6 +1535,160 @@ def _train_from_samples(
     )
 
 
+def _validate_train_command(
+    *,
+    manifest: Path | None,
+    synthetic: bool,
+    epochs: int,
+    batch_size: int,
+    resolution_m: float,
+    hard_neg_rounds: int,
+    planted_aug: int,
+    max_pos_fg_fraction: float,
+    ssl_checkpoint: Path | None,
+) -> None:
+    if (manifest is None) == (not synthetic):
+        msg = "provide exactly one of --manifest or --synthetic"
+        raise typer.BadParameter(msg)
+    if epochs <= 0 or batch_size <= 0:
+        msg = "--epochs and --batch-size must be positive"
+        raise typer.BadParameter(msg)
+    if not math.isfinite(resolution_m) or resolution_m <= 0.0:
+        msg = f"--resolution-m must be positive and finite, got {resolution_m}"
+        raise typer.BadParameter(msg)
+    if hard_neg_rounds < 0:
+        msg = f"--hard-neg-rounds must be non-negative, got {hard_neg_rounds}"
+        raise typer.BadParameter(msg)
+    if planted_aug < 0:
+        msg = f"--planted-aug must be non-negative, got {planted_aug}"
+        raise typer.BadParameter(msg)
+    if (
+        not math.isfinite(max_pos_fg_fraction)
+        or max_pos_fg_fraction <= 0.0
+        or max_pos_fg_fraction > 1.0
+    ):
+        msg = f"--max-pos-fg-fraction must lie in (0, 1], got {max_pos_fg_fraction}"
+        raise typer.BadParameter(msg)
+    if ssl_checkpoint is not None and not ssl_checkpoint.is_file():
+        msg = f"--ssl-checkpoint file not found: {ssl_checkpoint}"
+        raise typer.BadParameter(msg)
+
+
+def _run_synthetic_training(
+    *,
+    size: int,
+    resolution_m: float,
+    epochs: int,
+    batch_size: int,
+    backbone: str,
+    aerial_backbone: str,
+    hidden_dim: int,
+    lr: float,
+    seed: int,
+    device: str,
+    pretrained: bool,
+    ssl_checkpoint: Path | None,
+    hard_neg_rounds: int,
+    planted_aug: int,
+    max_pos_fg_fraction: float,
+    destination: Path,
+) -> dict[str, object]:
+    train_samples, val_samples = _load_training_samples(
+        manifest=None,
+        synthetic=True,
+        size=size,
+        resolution_m=resolution_m,
+        seed=seed,
+    )
+    train_samples, excluded_oversized = filter_oversized_positive_samples(
+        train_samples,
+        max_pos_fg_fraction=max_pos_fg_fraction,
+    )
+    train_samples = _apply_topography_sampler(train_samples, seed=seed)
+    train_samples = _apply_planted_augmentation(
+        train_samples,
+        val_samples,
+        planted_aug=planted_aug,
+        size=size,
+        resolution_m=resolution_m,
+        seed=seed,
+        synthetic=True,
+    )
+    has_aerial = any(sample.aerial is not None for sample in [*train_samples, *val_samples])
+    torch.manual_seed(seed)
+    model, ssl_matched = _build_training_model(
+        backbone=backbone,
+        aerial_backbone=aerial_backbone,
+        pretrained=pretrained,
+        hidden_dim=hidden_dim,
+        has_aerial=has_aerial,
+        ssl_checkpoint=ssl_checkpoint,
+    )
+    destination.mkdir(parents=True, exist_ok=True)
+    metrics = _train_from_samples(
+        model=model,
+        train_samples=train_samples,
+        val_samples=val_samples,
+        epochs=epochs,
+        batch_size=batch_size,
+        lr=lr,
+        device=device,
+        seed=seed,
+        hard_neg_rounds=hard_neg_rounds,
+        save_path=destination / "proposer.pt",
+    )
+    summary: dict[str, object] = {
+        "metrics": metrics,
+        "epochs": epochs,
+        "train_samples": len(train_samples),
+        "val_samples": len(val_samples),
+        "backbone": backbone,
+        "aerial": has_aerial,
+        "aerial_backbone": aerial_backbone if has_aerial else None,
+        "pretrained": pretrained,
+        "ssl_checkpoint": None if ssl_checkpoint is None else str(ssl_checkpoint),
+        "ssl_matched_tensors": ssl_matched,
+        "hard_neg_rounds": hard_neg_rounds,
+        "planted_aug": planted_aug,
+        "excluded_oversized_positives": excluded_oversized,
+    }
+    write_json(destination / "history.json", summary)
+    return summary
+
+
+def _print_training_summary(
+    summary: Mapping[str, object],
+    *,
+    destination: Path,
+    ssl_checkpoint: Path | None,
+    hard_neg_rounds: int,
+    planted_aug: int,
+) -> None:
+    metrics = cast("dict[str, float]", summary["metrics"])
+    train_count = int(cast("int", summary["train_samples"]))
+    val_count = int(cast("int", summary["val_samples"]))
+    ssl_matched_count = int(cast("int", summary["ssl_matched_tensors"]))
+    excluded_count = int(cast("int", summary["excluded_oversized_positives"]))
+    table = Table(title="Proposer training", show_header=False)
+    table.add_column("Item", style="bold")
+    table.add_column("Value")
+    table.add_row("Train samples", str(train_count))
+    table.add_row("Val samples", str(val_count))
+    table.add_row("Train loss", f"{metrics['train_loss']:.4f}")
+    table.add_row("Val loss", f"{metrics['val_loss']:.4f}")
+    table.add_row("Best val loss", f"{metrics['best_val_loss']:.4f}")
+    if ssl_checkpoint is not None:
+        table.add_row("SSL matched tensors", str(ssl_matched_count))
+    if hard_neg_rounds > 0:
+        table.add_row("Hard-negative rounds", str(hard_neg_rounds))
+    if planted_aug > 0:
+        table.add_row("Planted augmentation", str(planted_aug))
+    if excluded_count > 0:
+        table.add_row("Excluded oversized positives", str(excluded_count))
+    table.add_row("Checkpoint", str(destination / "proposer.pt"))
+    console.print(table)
+
+
 @app.command("train")
 def train_command(
     *,
@@ -1582,99 +1738,78 @@ def train_command(
             help="Planted terrain-only augmentation samples appended to train_samples.",
         ),
     ] = 0,
+    max_pos_fg_fraction: Annotated[
+        float,
+        typer.Option(
+            "--max-pos-fg-fraction",
+            help="Maximum foreground fraction allowed on positive training masks.",
+        ),
+    ] = 0.45,
     out: Annotated[Path | None, typer.Option("--out", help="Output directory.")] = None,
 ) -> None:
     """Train the dual-stream proposer with site-disjoint splits and topography matching."""
-    if (manifest is None) == (not synthetic):
-        msg = "provide exactly one of --manifest or --synthetic"
-        raise typer.BadParameter(msg)
-    if epochs <= 0 or batch_size <= 0:
-        msg = "--epochs and --batch-size must be positive"
-        raise typer.BadParameter(msg)
-    if not math.isfinite(resolution_m) or resolution_m <= 0.0:
-        msg = f"--resolution-m must be positive and finite, got {resolution_m}"
-        raise typer.BadParameter(msg)
-    if hard_neg_rounds < 0:
-        msg = f"--hard-neg-rounds must be non-negative, got {hard_neg_rounds}"
-        raise typer.BadParameter(msg)
-    if planted_aug < 0:
-        msg = f"--planted-aug must be non-negative, got {planted_aug}"
-        raise typer.BadParameter(msg)
-    if ssl_checkpoint is not None and not ssl_checkpoint.is_file():
-        msg = f"--ssl-checkpoint file not found: {ssl_checkpoint}"
-        raise typer.BadParameter(msg)
-    train_samples, val_samples = _load_training_samples(
+    _validate_train_command(
         manifest=manifest,
         synthetic=synthetic,
-        size=size,
+        epochs=epochs,
+        batch_size=batch_size,
         resolution_m=resolution_m,
-        seed=seed,
-    )
-    train_samples = _apply_topography_sampler(train_samples, seed=seed)
-    train_samples = _apply_planted_augmentation(
-        train_samples,
-        val_samples,
+        hard_neg_rounds=hard_neg_rounds,
         planted_aug=planted_aug,
-        size=size,
-        resolution_m=resolution_m,
-        seed=seed,
-        synthetic=synthetic,
-    )
-    has_aerial = any(sample.aerial is not None for sample in [*train_samples, *val_samples])
-    torch.manual_seed(seed)
-    model, ssl_matched = _build_training_model(
-        backbone=backbone,
-        aerial_backbone=aerial_backbone,
-        pretrained=pretrained,
-        hidden_dim=hidden_dim,
-        has_aerial=has_aerial,
+        max_pos_fg_fraction=max_pos_fg_fraction,
         ssl_checkpoint=ssl_checkpoint,
     )
     destination = out if out is not None else Path("runs_v2/train")
-    destination.mkdir(parents=True, exist_ok=True)
-    metrics = _train_from_samples(
-        model=model,
-        train_samples=train_samples,
-        val_samples=val_samples,
-        epochs=epochs,
-        batch_size=batch_size,
-        lr=lr,
-        device=device,
-        seed=seed,
+    if synthetic:
+        summary = _run_synthetic_training(
+            size=size,
+            resolution_m=resolution_m,
+            epochs=epochs,
+            batch_size=batch_size,
+            backbone=backbone,
+            aerial_backbone=aerial_backbone,
+            hidden_dim=hidden_dim,
+            lr=lr,
+            seed=seed,
+            device=device,
+            pretrained=pretrained,
+            ssl_checkpoint=ssl_checkpoint,
+            hard_neg_rounds=hard_neg_rounds,
+            planted_aug=planted_aug,
+            max_pos_fg_fraction=max_pos_fg_fraction,
+            destination=destination,
+        )
+    else:
+        assert manifest is not None
+        if not manifest.is_file():
+            msg = f"--manifest file not found: {manifest}"
+            raise typer.BadParameter(msg)
+        summary = train_proposer_from_manifest(
+            manifest,
+            destination,
+            epochs=epochs,
+            batch_size=batch_size,
+            backbone=backbone,
+            aerial_backbone=aerial_backbone,
+            hidden_dim=hidden_dim,
+            lr=lr,
+            seed=seed,
+            device=device,
+            pretrained=pretrained,
+            ssl_checkpoint=ssl_checkpoint,
+            hard_neg_rounds=hard_neg_rounds,
+            planted_aug=planted_aug,
+            size=size,
+            resolution_m=resolution_m,
+            max_pos_fg_fraction=max_pos_fg_fraction,
+        )
+    _print_training_summary(
+        summary,
+        destination=destination,
+        ssl_checkpoint=ssl_checkpoint,
         hard_neg_rounds=hard_neg_rounds,
-        save_path=destination / "proposer.pt",
+        planted_aug=planted_aug,
     )
-    history: dict[str, object] = {
-        "metrics": metrics,
-        "epochs": epochs,
-        "train_samples": len(train_samples),
-        "val_samples": len(val_samples),
-        "backbone": backbone,
-        "aerial": has_aerial,
-        "aerial_backbone": aerial_backbone if has_aerial else None,
-        "pretrained": pretrained,
-        "ssl_checkpoint": None if ssl_checkpoint is None else str(ssl_checkpoint),
-        "ssl_matched_tensors": ssl_matched,
-        "hard_neg_rounds": hard_neg_rounds,
-        "planted_aug": planted_aug,
-    }
-    write_json(destination / "history.json", history)
-    table = Table(title="Proposer training", show_header=False)
-    table.add_column("Item", style="bold")
-    table.add_column("Value")
-    table.add_row("Train samples", str(len(train_samples)))
-    table.add_row("Val samples", str(len(val_samples)))
-    table.add_row("Train loss", f"{metrics['train_loss']:.4f}")
-    table.add_row("Val loss", f"{metrics['val_loss']:.4f}")
-    table.add_row("Best val loss", f"{metrics['best_val_loss']:.4f}")
-    if ssl_checkpoint is not None:
-        table.add_row("SSL matched tensors", str(ssl_matched))
-    if hard_neg_rounds > 0:
-        table.add_row("Hard-negative rounds", str(hard_neg_rounds))
-    if planted_aug > 0:
-        table.add_row("Planted augmentation", str(planted_aug))
-    table.add_row("Checkpoint", str(destination / "proposer.pt"))
-    console.print(table)
 
 
 def _manifest_tile_size(samples: Sequence[SiteTileSample], *, fallback: int) -> int:
@@ -1907,10 +2042,43 @@ def build_vlm_sft_command(
         typer.Option("--max-neg", help="Maximum negative train/val plates."),
     ] = 12,
     seed: Annotated[int, typer.Option("--seed", help="Sampling seed.")] = 42,
+    proposer_checkpoint: Annotated[
+        Path | None,
+        typer.Option(
+            "--proposer-checkpoint",
+            help="Optional proposer checkpoint for false-positive negative centering.",
+        ),
+    ] = None,
+    backbone: Annotated[
+        str,
+        typer.Option("--backbone", help="Terrain backbone matching the checkpoint."),
+    ] = "convnext_small",
+    aerial_backbone: Annotated[
+        str,
+        typer.Option("--aerial-backbone", help="Aerial backbone matching the checkpoint."),
+    ] = "resnet18",
+    hidden_dim: Annotated[
+        int,
+        typer.Option("--hidden-dim", help="FPN hidden dimension matching the checkpoint."),
+    ] = 128,
+    device: Annotated[str, typer.Option("--device", help="Device preference.")] = "auto",
+    hard_decoys: Annotated[
+        int,
+        typer.Option("--hard-decoys", help="Number of synthetic hard-negative decoy plates."),
+    ] = 0,
 ) -> None:
     """Render real six-panel plates from train/val tiles and export VLM SFT JSONL."""
     if not train_manifest.is_file():
         msg = f"--train-manifest file not found: {train_manifest}"
+        raise typer.BadParameter(msg)
+    if proposer_checkpoint is not None and not proposer_checkpoint.is_file():
+        msg = f"--proposer-checkpoint file not found: {proposer_checkpoint}"
+        raise typer.BadParameter(msg)
+    if hard_decoys < 0:
+        msg = f"--hard-decoys must be non-negative, got {hard_decoys}"
+        raise typer.BadParameter(msg)
+    if hidden_dim <= 0:
+        msg = f"--hidden-dim must be positive, got {hidden_dim}"
         raise typer.BadParameter(msg)
     count = build_vlm_sft_from_train_manifest(
         train_manifest,
@@ -1918,6 +2086,12 @@ def build_vlm_sft_command(
         max_pos=max_pos,
         max_neg=max_neg,
         seed=seed,
+        proposer_checkpoint=proposer_checkpoint,
+        backbone=backbone,
+        aerial_backbone=aerial_backbone,
+        hidden_dim=hidden_dim,
+        device=device,
+        hard_decoys=hard_decoys,
     )
     table = Table(title="VLM SFT build", show_header=False)
     table.add_column("Item", style="bold")

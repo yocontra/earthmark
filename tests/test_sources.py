@@ -20,8 +20,10 @@ from shapely.geometry import LineString, Point, Polygon
 from earthmark.config import load_region_config
 from earthmark.geo import bbox_around
 from earthmark.sources import (
+    NON_VEHICULAR_HIGHWAY_TYPES,
     TRANSFER_SOURCES,
     US3DEP,
+    VEHICULAR_HIGHWAY_TYPES,
     DownloadError,
     QueryError,
     TransferSource,
@@ -427,8 +429,12 @@ def test_build_overpass_query_uses_south_west_north_east_bbox() -> None:
     query = build_overpass_query((-112.0, 33.0, -111.0, 34.0), timeout_s=45)
     assert "[out:json][timeout:45];" in query
     assert "33.000000,-112.000000,34.000000,-111.000000" in query
+    highway_pattern = "|".join(sorted(VEHICULAR_HIGHWAY_TYPES))
+    assert f'way["highway"~"^({highway_pattern})$"]' in query
+    assert NON_VEHICULAR_HIGHWAY_TYPES.isdisjoint(VEHICULAR_HIGHWAY_TYPES)
+    for non_vehicular in ("footway", "track", "path", "steps"):
+        assert non_vehicular not in query
     for token in (
-        '["highway"]',
         '["building"]',
         '["natural"="water"]',
         '["waterway"]',
@@ -492,6 +498,39 @@ def test_load_veto_layers_from_dir_reprojects_supported_formats(tmp_path: Path) 
     assert miny > 3_000_000.0
     assert (minx, miny) == pytest.approx((expected_minx, expected_miny))
     assert (maxx, maxy) == pytest.approx((expected_maxx, expected_maxy))
+
+
+def test_load_veto_layers_from_dir_filters_non_vehicular_highways(tmp_path: Path) -> None:
+    source_dir = tmp_path / "vectors"
+    source_dir.mkdir()
+    highway_values: list[object] = [
+        "residential",
+        "service",
+        "primary",
+        "footway",
+        "path",
+        "track",
+        "steps",
+        None,
+        np.nan,
+        "",
+    ]
+    roads = geopandas.GeoDataFrame(
+        {"highway": highway_values},
+        geometry=[LineString([(0.0, float(index)), (1.0, float(index))]) for index in range(10)],
+        crs="EPSG:4326",
+    )
+    roads.to_parquet(source_dir / "roads.parquet")
+    untagged = geopandas.GeoDataFrame(
+        geometry=[LineString([(0.0, 100.0), (1.0, 100.0)])],
+        crs="EPSG:4326",
+    )
+    untagged.to_file(source_dir / "roads_untagged.geojson", driver="GeoJSON")
+
+    layers = load_veto_layers_from_dir(source_dir, target_crs="EPSG:4326")
+
+    kept_rows = {round(float(geometry.bounds[1])) for geometry in layers.roads}
+    assert kept_rows == {0, 1, 2, 7, 8, 9, 100}
 
 
 # ---------------------------------------------------------------- transfer

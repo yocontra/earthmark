@@ -35,6 +35,7 @@ from earthmark.models.proposer import CLASS_NAMES
 from earthmark.models.train import SiteTileSample, assert_site_disjoint
 from earthmark.sources import (
     US3DEP,
+    VEHICULAR_HIGHWAY_TYPES,
     DemTile,
     LidarTile,
     SourceError,
@@ -63,6 +64,7 @@ type Bounds32612 = tuple[float, float, float, float]
 
 CLUSTER_MERGE_RADIUS_M: Final = 2000.0
 LEAKAGE_MARGIN_M: Final = 2000.0
+LOCALIZED_CLUSTER_MAX_AREA_M2: Final = 7500.0
 DEFAULT_TILE_SIZE: Final = 256
 DEFAULT_RESOLUTION_M: Final = 0.5
 FALLBACK_DISK_RADIUS_M: Final = 15.0
@@ -318,6 +320,7 @@ def _cluster_polygons(
         )
     clusters.sort(
         key=lambda cluster: (
+            0 if cluster.total_area_m2 <= LOCALIZED_CLUSTER_MAX_AREA_M2 else 1,
             -cluster.total_area_m2,
             cluster.center_32612[0],
             cluster.center_32612[1],
@@ -1143,7 +1146,7 @@ async def _maybe_fetch_naip(
 
 
 def _overpass_layer(tags: Mapping[str, object]) -> str | None:
-    if "highway" in tags:
+    if "highway" in tags and str(tags.get("highway", "")) in VEHICULAR_HIGHWAY_TYPES:
         return "roads"
     if "building" in tags:
         return "buildings"
@@ -1629,8 +1632,9 @@ def _cap_plan(
 
 
 def _background_plans(
-    train_plans: Sequence[SitePlan],
+    parent_plans: Sequence[SitePlan],
     *,
+    role: str,
     region: RegionConfig,
     tile_size: int,
     resolution_m: float,
@@ -1640,7 +1644,7 @@ def _background_plans(
 ) -> list[SitePlan]:
     region_lon_min, region_lat_min, region_lon_max, region_lat_max = region.bounds
     backgrounds: list[SitePlan] = []
-    for site in train_plans:
+    for site in parent_plans:
         center_x, center_y = site.center_32612
         chosen: SitePlan | None = None
         for delta_x, delta_y in _BACKGROUND_OFFSETS_M:
@@ -1667,7 +1671,7 @@ def _background_plans(
                 continue
             chosen = SitePlan(
                 site_id=f"{site.site_id}_bg",
-                role="train",
+                role=role,
                 lat=float(lat),
                 lon=float(lon),
                 center_32612=(candidate_x, candidate_y),
@@ -1924,6 +1928,7 @@ class _IngestPreparation:
     label_tree: STRtree
     train_sites: list[SitePlan]
     val_plans: list[SitePlan]
+    val_backgrounds: list[SitePlan]
     test_plans: list[SitePlan]
     neg_plans: list[SitePlan]
     backgrounds: list[SitePlan]
@@ -1960,15 +1965,22 @@ def _assign_ql1_ids(
     train_plans: Sequence[SitePlan],
     val_plans: Sequence[SitePlan],
     neg_plans: Sequence[SitePlan],
+    background_plans: Sequence[SitePlan] = (),
     max_ql1_sites: int,
     skip_ql1: bool = False,
 ) -> set[str]:
     if skip_ql1:
         return set()
-    ql1_ids = {site.site_id for site in test_plans}
+    test_ids = {site.site_id for site in test_plans}
     candidates = [*train_plans, *val_plans, *neg_plans]
-    ql1_ids.update(site.site_id for site in candidates[:max_ql1_sites])
-    return ql1_ids
+    selected_ids = {site.site_id for site in candidates[:max_ql1_sites]}
+    parent_ids = test_ids | selected_ids
+    paired_backgrounds = {
+        plan.site_id
+        for plan in background_plans
+        if plan.site_id.endswith("_bg") and plan.site_id.removesuffix("_bg") in parent_ids
+    }
+    return {*parent_ids, *paired_backgrounds}
 
 
 def _count_excluded_clusters(
@@ -2051,6 +2063,7 @@ def _prepare_ingest(
     )
     backgrounds = _background_plans(
         train_plans,
+        role="train",
         region=region,
         tile_size=tile_size,
         resolution_m=resolution_m,
@@ -2058,11 +2071,31 @@ def _prepare_ingest(
         exclusion_geometries=exclusion_geometries,
         to_wgs84=to_wgs84,
     )
+    val_exclusion_geometries: list[BaseGeometry] = [
+        _aoi_metric_geometry(region.aoi(name), to_metric)
+        for role in ("test", "negative_control")
+        for name in region.role_names(role)
+    ]
+    train_site_geometries = [
+        box(*_tile_bounds(plan.center_32612, tile_size=tile_size, resolution_m=resolution_m))
+        for plan in (*train_plans, *backgrounds)
+    ]
+    val_backgrounds = _background_plans(
+        val_plans,
+        role="val",
+        region=region,
+        tile_size=tile_size,
+        resolution_m=resolution_m,
+        label_tree=label_tree,
+        exclusion_geometries=[*val_exclusion_geometries, *train_site_geometries],
+        to_wgs84=to_wgs84,
+    )
     ql1_site_ids = _assign_ql1_ids(
         test_plans=test_plans,
         train_plans=train_plans,
         val_plans=val_plans,
         neg_plans=neg_plans,
+        background_plans=[*backgrounds, *val_backgrounds],
         max_ql1_sites=max_ql1_sites,
         skip_ql1=skip_ql1,
     )
@@ -2075,6 +2108,7 @@ def _prepare_ingest(
         label_tree=label_tree,
         train_sites=[*train_plans, *backgrounds],
         val_plans=val_plans,
+        val_backgrounds=val_backgrounds,
         test_plans=test_plans,
         neg_plans=neg_plans,
         backgrounds=backgrounds,
@@ -2195,7 +2229,7 @@ async def _run_ingest_loop(
         ("test", prep.test_plans),
         ("negative_control", prep.neg_plans),
         ("train", prep.train_sites),
-        ("val", prep.val_plans),
+        ("val", [*prep.val_plans, *prep.val_backgrounds]),
     )
     try:
         for split, plans in ordered_groups:
@@ -2273,7 +2307,9 @@ def _write_ingest_outputs(
         "excluded_clusters_near_test_val": prep.cluster_count,
         "skipped_sites": state.skipped,
         "ql1_site_ids": sorted(prep.ql1_site_ids),
-        "background_negative_sites": [plan.site_id for plan in prep.backgrounds],
+        "background_negative_sites": [
+            plan.site_id for plan in (*prep.backgrounds, *prep.val_backgrounds)
+        ],
         "ssl_stacks": ssl_stacks,
         "total_disk_bytes": _disk_usage_bytes(out_dir),
     }
