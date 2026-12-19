@@ -1246,8 +1246,16 @@ def _build_critic(
     backend_literal = cast("CriticBackend", backend)
     parameters = inspect.signature(LocalVLMCritic.__init__).parameters
     kwargs: dict[str, object] = {"backend": backend_literal}
-    if model is not None and "model" in parameters:
-        kwargs["model"] = model
+    if model is not None:
+        if backend == "auto":
+            if "model" in parameters:
+                kwargs["model"] = model
+            if "mlx_model" in parameters:
+                kwargs["mlx_model"] = model
+        elif backend == "mlx" and "mlx_model" in parameters:
+            kwargs["mlx_model"] = model
+        elif "model" in parameters:
+            kwargs["model"] = model
     if adapter is not None and "adapter_path" in parameters:
         kwargs["adapter_path"] = adapter
     constructor = cast("Callable[..., LocalVLMCritic]", LocalVLMCritic)

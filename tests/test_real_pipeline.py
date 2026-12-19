@@ -171,6 +171,12 @@ def test_load_ssl_encoder_weights_into_proposer(tmp_path: Path) -> None:
         load_ssl_encoder_weights(other, checkpoint)
 
 
+def test_build_critic_routes_mlx_model_to_mlx_model_kwarg() -> None:
+    """MLX critic backend receives --critic-model through mlx_model, not Ollama's model."""
+    critic = infer_module._build_critic("mlx", model="my/3b", adapter=None)
+    assert critic.mlx_model == "my/3b"
+
+
 def test_cli_train_with_ssl_checkpoint_and_hard_negatives(tmp_path: Path) -> None:
     """Train CLI loads SSL encoder weights and runs one hard-negative fine-tune round offline."""
     torch.manual_seed(1)
