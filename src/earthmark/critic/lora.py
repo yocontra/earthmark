@@ -42,6 +42,7 @@ class MlxVlmLoraConfig:
     seed: int = 42
     train_vision: bool = False
     max_memory_gb: float = 20.0
+    grad_clip: float = 1.0
     grad_checkpoint: bool = True
     clear_cache_threshold_bytes: int = 2_000_000_000
 
@@ -80,6 +81,9 @@ class MlxVlmLoraConfig:
 def _validate_memory_config(config: MlxVlmLoraConfig) -> None:
     if not math.isfinite(config.max_memory_gb) or config.max_memory_gb <= 0.0:
         msg = f"max_memory_gb must be positive and finite, got {config.max_memory_gb}"
+        raise ValueError(msg)
+    if not math.isfinite(config.grad_clip) or config.grad_clip < 0.0:
+        msg = f"grad_clip must be nonnegative and finite, got {config.grad_clip}"
         raise ValueError(msg)
     if config.clear_cache_threshold_bytes < 0:
         msg = (
@@ -277,6 +281,8 @@ def build_mlx_vlm_train_command(
     ]
     if config.clear_cache_threshold_bytes > 0:
         command.extend(["--clear-cache-threshold", str(config.clear_cache_threshold_bytes)])
+    if config.grad_clip > 0.0:
+        command.extend(["--grad-clip", str(config.grad_clip)])
     if config.grad_checkpoint:
         command.append("--grad-checkpoint")
     if config.train_vision:

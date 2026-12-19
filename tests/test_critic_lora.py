@@ -180,8 +180,10 @@ def test_build_mlx_vlm_train_command_uses_installed_parser_flags(tmp_path: Path)
     assert default_command[default_command.index("--clear-cache-threshold") + 1] == str(
         default_config.clear_cache_threshold_bytes
     )
+    assert default_command[default_command.index("--grad-clip") + 1] == "1.0"
     assert "--grad-checkpoint" in default_command
     default_args, default_settings = train_module.parse_args(default_command[3:])
+    assert default_args.grad_clip == 1.0
     assert default_args.train_vision is False
     assert default_settings.iters == default_config.max_iters
     assert default_args.max_memory_gb == default_config.max_memory_gb
@@ -242,6 +244,19 @@ def test_build_mlx_vlm_train_command_uses_installed_parser_flags(tmp_path: Path)
 def test_mlx_vlm_lora_config_rejects_invalid_max_memory_gb(value: float):
     with pytest.raises(ValueError, match="max_memory_gb"):
         MlxVlmLoraConfig(max_memory_gb=value)
+
+
+@pytest.mark.parametrize("value", [-1.0, float("inf"), float("nan")])
+def test_mlx_vlm_lora_config_rejects_invalid_grad_clip(value: float):
+    with pytest.raises(ValueError, match="grad_clip"):
+        MlxVlmLoraConfig(grad_clip=value)
+
+
+def test_build_mlx_vlm_train_command_omits_grad_clip_when_disabled(tmp_path: Path):
+    config = MlxVlmLoraConfig(grad_clip=0.0)
+    command = build_mlx_vlm_train_command(config, tmp_path / "data", tmp_path / "run")
+    assert "--grad-clip" not in command
+    assert "grad_clip" not in command
 
 
 def test_mlx_vlm_lora_config_rejects_negative_clear_cache_threshold():
