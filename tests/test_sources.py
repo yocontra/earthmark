@@ -401,13 +401,73 @@ async def test_fetch_naip_rgba_decodes_modes(
     assert "earthmark" in requests[0].headers["user-agent"]
 
 
-async def test_fetch_naip_rgba_raises_on_http_error() -> None:
+async def test_fetch_naip_rgba_retries_transient_status_then_succeeds() -> None:
+    buffer = BytesIO()
+    Image.new("RGBA", (2, 2), (255, 0, 0, 255)).save(buffer, format="PNG")
+    content = buffer.getvalue()
+    calls = 0
+
     def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            return httpx.Response(502)
+        return httpx.Response(200, content=content, headers={"content-type": "image/png"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        rgba = await fetch_naip_rgba(
+            (0.0, 0.0, 1.0, 1.0),
+            width=2,
+            height=2,
+            client=client,
+            retry_backoff_s=0.0,
+        )
+
+    assert calls == 3
+    assert rgba.shape == (4, 2, 2)
+
+
+async def test_fetch_naip_rgba_does_not_retry_client_errors() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            await fetch_naip_rgba(
+                (0.0, 0.0, 1.0, 1.0),
+                width=2,
+                height=2,
+                client=client,
+                retry_backoff_s=0.0,
+            )
+
+    assert calls == 1
+
+
+async def test_fetch_naip_rgba_raises_on_http_error() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
         return httpx.Response(503)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         with pytest.raises(httpx.HTTPStatusError):
-            await fetch_naip_rgba((0.0, 0.0, 1.0, 1.0), width=2, height=2, client=client)
+            await fetch_naip_rgba(
+                (0.0, 0.0, 1.0, 1.0),
+                width=2,
+                height=2,
+                client=client,
+                max_attempts=3,
+                retry_backoff_s=0.0,
+            )
+
+    assert calls == 3
 
 
 # ----------------------------------------------------------------- vectors
