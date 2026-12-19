@@ -1690,7 +1690,7 @@ def _render_and_critic(
     critic_backend: str,
     critic_model: str | None,
     critic_adapter: Path | None,
-) -> tuple[list[_Candidate], int, int]:
+) -> tuple[list[_Candidate], int, int, int]:
     plates_dir = out_dir / "plates"
     critic: LocalVLMCritic | None = None
     if critic_backend != "none":
@@ -1698,6 +1698,7 @@ def _render_and_critic(
     updated: list[_Candidate] = []
     plates_written = 0
     critic_verdicts = 0
+    critic_failures = 0
     for index, candidate in enumerate(candidates):
         sealed = candidate
         if index < max_critic_plates:
@@ -1708,11 +1709,21 @@ def _render_and_critic(
                     f"candidate={candidate.candidate_id} site={candidate.tile.site_id} "
                     f"class={candidate.box.class_name} score={candidate.box.score:.3f}"
                 )
-                verdict = critic.judge_plate(plate_path, context=context)
-                critic_verdicts += 1
-                sealed = replace(candidate, critic_verdict=verdict.model_dump(mode="json"))
+                try:
+                    verdict = critic.judge_plate(plate_path, context=context)
+                except (ValueError, RuntimeError, OSError) as exc:
+                    logger.warning(
+                        "critic failed for candidate %s plate %s: %s",
+                        candidate.candidate_id,
+                        plate_path,
+                        exc,
+                    )
+                    critic_failures += 1
+                else:
+                    critic_verdicts += 1
+                    sealed = replace(candidate, critic_verdict=verdict.model_dump(mode="json"))
         updated.append(sealed)
-    return updated, plates_written, critic_verdicts
+    return updated, plates_written, critic_verdicts, critic_failures
 
 
 def _evidence_record(candidate: _Candidate) -> EvidenceRecord:
@@ -1843,7 +1854,7 @@ def run_site_evaluation(
         score_threshold=score_threshold,
     )
     out_dir.mkdir(parents=True, exist_ok=True)
-    survivors, plates_written, critic_verdicts = _render_and_critic(
+    survivors, plates_written, critic_verdicts, critic_failures = _render_and_critic(
         survivors,
         out_dir,
         max_critic_plates=max_critic_plates,
@@ -1865,6 +1876,7 @@ def run_site_evaluation(
         "critic_backend": critic_backend,
         "n_plates": plates_written,
         "n_critic_verdicts": critic_verdicts,
+        "n_critic_failures": critic_failures,
         "evidence_records": len(sealed_records),
         "evidence_ledger_records": len(ledger.read_all(verify=True)),
         "public_catalog_records": int(cast("int", catalog_payload.get("record_count", 0))),
