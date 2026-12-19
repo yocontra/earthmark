@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 from typing import Any, cast
 
+import anyio
 import geopandas
 import numpy as np
 import pytest
@@ -18,13 +19,22 @@ from earthmark.cli import app
 from earthmark.evidence import EvidenceLedger
 from earthmark.jsonio import read_json, write_json
 from earthmark.models import DinoCVModel, DualStreamProposer, ProposerBox
-from earthmark.pipeline import cluster_label_polygons, split_leakage_polygons
+from earthmark.pipeline import SitePlan, cluster_label_polygons, split_leakage_polygons
 from earthmark.pipeline import infer as infer_module
+from earthmark.pipeline import ingest as ingest_module
 from earthmark.pipeline.infer import load_ssl_encoder_weights
+from earthmark.pipeline.ingest import (
+    build_ept_dfm_pipeline,
+    find_matching_ept_urls,
+    load_ept_index,
+)
+from earthmark.sources import US3DEP
 from earthmark.terrain import derive_fixed_metric_stack
 
 RESOLUTION_M = 0.5
 VETO_LAYERS = ("roads", "buildings", "water", "powerlines", "mines")
+EPT_BOUNDS_32612 = (500000.0, 3600000.0, 500128.0, 3600128.0)
+EPT_BBOX_WGS84 = (-111.0, 32.0, -110.9, 32.1)
 
 
 def _read_json_object(path: Path) -> dict[str, Any]:
@@ -559,3 +569,341 @@ def test_cli_run_eval_offline_end_to_end(
     assert int(cast("int", summary["evidence_records"])) == 3
     assert int(cast("int", summary["public_catalog_records"])) == 2
     assert int(cast("int", summary["public_catalog_withheld"])) == 1
+
+
+def _polygon_geometry(
+    min_lon: float,
+    min_lat: float,
+    max_lon: float,
+    max_lat: float,
+) -> dict[str, object]:
+    return {
+        "type": "Polygon",
+        "coordinates": [
+            [
+                [min_lon, min_lat],
+                [max_lon, min_lat],
+                [max_lon, max_lat],
+                [min_lon, max_lat],
+                [min_lon, min_lat],
+            ]
+        ],
+    }
+
+
+def _write_ept_index(tmp_path: Path, *, name: str = "AZ_Site") -> Any:
+    cache_path = tmp_path / "_ept_resources.geojson"
+    write_json(
+        cache_path,
+        {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"name": name},
+                    "geometry": _polygon_geometry(-111.5, 31.5, -110.5, 32.5),
+                }
+            ],
+        },
+    )
+    return load_ept_index(cache_path)
+
+
+def _make_site(site_id: str, *, role: str = "train") -> SitePlan:
+    return SitePlan(
+        site_id=site_id,
+        role=role,
+        lat=32.1,
+        lon=-110.95,
+        center_32612=(500064.0, 3600064.0),
+        is_positive=role != "negative_control",
+        sensitivity="public",
+        named_aoi=False,
+    )
+
+
+def _marker_rasters(source_mode: str) -> Any:
+    return ingest_module._TileRasters(
+        dem=np.full((4, 4), 1000.0, dtype=np.float64),
+        support=np.full((4, 4), 9.0, dtype=np.float32),
+        source_mode=cast("Any", source_mode),
+    )
+
+
+def test_find_matching_ept_urls_handles_url_and_name_properties(tmp_path: Path) -> None:
+    cache_path = tmp_path / "_ept_resources.geojson"
+    write_json(
+        cache_path,
+        {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"url": "s3://usgs-lidar-public/AZ_Alpha/ept.json"},
+                    "geometry": _polygon_geometry(-112.4, 32.6, -111.6, 33.4),
+                },
+                {
+                    "type": "Feature",
+                    "properties": {"name": "AZ_Beta"},
+                    "geometry": _polygon_geometry(-112.2, 32.9, -111.8, 33.2),
+                },
+                {
+                    "type": "Feature",
+                    "properties": {"name": "NM_Far"},
+                    "geometry": _polygon_geometry(-106.0, 35.0, -105.0, 36.0),
+                },
+            ],
+        },
+    )
+    index = load_ept_index(cache_path)
+    matches = find_matching_ept_urls(index, (-112.3, 33.0, -111.7, 33.6))
+    assert len(matches) == 2
+    assert set(matches) == {
+        "https://s3-us-west-2.amazonaws.com/usgs-lidar-public/AZ_Alpha/ept.json",
+        "https://s3-us-west-2.amazonaws.com/usgs-lidar-public/AZ_Beta/ept.json",
+    }
+    assert matches[0].endswith("/AZ_Alpha/ept.json")
+    assert find_matching_ept_urls(index, (-100.0, 40.0, -99.0, 41.0)) == []
+
+
+def test_load_ept_index_returns_empty_for_corrupt_cache(tmp_path: Path) -> None:
+    cache_path = tmp_path / "_ept_resources.geojson"
+    cache_path.write_text("not-json", encoding="utf-8")
+    index = load_ept_index(cache_path)
+    assert index.urls == ()
+    assert find_matching_ept_urls(index, EPT_BBOX_WGS84) == []
+
+
+def test_build_ept_dfm_pipeline_emits_expected_stages(tmp_path: Path) -> None:
+    out_tif = tmp_path / "ept_dfm.tif"
+    pipeline = build_ept_dfm_pipeline(
+        "https://example.test/ept.json",
+        EPT_BOUNDS_32612,
+        metric_crs="EPSG:32612",
+        resolution_m=RESOLUTION_M,
+        out_tif=out_tif,
+    )
+    stages = cast("list[dict[str, object]]", pipeline["pipeline"])
+    assert [stage["type"] for stage in stages] == [
+        "readers.ept",
+        "filters.reprojection",
+        "filters.range",
+        "writers.gdal",
+    ]
+    reader = stages[0]
+    assert reader["filename"] == "https://example.test/ept.json"
+    transformer = Transformer.from_crs("EPSG:32612", "EPSG:3857", always_xy=True)
+    xs, ys = transformer.transform(
+        [EPT_BOUNDS_32612[0] - 32.0, EPT_BOUNDS_32612[2] + 32.0] * 2,
+        [
+            EPT_BOUNDS_32612[1] - 32.0,
+            EPT_BOUNDS_32612[1] - 32.0,
+            EPT_BOUNDS_32612[3] + 32.0,
+            EPT_BOUNDS_32612[3] + 32.0,
+        ],
+    )
+    xmin = min(float(value) for value in xs)
+    xmax = max(float(value) for value in xs)
+    ymin = min(float(value) for value in ys)
+    ymax = max(float(value) for value in ys)
+    assert reader["bounds"] == f"([{xmin},{xmax}],[{ymin},{ymax}])"
+    assert stages[1]["out_srs"] == "EPSG:32612"
+    assert stages[2]["limits"] == "Classification[2:2]"
+    writer = stages[3]
+    assert writer["filename"] == str(out_tif)
+    assert writer["resolution"] == RESOLUTION_M
+    assert writer["output_type"] == "idw,count"
+    assert writer["gdaldriver"] == "GTiff"
+
+
+async def test_fetch_site_rasters_prefers_ept_dfm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    site = _make_site("site_ept", role="test")
+    calls: list[str] = []
+
+    async def fake_fetch_ept(ept_urls: list[str], **kwargs: object) -> Any:
+        del kwargs
+        await anyio.lowlevel.checkpoint()
+        calls.append(f"ept:{len(ept_urls)}")
+        return _marker_rasters("ql1_ept_dfm")
+
+    async def unexpected(*args: object, **kwargs: object) -> Any:
+        del args, kwargs
+        await anyio.lowlevel.checkpoint()
+        msg = "unexpected fetcher call"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(ingest_module, "_fetch_ept_dfm", fake_fetch_ept)
+    monkeypatch.setattr(ingest_module, "_fetch_ql1_dfm", unexpected)
+    monkeypatch.setattr(ingest_module, "_fetch_dem_cog", unexpected)
+    rasters = await ingest_module._fetch_site_rasters(
+        US3DEP(),
+        site=site,
+        bounds=EPT_BOUNDS_32612,
+        bbox_wgs84=EPT_BBOX_WGS84,
+        metric_crs="EPSG:32612",
+        tile_size=256,
+        resolution_m=RESOLUTION_M,
+        use_ql1=True,
+        work_dir=tmp_path / "work",
+        ept_index=_write_ept_index(tmp_path),
+    )
+    assert rasters.source_mode == "ql1_ept_dfm"
+    assert calls == ["ept:1"]
+
+
+@pytest.mark.parametrize("ept_state", ["error", "miss"])
+async def test_fetch_site_rasters_skips_slow_laz_by_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ept_state: str,
+) -> None:
+    site = _make_site("site_fallback", role="train")
+    ept_index = _write_ept_index(tmp_path) if ept_state == "error" else None
+    calls: list[str] = []
+
+    async def maybe_fetch_ept(ept_urls: list[str], **kwargs: object) -> Any:
+        del kwargs
+        await anyio.lowlevel.checkpoint()
+        calls.append(f"ept:{len(ept_urls)}")
+        msg = "EPT PDAL failed"
+        raise RuntimeError(msg)
+
+    async def maybe_fetch_laz(*args: object, **kwargs: object) -> Any:
+        del args, kwargs
+        await anyio.lowlevel.checkpoint()
+        calls.append("laz")
+        return _marker_rasters("ql1_laz_dfm")
+
+    async def fake_fetch_cog(*args: object, **kwargs: object) -> Any:
+        del args, kwargs
+        await anyio.lowlevel.checkpoint()
+        calls.append("cog")
+        return _marker_rasters("dem_1m_cog")
+
+    monkeypatch.setattr(ingest_module, "_fetch_ept_dfm", maybe_fetch_ept)
+    monkeypatch.setattr(ingest_module, "_fetch_ql1_dfm", maybe_fetch_laz)
+    monkeypatch.setattr(ingest_module, "_fetch_dem_cog", fake_fetch_cog)
+    rasters = await ingest_module._fetch_site_rasters(
+        US3DEP(),
+        site=site,
+        bounds=EPT_BOUNDS_32612,
+        bbox_wgs84=EPT_BBOX_WGS84,
+        metric_crs="EPSG:32612",
+        tile_size=256,
+        resolution_m=RESOLUTION_M,
+        use_ql1=True,
+        work_dir=tmp_path / "work",
+        ept_index=ept_index,
+    )
+    assert rasters.source_mode == "dem_1m_cog"
+    assert "laz" not in calls
+    assert calls[-1] == "cog"
+    if ept_state == "miss":
+        assert not any(call.startswith("ept:") for call in calls)
+    else:
+        assert calls[0] == "ept:1"
+
+
+async def test_fetch_site_rasters_uses_slow_laz_when_allowed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    site = _make_site("site_slow_laz", role="train")
+    calls: list[str] = []
+
+    async def fail_ept(ept_urls: list[str], **kwargs: object) -> Any:
+        del kwargs
+        await anyio.lowlevel.checkpoint()
+        calls.append(f"ept:{len(ept_urls)}")
+        msg = "EPT failed"
+        raise RuntimeError(msg)
+
+    async def fake_laz(*args: object, **kwargs: object) -> Any:
+        del args, kwargs
+        await anyio.lowlevel.checkpoint()
+        calls.append("laz")
+        return _marker_rasters("ql1_laz_dfm")
+
+    async def fail_cog(*args: object, **kwargs: object) -> Any:
+        del args, kwargs
+        await anyio.lowlevel.checkpoint()
+        msg = "DEM COG should not be reached"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(ingest_module, "_fetch_ept_dfm", fail_ept)
+    monkeypatch.setattr(ingest_module, "_fetch_ql1_dfm", fake_laz)
+    monkeypatch.setattr(ingest_module, "_fetch_dem_cog", fail_cog)
+    rasters = await ingest_module._fetch_site_rasters(
+        US3DEP(),
+        site=site,
+        bounds=EPT_BOUNDS_32612,
+        bbox_wgs84=EPT_BBOX_WGS84,
+        metric_crs="EPSG:32612",
+        tile_size=256,
+        resolution_m=RESOLUTION_M,
+        use_ql1=True,
+        work_dir=tmp_path / "work",
+        ept_index=_write_ept_index(tmp_path),
+        allow_slow_laz=True,
+    )
+    assert rasters.source_mode == "ql1_laz_dfm"
+    assert calls == ["ept:1", "laz"]
+
+
+async def test_skip_ql1_disables_test_aoi_ql1_fetching(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    site = _make_site("aoi_test_skip", role="test")
+    train_site = _make_site("aoi_train_skip", role="train")
+    ql1_ids = ingest_module._assign_ql1_ids(
+        test_plans=[site],
+        train_plans=[train_site],
+        val_plans=[],
+        neg_plans=[],
+        max_ql1_sites=80,
+        skip_ql1=True,
+    )
+    assert ql1_ids == set()
+    enabled_ids = ingest_module._assign_ql1_ids(
+        test_plans=[site],
+        train_plans=[train_site],
+        val_plans=[],
+        neg_plans=[],
+        max_ql1_sites=80,
+    )
+    assert enabled_ids == {"aoi_test_skip", "aoi_train_skip"}
+    calls: list[str] = []
+
+    async def unexpected(*args: object, **kwargs: object) -> Any:
+        del args, kwargs
+        await anyio.lowlevel.checkpoint()
+        msg = "QL1 fetchers should not run when skip_ql1 is enabled"
+        raise AssertionError(msg)
+
+    async def fake_cog(*args: object, **kwargs: object) -> Any:
+        del args, kwargs
+        await anyio.lowlevel.checkpoint()
+        calls.append("cog")
+        return _marker_rasters("dem_1m_cog")
+
+    monkeypatch.setattr(ingest_module, "_fetch_ept_dfm", unexpected)
+    monkeypatch.setattr(ingest_module, "_fetch_ql1_dfm", unexpected)
+    monkeypatch.setattr(ingest_module, "_fetch_dem_cog", fake_cog)
+    rasters = await ingest_module._fetch_site_rasters(
+        US3DEP(),
+        site=site,
+        bounds=EPT_BOUNDS_32612,
+        bbox_wgs84=EPT_BBOX_WGS84,
+        metric_crs="EPSG:32612",
+        tile_size=256,
+        resolution_m=RESOLUTION_M,
+        use_ql1=site.site_id in ql1_ids,
+        work_dir=tmp_path / "work",
+        ept_index=_write_ept_index(tmp_path),
+    )
+    assert rasters.source_mode == "dem_1m_cog"
+    assert calls == ["cog"]

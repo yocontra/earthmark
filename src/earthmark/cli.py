@@ -1788,7 +1788,7 @@ def ingest_sw_command(
     max_ql1_sites: Annotated[
         int,
         typer.Option("--max-ql1-sites", help="Maximum non-test sites attempting QL1 LiDAR."),
-    ] = 4,
+    ] = 80,
     tile_size: Annotated[int, typer.Option("--tile-size", help="Tile side in pixels.")] = 256,
     resolution_m: Annotated[
         float,
@@ -1798,6 +1798,17 @@ def ingest_sw_command(
     skip_overpass: Annotated[
         bool,
         typer.Option("--skip-overpass", help="Skip OSM Overpass vector fetching."),
+    ] = False,
+    skip_ql1: Annotated[
+        bool,
+        typer.Option("--skip-ql1", help="Skip all QL1 LiDAR and use 1 m DEM COGs."),
+    ] = False,
+    allow_slow_laz: Annotated[
+        bool,
+        typer.Option(
+            "--allow-slow-laz",
+            help="Allow slow .laz downloads when EPT streaming is unavailable.",
+        ),
     ] = False,
 ) -> None:
     """Ingest US Southwest tiles, labels, NAIP, LiDAR/DEM, and OSM veto vectors."""
@@ -1818,6 +1829,8 @@ def ingest_sw_command(
             resolution_m=resolution_m,
             seed=seed,
             skip_overpass=skip_overpass,
+            skip_ql1=skip_ql1,
+            allow_slow_laz=allow_slow_laz,
         )
     )
     split_counts = summary.get("split_counts")
