@@ -9,7 +9,6 @@ from earthmark.models.dino_cv import (
 )
 from earthmark.models.proposer import (
     CLASS_NAMES,
-    DINOV3_SAT493M_BACKBONE,
     DualStreamProposer,
     ProposerBox,
     ProposerOutput,
@@ -26,7 +25,6 @@ from earthmark.models.train import (
 
 __all__ = [
     "CLASS_NAMES",
-    "DINOV3_SAT493M_BACKBONE",
     "DinoCVModel",
     "DinoCVTrainer",
     "DualStreamProposer",

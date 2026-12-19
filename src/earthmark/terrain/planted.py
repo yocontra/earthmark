@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, assert_never
 
 import numpy as np
 
@@ -107,30 +107,6 @@ class PlantedTile:
     support_pts_m2: Float32Array
     features: tuple[PlantedFeature, ...]
     seed: int
-
-    def summary_dict(self) -> dict[str, Any]:
-        """Return a JSON-serialisable description of the tile and its labels."""
-        return {
-            "tile_id": self.tile_id,
-            "resolution_m": float(self.resolution_m),
-            "density_stratum": self.density_stratum,
-            "seed": int(self.seed),
-            "shape": [int(self.dem_true.shape[0]), int(self.dem_true.shape[1])],
-            "features": [
-                {
-                    "kind": feature.kind.value,
-                    "center_yx": [
-                        float(feature.center_yx[0]),
-                        float(feature.center_yx[1]),
-                    ],
-                    "half_extent_m": float(feature.half_extent_m),
-                    "relief_m": float(feature.relief_m),
-                    "azimuth_deg": float(feature.azimuth_deg),
-                    "is_positive": bool(feature.is_positive),
-                }
-                for feature in self.features
-            ],
-        }
 
 
 def _density_bounds(density_stratum: str) -> tuple[float, float]:
@@ -321,8 +297,7 @@ def _feature_delta(
         blob = np.clip(1.0 - (r_eff / radius) ** 2, 0.0, 1.0) ** 2
         delta = relief * roughness * blob
         return np.asarray(delta, dtype=np.float64)
-    msg = f"unhandled feature kind: {kind}"
-    raise ValueError(msg)
+    assert_never(kind)
 
 
 def _apply_feature(

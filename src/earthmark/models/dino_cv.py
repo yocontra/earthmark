@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Protocol, cast, override
+from typing import TYPE_CHECKING, Protocol, cast, override
 
 import timm
 import torch
@@ -14,14 +13,15 @@ from torch.nn import functional
 
 from earthmark.models.device import resolve_device
 
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
 BAND_LRM_2M = 0
-BAND_LRM_6M = 1
 BAND_LRM_15M = 2
 BAND_POS_OPENNESS = 3
 BAND_NEG_OPENNESS = 4
 BAND_SVF = 5
 BAND_SLOPE_DEG = 6
-BAND_SUPPORT_LOG = 7
 
 TERRAIN_CHANNELS = 8
 NOISE_STD = 0.02
@@ -34,49 +34,37 @@ class _FeatureInfoLike(Protocol):
     def channels(self) -> list[int]: ...
 
 
+def _make_features_backbone(name: str, *, pretrained: bool, is_vit: bool) -> nn.Module:
+    if is_vit:
+        return timm.create_model(
+            name,
+            pretrained=pretrained,
+            features_only=True,
+            in_chans=3,
+            dynamic_img_size=True,
+        )
+    return timm.create_model(
+        name,
+        pretrained=pretrained,
+        features_only=True,
+        in_chans=3,
+    )
+
+
 def _create_features_backbone(backbone_name: str, *, pretrained: bool) -> nn.Module:
     is_vit = "vit" in backbone_name.lower() or "dinov3" in backbone_name.lower()
     try:
-        if is_vit:
-            model = timm.create_model(
-                backbone_name,
-                pretrained=pretrained,
-                features_only=True,
-                in_chans=3,
-                dynamic_img_size=True,
-            )
-        else:
-            model = timm.create_model(
-                backbone_name,
-                pretrained=pretrained,
-                features_only=True,
-                in_chans=3,
-            )
+        return _make_features_backbone(backbone_name, pretrained=pretrained, is_vit=is_vit)
     except (RuntimeError, ValueError, KeyError, OSError, ImportError) as exc:
         if "." not in backbone_name:
             msg = f"unsupported timm backbone {backbone_name!r}: {exc}"
             raise ValueError(msg) from exc
         fallback = backbone_name.split(".", 1)[0]
         try:
-            if is_vit:
-                model = timm.create_model(
-                    fallback,
-                    pretrained=pretrained,
-                    features_only=True,
-                    in_chans=3,
-                    dynamic_img_size=True,
-                )
-            else:
-                model = timm.create_model(
-                    fallback,
-                    pretrained=pretrained,
-                    features_only=True,
-                    in_chans=3,
-                )
+            return _make_features_backbone(fallback, pretrained=pretrained, is_vit=is_vit)
         except (RuntimeError, ValueError, KeyError, OSError, ImportError) as fallback_exc:
             msg = f"unsupported timm backbone {backbone_name!r}: {fallback_exc}"
-            raise ValueError(msg) from exc
-    return model
+            raise ValueError(msg) from fallback_exc
 
 
 def _adapt_first_conv(module: nn.Module, in_channels: int) -> str | None:
@@ -265,7 +253,7 @@ class DinoCVModel(nn.Module):
         self.student_temp = student_temp
         self.center_momentum = center_momentum
         self.student = TerrainEncoder(backbone_name, in_channels=in_channels, pretrained=pretrained)
-        self.teacher = TerrainEncoder(backbone_name, in_channels=in_channels, pretrained=pretrained)
+        self.teacher = TerrainEncoder(backbone_name, in_channels=in_channels, pretrained=False)
         self.teacher.load_state_dict(self.student.state_dict())
         feature_dim = self.student.out_channels[-1]
         self.student_head = nn.Sequential(
@@ -362,16 +350,6 @@ class DinoCVModel(nn.Module):
 def _extract_terrain_stack(batch: object) -> Tensor:
     if isinstance(batch, Tensor):
         return batch
-    if isinstance(batch, Mapping):
-        value = cast("Mapping[str, object]", batch).get("terrain")
-        if isinstance(value, Tensor):
-            return value
-        msg = "mapping batch must contain a Tensor under 'terrain'"
-        raise TypeError(msg)
-    if isinstance(batch, (tuple, list)) and batch:
-        first = batch[0]
-        if isinstance(first, Tensor):
-            return first
     msg = f"unsupported loader batch type: {type(batch).__name__}"
     raise TypeError(msg)
 
@@ -430,21 +408,14 @@ class DinoCVTrainer:
         if epoch >= self.total_epochs:
             return self.base_lr * self.min_lr_ratio
         decay_epochs = self.total_epochs - self.warmup_epochs
-        if decay_epochs <= 0:
-            return self.base_lr
         progress = (epoch - self.warmup_epochs) / decay_epochs
         cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
         floor = self.base_lr * self.min_lr_ratio
         return floor + (self.base_lr - floor) * cosine
 
-    def train_epoch(
-        self,
-        loader: Iterable[object],
-        *,
-        optimizer: torch.optim.Optimizer | None = None,
-    ) -> float:
+    def train_epoch(self, loader: Iterable[object]) -> float:
         """Run one distillation epoch and return the mean batch loss."""
-        opt = self.optimizer if optimizer is None else optimizer
+        opt = self.optimizer
         if self.total_epochs is not None:
             epoch_lr = self.lr_at_epoch(self.epoch)
             for group in opt.param_groups:

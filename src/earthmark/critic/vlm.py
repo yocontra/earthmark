@@ -1,4 +1,4 @@
-"""Local VLM critic (mlx-vlm / Ollama) and Unsloth-MLX SFT dataset export."""
+"""Local VLM critic (mlx-vlm / Ollama) and MLX-VLM SFT dataset export."""
 
 from __future__ import annotations
 
@@ -51,8 +51,7 @@ Return STRICT JSON only, with no markdown fences and no prose, matching exactly 
   "winning_hypothesis": "archaeological_earthwork",
   "calibrated_arch_prob": 0.0,
   "evidence_observations": ["<specific observation from the six panels>"],
-  "falsifying_check": "<specific check that would overturn the verdict>",
-  "backend": "unknown"
+  "falsifying_check": "<specific check that would overturn the verdict>"
 }
 
 Rules:
@@ -108,7 +107,7 @@ class LocalVLMCritic:
         cache_path = self._cache_path(digest, backend, active_model, context)
         if cache_path is not None and cache_path.is_file():
             return CriticVerdict.model_validate_json(cache_path.read_text(encoding="utf-8"))
-        raw_text = self._generate(path, context=context)
+        raw_text = self._generate(path, context=context, backend=backend)
         verdict = parse_critic_verdict(raw_text, backend=backend)
         if cache_path is not None:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -153,9 +152,15 @@ class LocalVLMCritic:
             return "ollama"
         return "mlx"
 
-    def _generate(self, plate_path: Path, *, context: str = "") -> str:
+    def _generate(
+        self,
+        plate_path: Path,
+        *,
+        context: str = "",
+        backend: Literal["mlx", "ollama"],
+    ) -> str:
         prompt = _build_critic_prompt(context=context)
-        if self._resolve_backend() == "ollama":
+        if backend == "ollama":
             return self._generate_ollama(plate_path, prompt)
         return self._generate_mlx(plate_path, prompt)
 
@@ -200,8 +205,7 @@ class LocalVLMCritic:
             )
             if isinstance(output, str):
                 return output
-            text_attribute = "text"
-            text = getattr(output, text_attribute, None)
+            text = getattr(output, "text", None)
             if isinstance(text, str):
                 return text
             return str(output)
@@ -347,10 +351,7 @@ def _lookup_field(record: object, names: tuple[str, ...]) -> object | None:
 
 
 def _extract_image_paths(record: object) -> tuple[str, ...]:
-    value = _lookup_field(
-        record,
-        ("images", "plate_paths", "plate_path", "image_paths", "image_path", "image"),
-    )
+    value = _lookup_field(record, ("images", "plate_paths", "plate_path"))
     if value is None:
         msg = "adjudicated record must provide images, plate_paths, or plate_path"
         raise ValueError(msg)
@@ -418,16 +419,16 @@ def _build_sft_entry(record: object) -> dict[str, object]:
     }
 
 
-def export_unsloth_mlx_sft_dataset(
+def export_mlx_vlm_sft_dataset(
     adjudicated_records: Iterable[object],
     out_jsonl: Path | str,
 ) -> int:
-    """Export adjudicated critic records as mlx-tune / mlx-vlm LoRA JSONL.
+    """Export adjudicated critic records as mlx-vlm LoRA JSONL.
 
     Each output line has the multimodal structure
-    ``{"images": [path, ...], "messages": [system, user, assistant]}`` accepted
-    by ``mlx-tune`` (Unsloth-compatible Mac LoRA trainer) and ``mlx-vlm.lora``.
-    Returns the number of records written.
+    ``{"images": [path, ...], "messages": [system, user, assistant]}`` for
+    ``critic/lora.py`` and ``mlx_vlm.train``. Returns the number of records
+    written.
     """
     destination = Path(out_jsonl)
     destination.parent.mkdir(parents=True, exist_ok=True)

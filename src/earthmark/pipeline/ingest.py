@@ -22,13 +22,14 @@ from rasterio.transform import Affine
 from rasterio.transform import from_bounds as transform_from_bounds
 from rasterio.warp import reproject, transform_bounds
 from rasterio.windows import from_bounds as window_from_bounds
-from scipy import ndimage
 from shapely import STRtree
 from shapely.errors import GEOSException
 from shapely.geometry import Point, Polygon, box, mapping, shape
 from shapely.ops import unary_union
 
+from earthmark.arrays import fill_nonfinite_nearest
 from earthmark.config import ROOT, AoiRole, AoiSpec, RegionConfig, load_region_config
+from earthmark.constants import USER_AGENT
 from earthmark.jsonio import read_json, write_json
 from earthmark.models.proposer import CLASS_NAMES
 from earthmark.models.train import SiteTileSample, assert_site_disjoint
@@ -66,7 +67,6 @@ DEFAULT_TILE_SIZE: Final = 256
 DEFAULT_RESOLUTION_M: Final = 0.5
 FALLBACK_DISK_RADIUS_M: Final = 15.0
 BACKGROUND_OFFSET_M: Final = 800.0
-QL1_CACHE_CAP_BYTES: Final = 1 << 30
 OVERPASS_URLS: Final = (
     "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
@@ -80,7 +80,6 @@ EPT_S3_BASE_URL: Final = "https://s3-us-west-2.amazonaws.com"
 EPT_RESOURCES_TIMEOUT_S: Final = 30.0
 EPT_PDAL_TIMEOUT_S: Final = 60.0
 EPT_MIN_VALID_FRACTION: Final = 0.5
-USE_USER_AGENT: Final = "earthmark/0.2 (research)"
 OVERPASS_TIMEOUT_S: Final = 30.0
 NAIP_TIMEOUT_S: Final = 30.0
 VETO_LAYER_NAMES: Final = ("roads", "buildings", "water", "powerlines", "mines")
@@ -371,16 +370,7 @@ def cluster_label_polygons(
         merge_radius_m=merge_radius_m,
         to_wgs84=to_wgs84,
     )
-    filtered: list[SiteCluster] = []
-    for cluster in clusters:
-        if is_within_leakage_radius(
-            cluster.geometry,
-            exclusion_geometries,
-            radius_m=exclusion_radius_m,
-        ):
-            continue
-        filtered.append(cluster)
-    return filtered, len(excluded_polygons)
+    return clusters, len(excluded_polygons)
 
 
 def _label_polygons(labels: geopandas.GeoDataFrame, *, metric_crs: str) -> list[_LabelPolygon]:
@@ -607,24 +597,11 @@ def _fill_residual_nans(
     *,
     max_missing_fraction: float = 0.5,
 ) -> NDArray[np.float64]:
-    finite = np.isfinite(array)
-    if bool(finite.all()):
-        return np.asarray(array, dtype=np.float64)
-    if not bool(finite.any()):
-        msg = "raster window has no finite cells"
-        raise ValueError(msg)
-    missing_fraction = float((~finite).mean())
-    if missing_fraction > max_missing_fraction:
-        msg = f"raster window is {missing_fraction:.1%} missing; refusing to fill"
-        raise ValueError(msg)
-    indices: Any = ndimage.distance_transform_edt(
-        ~finite,
-        return_distances=False,
-        return_indices=True,
+    return fill_nonfinite_nearest(
+        array,
+        max_missing_fraction=max_missing_fraction,
+        context="raster window",
     )
-    rows = np.asarray(indices[0], dtype=np.intp)
-    cols = np.asarray(indices[1], dtype=np.intp)
-    return np.asarray(array[rows, cols], dtype=np.float64)
 
 
 def _reproject_raster_to_grid(
@@ -829,7 +806,7 @@ def load_ept_index(cache_path: Path) -> _EptIndex:
             with httpx.Client(
                 timeout=EPT_RESOURCES_TIMEOUT_S,
                 follow_redirects=True,
-                headers={"User-Agent": USE_USER_AGENT},
+                headers={"User-Agent": USER_AGENT},
             ) as client:
                 response = client.get(EPT_RESOURCES_URL)
                 response.raise_for_status()
@@ -1023,6 +1000,7 @@ async def _fetch_ql1_dfm(
     tile_size: int,
     resolution_m: float,
     work_dir: Path,
+    cache_cap_bytes: int = 1 << 30,
 ) -> _TileRasters:
     tiles = await us3dep.query_lidar(bbox_wgs84, quality_level="QL1")
     if not tiles:
@@ -1093,7 +1071,7 @@ async def _fetch_ql1_dfm(
                 _unlink_files,
                 (laz_path, dfm_path, support_path, dtm_path),
             )
-            _ = enforce_cache_budget(work_dir, QL1_CACHE_CAP_BYTES)
+            _ = enforce_cache_budget(work_dir, cache_cap_bytes)
     if not bool(np.isfinite(dem_accumulator).any()):
         msg = "QL1 PDAL pipeline produced no finite DEM cells"
         raise RuntimeError(msg)
@@ -1264,7 +1242,7 @@ async def _try_overpass_mirrors(
     site_id: str,
     timeout_s: float,
 ) -> bool:
-    headers = {"User-Agent": USE_USER_AGENT}
+    headers = {"User-Agent": USER_AGENT}
     for url in OVERPASS_URLS:
         try:
             response = await client.post(
@@ -1334,7 +1312,7 @@ async def _fetch_overpass_layers(
         async with httpx.AsyncClient(
             timeout=timeout_s,
             follow_redirects=True,
-            headers={"User-Agent": USE_USER_AGENT},
+            headers={"User-Agent": USER_AGENT},
         ) as owned:
             hit = await _try_overpass_mirrors(
                 owned,
@@ -1484,7 +1462,7 @@ async def _refresh_overpass_vectors_async(
     async with httpx.AsyncClient(
         timeout=timeout_s,
         follow_redirects=True,
-        headers={"User-Agent": USE_USER_AGENT},
+        headers={"User-Agent": USER_AGENT},
     ) as client:
         for site_id, entry, vectors_dir in sites:
             if skip_if_nonempty and _vector_layers_nonempty(vectors_dir):
@@ -1737,6 +1715,7 @@ async def _fetch_site_rasters(
     resolution_m: float,
     use_ql1: bool,
     work_dir: Path,
+    cache_cap_bytes: int = 1 << 30,
     ept_index: _EptIndex | None = None,
     allow_slow_laz: bool = False,
 ) -> _TileRasters:
@@ -1774,6 +1753,7 @@ async def _fetch_site_rasters(
                     tile_size=tile_size,
                     resolution_m=resolution_m,
                     work_dir=work_dir,
+                    cache_cap_bytes=cache_cap_bytes,
                 )
             except (
                 SourceError,
@@ -1815,6 +1795,7 @@ async def _process_site(
     to_wgs84: Transformer,
     skip_overpass: bool,
     skip_naip: bool,
+    cache_cap_bytes: int,
     ept_index: _EptIndex | None = None,
     allow_slow_laz: bool = False,
 ) -> _ProcessedSite:
@@ -1828,6 +1809,7 @@ async def _process_site(
         resolution_m=resolution_m,
         use_ql1=use_ql1,
         work_dir=work_dir,
+        cache_cap_bytes=cache_cap_bytes,
         ept_index=ept_index,
         allow_slow_laz=allow_slow_laz,
     )
@@ -1948,6 +1930,7 @@ class _IngestPreparation:
     ql1_site_ids: set[str]
     excluded_polygon_count: int
     cluster_count: int
+    cache_cap_bytes: int
 
 
 @dataclass(slots=True)
@@ -2098,6 +2081,7 @@ def _prepare_ingest(
         ql1_site_ids=ql1_site_ids,
         excluded_polygon_count=excluded_polygon_count,
         cluster_count=excluded_cluster_count,
+        cache_cap_bytes=int(region.max_cache_gb * 1024**3),
     )
 
 
@@ -2173,6 +2157,7 @@ async def _ingest_site_safe(
             to_wgs84=prep.to_wgs84,
             skip_overpass=skip_overpass,
             skip_naip=skip_naip,
+            cache_cap_bytes=prep.cache_cap_bytes,
             ept_index=ept_index,
             allow_slow_laz=allow_slow_laz,
         )
@@ -2250,7 +2235,6 @@ def _write_ingest_outputs(
     out_dir: Path,
     tile_size: int,
     resolution_m: float,
-    seed: int,
 ) -> dict[str, object]:
     assert_site_disjoint(
         state.train_samples,
@@ -2272,7 +2256,6 @@ def _write_ingest_outputs(
         "labels_path": str(prep.resolved_labels),
         "tile_size": tile_size,
         "resolution_m": resolution_m,
-        "seed": seed,
         "split_counts": {
             "train": len(state.train_entries),
             "val": len(state.val_entries),
@@ -2309,7 +2292,6 @@ async def ingest_southwest(
     max_ql1_sites: int = 80,
     tile_size: int = DEFAULT_TILE_SIZE,
     resolution_m: float = DEFAULT_RESOLUTION_M,
-    seed: int = 42,
     skip_overpass: bool = False,
     skip_naip: bool = False,
     skip_ql1: bool = False,
@@ -2354,5 +2336,4 @@ async def ingest_southwest(
         out_dir=out_dir,
         tile_size=tile_size,
         resolution_m=resolution_m,
-        seed=seed,
     )

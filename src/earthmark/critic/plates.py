@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -80,11 +79,6 @@ class _PlateLayers:
     support: NDArray[np.float64] | None
     cross_section: CrossSectionLike
     bbox: tuple[float, float, float, float] | None
-
-
-def _ensure_agg_backend() -> None:
-    if "matplotlib.pyplot" not in sys.modules:
-        mpl.use("Agg")
 
 
 def _as_2d_float(value: ArrayLike, *, name: str) -> NDArray[np.float64]:
@@ -456,7 +450,6 @@ def render_six_panel_plate(
         resolution_m=resolution_m,
         candidate_bbox_yx=candidate_bbox_yx,
     )
-    _ensure_agg_backend()
     fig, canvas = _build_plate_figure(layers, title=title)
     canvas.draw()
     rgba = np.asarray(canvas.buffer_rgba(), dtype=np.uint8)

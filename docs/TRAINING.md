@@ -1,10 +1,10 @@
 # Earthmark v2 Local Training Playbook
 
-Target hardware: Apple Silicon M2 Max, 64 GB unified RAM. All stages run locally on MPS/CPU through `earthmark.models.device.resolve_device`; the optional Stage 3 VLM critic and LoRA fine-tune use `mlx-vlm` and `mlx-tune`.
+Target hardware: Apple Silicon M2 Max, 64 GB unified RAM. All stages run locally on MPS/CPU through `earthmark.models.device.resolve_device`; the optional Stage 3 VLM critic and LoRA fine-tune use `mlx-vlm`.
 
 ## Disk and cache budget
 
-- Working data root: `data_v2/`; run outputs: `runs_v2/` (both gitignored, along with `data/`, `runs/`, `*.laz`, `*.las`, `*.tif`, `*.pt`, `*.gpkg`).
+- Working data root: `data_v2/`; run outputs: `runs_v2/` (both gitignored, along with `*.laz`, `*.las`, `*.tif`, `*.pt`, `*.gpkg`).
 - Source cache cap comes from `configs/regions/us_southwest.yaml` (`max_cache_gb: 4.0`) and is enforced by `enforce_cache_budget(cache_dir, max_bytes)` in `src/earthmark/sources/us_3dep.py`. It evicts least-recently-modified files first and ignores in-flight `.part` downloads; keep `max_bytes = int(max_cache_gb * 1024**3)`.
 - Large DEM/LiDAR/checkpoint artifacts are not committed. Keep checkpoints under `runs_v2/`, not in the worktree root.
 
@@ -39,13 +39,13 @@ earthmark train --manifest runs_v2/<run>/manifest.json --out runs_v2/<run>/model
 earthmark train --synthetic --out runs_v2/<run>/model
 ```
 
-## Stage 3 — Local VLM critic fine-tuning via Unsloth/MLX
+## Stage 3 — Local VLM critic fine-tuning via mlx-vlm
 
-1. Install the optional extra: `uv sync --extra vlm` (`mlx-vlm>=0.1` and `mlx-tune>=0.1` on macOS arm64).
+1. Install the optional extra: `uv sync --extra vlm` (`mlx-vlm>=0.1` on macOS arm64).
 2. Generate 6-panel plates with `render_six_panel_plate` (`critic/plates.py`) and collect adjudicated critic records (mapping with `images`, `context`, and a `CriticVerdict` or `critic_verdict` JSON field).
-3. Export SFT JSONL with `export_unsloth_mlx_sft_dataset` (`critic/vlm.py`). Each line is `{"images": [...], "messages": [system, user, assistant]}` using `CRITIC_SYSTEM_PROMPT` and the strict 5-hypothesis JSON verdict.
-4. Fine-tune a 4-bit LoRA adapter locally against the default backbone `mlx-community/Qwen2.5-VL-7B-Instruct-4bit` using `mlx-tune` (Unsloth-compatible Mac LoRA trainer) or `mlx-vlm` LoRA. The same exported JSONL is accepted by both.
-5. Evaluate with `LocalVLMCritic` (`judge_plate`); verdicts are cached under a SHA-256 key over plate bytes, backend, model, and context, so repeated reviews do not re-run the VLM.
+3. Export SFT JSONL with `export_mlx_vlm_sft_dataset` (`critic/vlm.py`). Each line is `{"images": [...], "messages": [system, user, assistant]}` using `CRITIC_SYSTEM_PROMPT` and the strict 5-hypothesis JSON verdict.
+4. Fine-tune a 4-bit LoRA adapter locally against the default backbone `mlx-community/Qwen2.5-VL-7B-Instruct-4bit` using `critic/lora.py` helpers (`prepare_mlx_vlm_dataset`, `build_mlx_vlm_train_command`, `run_mlx_vlm_lora_sft`).
+5. Evaluate with `LocalVLMCritic` (`judge_plate`); verdicts are cached under a SHA-256 key over plate bytes, backend, model, adapter path, and context, so repeated reviews do not re-run the VLM.
 
 CLI contract:
 
@@ -62,7 +62,7 @@ Run the planted benchmark before requesting human desk review or field work:
 earthmark planted-bench --tiles 6 --size 512 --resolution-m 0.5 --seed 42 --out runs_v2/planted
 ```
 
-`run_planted_calibration` (`eval/planted_bench.py`) evaluates `baseline_relief_detector` over planted positives (`stone_ring`, `rectangular_compound`, `mound`, `linear_canal`) and decoys (`ranch_berm`, `gully_cut`, `natural_outcrop`) across `DENSITY_STRATA` (`"0.5-1"`, `"1-5"`, `">=5"` pts/m²), with optional Stage 2 veto filtering, and reports `positive_recall`, `decoy_fp_rate`, `by_class`, and `by_density`. Gate field/human review on acceptable positive recall and decoy false-positive rate at the target density strata; do not promote candidates whose vetoes failed or whose benchmark strata are untested.
+`run_planted_calibration` (`eval/planted_bench.py`) evaluates `baseline_relief_detector` over planted positives (`stone_ring`, `rectangular_compound`, `mound`, `linear_canal`) and decoys (`ranch_berm`, `gully_cut`, `natural_outcrop`) across `DENSITY_STRATA` (`"0.5-1"`, `"1-5"`, `">=5"` pts/m²), with optional Stage 2 veto filtering, and reports `positive_recall`, `decoy_fp_rate`, `by_class`, and `by_density` (`void`, `low`, `medium`, `high`). Gate field/human review on acceptable positive recall and decoy false-positive rate at the target density strata; do not promote candidates whose vetoes failed or whose benchmark strata are untested.
 
 For real sites, evaluate detections against site-disjoint references with `evaluate_site_detections` (`eval/metrics.py`) and seal accepted candidates into `EvidenceLedger` (`evidence/graph.py`). Use `export_public_catalog` only for records with `sensitivity == "public"`; non-public records are withheld and public coordinates are rounded.
 
@@ -70,7 +70,7 @@ For real sites, evaluate detections against site-disjoint references with `evalu
 
 `sources/transfer.py` defines `TRANSFER_SOURCES`, the open multi-region catalog for Global transfer:
 
-| Key | Name | Region | License | Supervision |
+| Key | Name | Country | License | Supervision |
 | --- | --- | --- | --- | --- |
 | `adaf_ireland` | ADAF Ireland | Ireland | Apache-2.0 | `exact_masks` |
 | `chactun_maya` | Chactun Maya | Maya lowlands (Mexico) | CC BY 4.0 | `exact_masks` |

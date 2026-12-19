@@ -18,14 +18,13 @@ import typer
 from PIL import Image
 from rich.console import Console
 from rich.table import Table
-from scipy import ndimage
 
+from earthmark.arrays import fill_nonfinite_nearest
 from earthmark.config import ROOT, load_region_config
 from earthmark.critic import (
     HYPOTHESIS_NAMES,
     CriticVerdict,
-    export_unsloth_mlx_sft_dataset,
-    render_six_panel_plate,
+    export_mlx_vlm_sft_dataset,
 )
 from earthmark.eval import (
     DetectionItem,
@@ -53,7 +52,13 @@ from earthmark.pipeline import (
     mine_hard_negatives_and_finetune,
     run_site_evaluation,
 )
-from earthmark.pipeline.infer import build_planted_aug_samples
+from earthmark.pipeline.infer import (
+    CRITIC_BACKENDS,
+    build_planted_aug_samples,
+    clamped_window,
+    render_plate,
+    safe_name,
+)
 from earthmark.pipeline.ingest import refresh_overpass_vectors
 from earthmark.sources import load_preserved_southwest_labels
 from earthmark.terrain import (
@@ -129,16 +134,6 @@ class _PlantedTileAdapter:
         return self.raw.density_stratum
 
 
-@dataclass(frozen=True, slots=True)
-class _CrossSectionView:
-    """Float64 view over a cross-section report satisfying ``CrossSectionLike``."""
-
-    distances_m: NDArray[np.float64]
-    spokes_detrended_m: NDArray[np.float64]
-    max_delta_z_m: float
-    closure_ratio: float
-
-
 def _preserved_labels_path() -> Path | None:
     relative = Path("data_v2/preserved_v1_labels/labels_arch.geojson")
     for candidate in (Path.cwd() / relative, ROOT / relative):
@@ -170,24 +165,6 @@ def _load_geotiff_dem(path: Path) -> tuple[NDArray[np.float64], float]:
 def _write_rgb_png(path: Path, rgb: NDArray[np.uint8]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     Image.fromarray(np.asarray(rgb, dtype=np.uint8)).save(path, format="PNG")
-
-
-def _fill_nonfinite(values: np.ndarray) -> NDArray[np.float64]:
-    array = np.asarray(values, dtype=np.float64)
-    finite = np.isfinite(array)
-    if finite.all():
-        return array
-    if not finite.any():
-        msg = "DEM has no finite cells"
-        raise ValueError(msg)
-    indices: Any = ndimage.distance_transform_edt(
-        ~finite,
-        return_distances=False,
-        return_indices=True,
-    )
-    row_index = np.asarray(indices[0], dtype=np.intp)
-    col_index = np.asarray(indices[1], dtype=np.intp)
-    return np.asarray(array[row_index, col_index], dtype=np.float64)
 
 
 def _feature_bbox(feature: PlantedFeature, resolution_m: float, shape: tuple[int, int]) -> BoxPx:
@@ -249,18 +226,6 @@ def _planted_relief_fn(tile: object) -> Sequence[np.ndarray]:
     return [np.asarray(band) for band in stack]
 
 
-def _clamped_window(center: float, half: int, limit: int) -> tuple[int, int]:
-    if limit < 8:
-        msg = f"tile dimension {limit} is smaller than required veto window size 8"
-        raise ValueError(msg)
-    start = max(0, math.floor(center) - half)
-    stop = min(limit, math.ceil(center) + half + 1)
-    if stop - start < 8:
-        start = min(start, limit - 8)
-        stop = min(limit, start + 8)
-    return start, stop
-
-
 def _candidate_veto(
     adapter: _PlantedTileAdapter,
     bbox: BoxPx,
@@ -278,9 +243,12 @@ def _candidate_veto(
     radius_px = max(half_x, half_y)
     radius_m = max(radius_px * resolution, 2.0 * resolution)
     window_half = max(math.ceil(1.6 * radius_px) + 2, 5)
-    row_start, row_stop = _clamped_window(center_y, window_half, height)
-    col_start, col_stop = _clamped_window(center_x, window_half, width)
-    window_dem = _fill_nonfinite(dem[row_start:row_stop, col_start:col_stop])
+    row_start, row_stop = clamped_window(center_y, window_half, height)
+    col_start, col_stop = clamped_window(center_x, window_half, width)
+    window_dem = fill_nonfinite_nearest(
+        dem[row_start:row_stop, col_start:col_stop],
+        context="DEM",
+    )
     support_window = support[row_start:row_stop, col_start:col_stop]
     support_mean = float(np.mean(np.where(np.isfinite(support_window), support_window, 0.0)))
     section = measure_candidate_sections(
@@ -497,7 +465,7 @@ def _synthetic_training_sample(
         fg_mask = np.zeros((size, size), dtype=np.float32)
         class_mask = np.zeros((size, size), dtype=np.int64)
         dem = np.asarray(base_dem, dtype=np.float64)
-    finite_dem = _fill_nonfinite(dem)
+    finite_dem = fill_nonfinite_nearest(dem, context="DEM")
     cfg = FixedMetricConfig()
     slope_deg = float(np.mean(np.asarray(stack[6], dtype=np.float64) * cfg.slope_max_deg))
     curvature = np.gradient(np.gradient(finite_dem, resolution_m, axis=0), resolution_m, axis=0)
@@ -791,15 +759,6 @@ def _load_train_manifest(path: Path) -> tuple[list[SiteTileSample], list[SiteTil
     return train_samples, val_samples
 
 
-def _cross_section_view(report: CrossSectionReport) -> _CrossSectionView:
-    return _CrossSectionView(
-        distances_m=np.asarray(report.distances_m, dtype=np.float64),
-        spokes_detrended_m=np.asarray(report.spokes_detrended_m, dtype=np.float64),
-        max_delta_z_m=float(report.max_delta_z_m),
-        closure_ratio=float(report.closure_ratio),
-    )
-
-
 def _render_candidate_plate(
     *,
     candidate_id: str,
@@ -812,25 +771,18 @@ def _render_candidate_plate(
     candidate_bbox_yx: BoxPx | None,
     plate_path: Path,
 ) -> CrossSectionReport:
-    filled = _fill_nonfinite(dem)
+    filled = fill_nonfinite_nearest(dem, context="DEM")
     report = measure_candidate_sections(filled, center_yx, radius_m, resolution_m)
-    pos, neg, _ = topographic_openness_and_svf(filled, resolution_m)
-    cfg = FixedMetricConfig()
-    slope_deg = np.asarray(stack[6], dtype=np.float64) * cfg.slope_max_deg
-    red_relief = render_chiba_red_relief(pos, neg, slope_deg, slope_max_deg=cfg.slope_max_deg)
-    hillshade = render_multi_hillshade(filled, resolution_m)
-    view = _cross_section_view(report)
-    render_six_panel_plate(
-        filled,
-        {"lrm": np.asarray(stack[1], dtype=np.float64)},
-        view,
-        support_pts_m2=support_pts_m2,
-        red_relief=red_relief,
-        hillshade=hillshade,
+    render_plate(
+        dem=filled,
+        stack=stack,
+        support=support_pts_m2,
+        aerial=None,
         resolution_m=resolution_m,
-        title=candidate_id,
         candidate_bbox_yx=candidate_bbox_yx,
-        out_path=plate_path,
+        title=candidate_id,
+        plate_path=plate_path,
+        section=report,
     )
     return report
 
@@ -850,12 +802,6 @@ def _synthetic_verdict(candidate_id: str) -> CriticVerdict:
             "falsifying_check": "field survey reports no wall or compaction anomaly",
             "backend": "synthetic",
         }
-    )
-
-
-def _safe_name(value: str) -> str:
-    return "".join(
-        character if character.isalnum() or character in "-_." else "_" for character in value
     )
 
 
@@ -915,7 +861,7 @@ def _synthetic_sft_records(
 
 
 def _resolve_image_paths(mapping: Mapping[str, Any], *, base: Path) -> list[str]:
-    for key in ("images", "plate_paths", "plate_path", "image_paths", "image"):
+    for key in ("images", "plate_paths", "plate_path"):
         value = mapping.get(key)
         if value is None:
             continue
@@ -929,7 +875,7 @@ def _resolve_image_paths(mapping: Mapping[str, Any], *, base: Path) -> list[str]
             raise TypeError(msg)
         paths: list[str] = []
         for item in raw_items:
-            if not isinstance(item, (str, Path)):
+            if not isinstance(item, str):
                 msg = f"{key!r} entries must be paths"
                 raise TypeError(msg)
             candidate = Path(item)
@@ -938,7 +884,7 @@ def _resolve_image_paths(mapping: Mapping[str, Any], *, base: Path) -> list[str]
             paths.append(str(candidate))
         if paths:
             return paths
-    msg = "manifest candidate must provide 'images' or 'dem'"
+    msg = "manifest candidate must provide at least one image path"
     raise ValueError(msg)
 
 
@@ -988,7 +934,7 @@ def _manifest_sft_record(
         )
         if "resolution_m" not in mapping and file_resolution is not None and file_resolution > 0.0:
             resolution = file_resolution
-        filled = _fill_nonfinite(dem)
+        filled = fill_nonfinite_nearest(dem, context="DEM")
         stack_path = _optional_path(mapping, "stack", base=base)
         if stack_path is not None:
             stack = _require_terrain_stack(
@@ -1030,7 +976,7 @@ def _manifest_sft_record(
         candidate_bbox_yx = (
             _parse_vec4(bbox_raw, name="candidate_bbox_yx") if bbox_raw is not None else None
         )
-        plate_path = destination / "plates" / f"{_safe_name(candidate_id)}.png"
+        plate_path = destination / "plates" / f"{safe_name(candidate_id)}.png"
         _render_candidate_plate(
             candidate_id=candidate_id,
             dem=filled,
@@ -1128,8 +1074,8 @@ def _iter_eval_entries(payload: object, *, source: Path) -> list[dict[str, Any]]
         msg = f"evaluation input {source} must be a JSON object or list"
         raise TypeError(msg)
     mapping = cast("dict[str, Any]", payload)
-    features = mapping.get("features")
-    if mapping.get("type") == "FeatureCollection" or isinstance(features, list):
+    if mapping.get("type") == "FeatureCollection":
+        features = mapping.get("features")
         if not isinstance(features, list):
             msg = f"{source.name} FeatureCollection requires a 'features' list"
             raise TypeError(msg)
@@ -1137,13 +1083,6 @@ def _iter_eval_entries(payload: object, *, source: Path) -> list[dict[str, Any]]
             _geojson_feature_entry(feature, source=source)
             for feature in cast("list[object]", features)
         ]
-    for key in ("items", "records", "detections", "references"):
-        value = mapping.get(key)
-        if isinstance(value, list):
-            return [
-                _as_mapping(item, context=f"{source.name} {key} entry")
-                for item in cast("list[object]", value)
-            ]
     return [mapping]
 
 
@@ -1177,7 +1116,6 @@ def info() -> None:
         labels = load_preserved_southwest_labels(labels_path)
         label_summary = f"{len(labels)} labels ({labels_path})"
     mlx_vlm = "available" if importlib.util.find_spec("mlx_vlm") is not None else "unavailable"
-    mlx_tune = "available" if importlib.util.find_spec("mlx_tune") is not None else "unavailable"
     table = Table(title="Earthmark v2 environment", show_header=False)
     table.add_column("Item", style="bold")
     table.add_column("Value")
@@ -1193,7 +1131,6 @@ def info() -> None:
         ("Region", region_summary),
         ("Preserved labels", label_summary),
         ("mlx_vlm", mlx_vlm),
-        ("mlx_tune", mlx_tune),
     )
     for item, value in rows:
         table.add_row(item, value)
@@ -1486,7 +1423,13 @@ def pretrain_ssl_command(
         embedding_dim=embedding_dim,
         hidden_dim=hidden_dim,
     )
-    trainer = DinoCVTrainer(model, lr=lr, device=device)
+    trainer = DinoCVTrainer(
+        model,
+        lr=lr,
+        device=device,
+        total_epochs=epochs,
+        warmup_epochs=min(2, max(0, epochs - 1)),
+    )
     losses = [float(trainer.train_epoch(batches)) for _ in range(epochs)]
     destination = out if out is not None else Path("runs_v2/pretrain_ssl")
     destination.mkdir(parents=True, exist_ok=True)
@@ -1788,7 +1731,7 @@ def export_vlm_sft_command(
     seed: Annotated[int, typer.Option("--seed", help="Synthetic seed.")] = 42,
     out: Annotated[Path | None, typer.Option("--out", help="Output directory.")] = None,
 ) -> None:
-    """Render six-panel critic plates and export mlx-tune/Unsloth multimodal JSONL."""
+    """Render six-panel critic plates and export mlx-vlm multimodal JSONL."""
     if (manifest is None) == (not synthetic):
         msg = "provide exactly one of --manifest or --synthetic"
         raise typer.BadParameter(msg)
@@ -1814,7 +1757,7 @@ def export_vlm_sft_command(
         msg = "no candidate records available for SFT export"
         raise ValueError(msg)
     out_jsonl = destination / "dataset.jsonl"
-    count = export_unsloth_mlx_sft_dataset(records, out_jsonl)
+    count = export_mlx_vlm_sft_dataset(records, out_jsonl)
     table = Table(title="VLM SFT export", show_header=False)
     table.add_column("Item", style="bold")
     table.add_column("Value")
@@ -1852,7 +1795,6 @@ def ingest_sw_command(
         float,
         typer.Option("--resolution-m", help="Pixel size in metres."),
     ] = 0.5,
-    seed: Annotated[int, typer.Option("--seed", help="Random seed.")] = 42,
     skip_overpass: Annotated[
         bool,
         typer.Option("--skip-overpass", help="Skip OSM Overpass vector fetching."),
@@ -1885,7 +1827,6 @@ def ingest_sw_command(
             max_ql1_sites=max_ql1_sites,
             tile_size=tile_size,
             resolution_m=resolution_m,
-            seed=seed,
             skip_overpass=skip_overpass,
             skip_ql1=skip_ql1,
             allow_slow_laz=allow_slow_laz,
@@ -2044,7 +1985,7 @@ def run_eval_command(
     if not 0.0 <= score_threshold <= 1.0:
         msg = f"--score-threshold must lie in [0, 1], got {score_threshold}"
         raise typer.BadParameter(msg)
-    if critic_backend not in {"none", "auto", "mlx", "ollama"}:
+    if critic_backend not in CRITIC_BACKENDS:
         msg = f"unsupported --critic-backend {critic_backend!r}"
         raise typer.BadParameter(msg)
     summary = run_site_evaluation(

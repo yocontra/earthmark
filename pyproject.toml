@@ -37,15 +37,12 @@ dependencies = [
 [project.optional-dependencies]
 vlm = [
   "mlx-vlm>=0.1; sys_platform == 'darwin' and platform_machine == 'arm64'",
-  "mlx-tune>=0.1; sys_platform == 'darwin' and platform_machine == 'arm64'",
 ]
 
 [dependency-groups]
 dev = [
   "pytest>=9.0",
   "pytest-asyncio>=1.2",
-  "pytest-cov>=7.0",
-  "coverage[toml]>=7.10",
   "ruff>=0.17.6",
   "ty>=1.2.0",
   "prek>=0.6.0",
@@ -69,21 +66,13 @@ addopts = "-q --strict-markers --strict-config"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
-[tool.coverage.run]
-branch = true
-source = ["earthmark"]
-
-[tool.coverage.report]
-show_missing = true
-skip_covered = true
-
 # --- Ruff ------------------------------------------------------------------
 
 [tool.ruff]
 target-version = "py315"
 line-length = 100
 src = ["src", "tests"]
-extend-exclude = ["data", "data_v2", "runs", "runs_v2", "paper"]
+extend-exclude = ["data_v2", "runs_v2"]
 
 [tool.ruff.lint]
 preview = true
@@ -143,7 +132,6 @@ docstring-code-format = true
 
 # --- ty --------------------------------------------------------------------
 
-[tool.ty]
 [tool.ty.environment]
 python-version = "3.15"
 root = ["src", "."]
@@ -152,7 +140,7 @@ root = ["src", "."]
 return-type-inference = "always"
 respect-type-ignore-comments = false
 # mlx is macOS-arm64-only; CI still type-checks the same code paths.
-allowed-unresolved-imports = ["mlx", "mlx.**", "mlx_vlm", "mlx_vlm.**", "mlx_tune", "mlx_tune.**"]
+allowed-unresolved-imports = ["mlx", "mlx.**", "mlx_vlm", "mlx_vlm.**"]
 strict-equality-semantics = true
 strict-generic-narrowing = true
 

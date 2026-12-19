@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from scipy import ndimage
 
+from earthmark.arrays import fill_nonfinite_nearest
+
 if TYPE_CHECKING:
     from numpy.typing import NDArray
 
@@ -60,16 +62,7 @@ class CrossSectionReport:
 
 
 def _fill_nonfinite(values: NDArray[np.float64], valid: NDArray[np.bool_]) -> NDArray[np.float64]:
-    if valid.all():
-        return values.copy()
-    # scipy is untyped here; the overload with return_indices=True yields (2, H, W).
-    indices: Any = ndimage.distance_transform_edt(
-        ~valid, return_distances=False, return_indices=True
-    )
-    row_index = np.asarray(indices[0], dtype=np.intp)
-    col_index = np.asarray(indices[1], dtype=np.intp)
-    filled: NDArray[np.float64] = np.asarray(values[row_index, col_index], dtype=np.float64)
-    return filled
+    return fill_nonfinite_nearest(values, valid, context="DEM")
 
 
 def measure_candidate_sections(

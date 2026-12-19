@@ -211,9 +211,6 @@ def test_dual_stream_proposer_forward_dual_and_terrain_only() -> None:
     assert output.class_logits.shape == (2, len(CLASS_NAMES), 64, 64)
     assert torch.isfinite(output.fg_logits).all()
     assert torch.isfinite(output.class_logits).all()
-    fg_logits, class_logits = output
-    assert fg_logits.shape == (2, 1, 64, 64)
-    assert class_logits.shape == (2, len(CLASS_NAMES), 64, 64)
     missing_aerial = model(terrain, None)
     assert torch.isfinite(missing_aerial.fg_logits).all()
     terrain_only = _tiny_proposer(aerial_backbone=None)

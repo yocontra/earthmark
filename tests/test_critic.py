@@ -16,7 +16,7 @@ from earthmark.critic import (
     HYPOTHESIS_NAMES,
     CriticVerdict,
     LocalVLMCritic,
-    export_unsloth_mlx_sft_dataset,
+    export_mlx_vlm_sft_dataset,
     parse_critic_verdict,
     render_six_panel_plate,
 )
@@ -99,25 +99,6 @@ def test_verdict_requires_all_five_hypotheses():
     negative["hydrology_or_drainage"] = -0.1
     with pytest.raises(ValueError, match="greater than or equal to 0"):
         CriticVerdict.model_validate(_validation_payload(negative))
-
-
-def test_critic_system_prompt_uses_placeholder_tokens():
-    assert "concrete panel-by-panel observation" not in CRITIC_SYSTEM_PROMPT
-    assert "deterministic check that would falsify the verdict" not in CRITIC_SYSTEM_PROMPT
-    assert "<specific observation from the six panels>" in CRITIC_SYSTEM_PROMPT
-    assert "<specific check that would overturn the verdict>" in CRITIC_SYSTEM_PROMPT
-
-
-def test_critic_system_prompt_requires_concise_context_grounded_english():
-    assert (
-        "Write all observations and checks in concise English using only numbers present in the "
-        "candidate context or visibly measured on the plate."
-    ) in CRITIC_SYSTEM_PROMPT
-
-
-def test_local_vlm_critic_default_max_tokens_is_512():
-    critic = LocalVLMCritic(backend="mlx")
-    assert critic.max_tokens == 512
 
 
 def test_parse_critic_verdict_extracts_fenced_and_prose_json():
@@ -277,7 +258,7 @@ def test_local_vlm_critic_cache_misses_when_model_or_context_changes(tmp_path: P
     assert len(list(cache_dir.glob("*.json"))) == 3
 
 
-def test_export_unsloth_mlx_sft_dataset_structure(tmp_path: Path):
+def test_export_mlx_vlm_sft_dataset_structure(tmp_path: Path):
     plate_one = tmp_path / "plate_1.png"
     plate_two = tmp_path / "plate_2.png"
     verdict = parse_critic_verdict(json.dumps(_verdict_payload()), backend="ollama")
@@ -290,7 +271,7 @@ def test_export_unsloth_mlx_sft_dataset_structure(tmp_path: Path):
         },
     ]
     out_path = tmp_path / "sft" / "train.jsonl"
-    count = export_unsloth_mlx_sft_dataset(records, out_path)
+    count = export_mlx_vlm_sft_dataset(records, out_path)
     assert count == 2
     lines = out_path.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 2

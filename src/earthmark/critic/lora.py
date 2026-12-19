@@ -1,6 +1,6 @@
 """MLX-VLM LoRA supervised fine-tuning for the Stage 3 critic.
 
-Dataset layout follows the installed ``mlx_vlm.train`` (v0.8.1): a local folder
+Dataset layout follows the installed ``mlx_vlm.train``: a local folder
 containing ``train.jsonl`` and ``validation.jsonl`` rows of the form
 ``{"images": [path, ...], "messages": [{"role": ..., "content": ...}, ...]}``.
 """
@@ -30,7 +30,7 @@ VALIDATION_FILENAME = "validation.jsonl"
 class MlxVlmLoraConfig:
     """LoRA SFT settings mapped onto the installed ``mlx_vlm.train`` flags."""
 
-    model: str = "mlx-community/Qwen2.5-VL-3B-Instruct-4bit"
+    model: str = "mlx-community/Qwen2.5-VL-7B-Instruct-4bit"
     max_iters: int = 25
     lora_rank: int = 8
     lora_alpha: float = 16.0
@@ -71,8 +71,8 @@ class MlxVlmLoraConfig:
         if self.batch_size < 1:
             msg = f"batch_size must be at least 1, got {self.batch_size}"
             raise ValueError(msg)
-        if not math.isfinite(self.val_fraction) or not 0.0 <= self.val_fraction < 1.0:
-            msg = f"val_fraction must be in [0, 1), got {self.val_fraction}"
+        if not math.isfinite(self.val_fraction) or not 0.0 < self.val_fraction < 1.0:
+            msg = f"val_fraction must be in (0, 1), got {self.val_fraction}"
             raise ValueError(msg)
         _validate_memory_config(self)
 
@@ -94,9 +94,9 @@ def _resolve_image_path(value: object, base_dir: Path, line_no: int) -> str:
         msg = f"image paths must be strings or Paths on line {line_no}, got {type(value).__name__}"
         raise TypeError(msg)
     raw = Path(value).expanduser()
-    candidate = raw
-    if not raw.is_absolute() and not raw.exists():
-        candidate = base_dir / raw
+    candidate = raw if raw.is_absolute() else base_dir / raw
+    if not candidate.is_file() and not raw.is_absolute():
+        candidate = raw
     if not candidate.is_file():
         msg = f"image path does not exist on line {line_no}: {value}"
         raise FileNotFoundError(msg)
@@ -142,7 +142,7 @@ def _normalize_row(
     elif isinstance(images_raw, list):
         raw_images = list(cast("list[object]", images_raw))
     else:
-        msg = f"images must be a list of paths on line {line_no}"
+        msg = f"images must be a path or list of paths on line {line_no}"
         raise TypeError(msg)
     if not raw_images:
         msg = f"images must not be empty on line {line_no}"
@@ -203,8 +203,8 @@ def prepare_mlx_vlm_dataset(
     yields one train row and an empty validation split; any dataset with at
     least two rows yields at least one row in each split.
     """
-    if not math.isfinite(val_fraction) or not 0.0 <= val_fraction < 1.0:
-        msg = f"val_fraction must be in [0, 1), got {val_fraction}"
+    if not math.isfinite(val_fraction) or not 0.0 < val_fraction < 1.0:
+        msg = f"val_fraction must be in (0, 1), got {val_fraction}"
         raise ValueError(msg)
     source = Path(sft_jsonl)
     destination = Path(out_dir)
@@ -331,8 +331,6 @@ def run_mlx_vlm_lora_sft(
         completed = runner(command, capture_output=True, text=True, check=False)
     _write_train_log(destination / "train.log", completed.stdout or "", completed.stderr or "")
     adapter = _locate_adapter(destination)
-    if adapter is None and completed.returncode == 0:
-        adapter = destination / ADAPTER_FILENAME
     return {
         "model": active_config.model,
         "out_dir": str(destination),

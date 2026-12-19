@@ -1,4 +1,4 @@
-"""USGS 3DEP source adapter: TNM DEM/lidar queries, EPT listing, and cache I/O."""
+"""USGS 3DEP source adapter: TNM DEM/lidar queries, downloads, and cache I/O."""
 
 from __future__ import annotations
 
@@ -10,24 +10,22 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from urllib.parse import urlparse
-from xml.etree import ElementTree as ET  # ruff: ignore[suspicious-xml-etree-import] - trusted AWS S3 XML payloads
 
 import anyio
 import httpx
 
+from earthmark.constants import USER_AGENT
 from earthmark.geo import bbox_around
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Sequence
 
-    from earthmark.config import AoiSpec, RegionConfig
+    from earthmark.config import AoiSpec
     from earthmark.geo import BBox
 
 TNM_PRODUCTS_URL: Final = "https://tnmaccess.nationalmap.gov/api/v1/products"
 DEM_DATASET: Final = "Digital Elevation Model (DEM) 1 meter"
 LIDAR_DATASET: Final = "Lidar Point Cloud (LPC)"
-S3_BUCKET_URL: Final = "https://usgs-lidar-public.s3.us-west-2.amazonaws.com/"
-USER_AGENT: Final = "earthmark/0.2 (research)"
 
 _RETRY_STATUS: Final = frozenset({429, 500, 502, 503, 504})
 _HTTP_ERROR_FLOOR: Final = 400
@@ -69,7 +67,7 @@ class LidarTile:
     size_bytes: int = 0
     project: str = ""
     publication_date: str = ""
-    format: Literal["laz", "las", "ept"] = "laz"
+    format: Literal["laz", "las"] = "laz"
     quality_level: str = ""
 
 
@@ -205,8 +203,6 @@ def _quality_level(item: Mapping[str, Any]) -> str:
         match = _QUALITY_RE.search(value)
         if match is not None:
             return f"QL{match.group(1)}"
-        if value.upper() in {"QL0", "QL1", "QL2"}:
-            return value.upper()
     for key in ("title", "name", "sourceName"):
         text = _as_text(item.get(key))
         match = _QUALITY_RE.search(text)
@@ -241,7 +237,12 @@ def _lidar_tile(item: Mapping[str, Any]) -> LidarTile | None:
         return None
     tile_id = _tile_id(url, _as_text(item.get("title")))
     suffix = PurePosixPath(urlparse(url).path).suffix.lower()
-    tile_format: Literal["laz", "las", "ept"] = "las" if suffix == ".las" else "laz"
+    if suffix == ".las":
+        tile_format: Literal["laz", "las"] = "las"
+    elif suffix == ".laz":
+        tile_format = "laz"
+    else:
+        return None
     return LidarTile(
         tile_id=tile_id,
         name=_as_text(item.get("title")) or tile_id,
@@ -322,17 +323,6 @@ def _content_length(response: httpx.Response) -> int:
     return _as_int(response.headers.get("content-length")) or 0
 
 
-def _local_name(tag: str) -> str:
-    return tag.rsplit("}", 1)[-1]
-
-
-def _xml_text(element: ET.Element, name: str) -> str:
-    for child in element:
-        if _local_name(child.tag) == name and child.text is not None:
-            return child.text.strip()
-    return ""
-
-
 async def _unlink_quietly(path: Path) -> None:
     with suppress(OSError):
         await anyio.Path(path).unlink(missing_ok=True)
@@ -349,7 +339,7 @@ async def _file_size(path: Path) -> int:
 
 
 class US3DEP:
-    """USGS 3DEP adapter over TNM's product API and the public EPT bucket."""
+    """USGS 3DEP adapter over the TNM product API."""
 
     def __init__(self, *, client: httpx.AsyncClient | None = None, timeout_s: float = 60.0) -> None:
         self._client = client
@@ -496,63 +486,6 @@ class US3DEP:
                 continue
             tiles.append(tile)
         return _dedupe(tiles)
-
-    async def query_dem_for_aoi(
-        self,
-        config: RegionConfig,
-        name: str,
-        *,
-        max_items: int = 1000,
-    ) -> list[DemTile]:
-        """Return DEM tiles for a named AOI in a loaded region config."""
-        return await self.query_dem(aoi_bbox(config.aoi(name)), max_items=max_items)
-
-    async def query_lidar_for_aoi(
-        self,
-        config: RegionConfig,
-        name: str,
-        *,
-        max_items: int = 1000,
-        quality_level: str | None = "QL1",
-    ) -> list[LidarTile]:
-        """Return lidar tiles for a named AOI in a loaded region config."""
-        return await self.query_lidar(
-            aoi_bbox(config.aoi(name)),
-            max_items=max_items,
-            quality_level=quality_level,
-        )
-
-    async def list_s3_prefixes(self, *, prefix: str = "") -> list[str]:
-        """List EPT project prefixes in the public 3DEP lidar S3 bucket."""
-        names: set[str] = set()
-        token: str | None = None
-        async with self._http() as client:
-            while True:
-                params: dict[str, Any] = {
-                    "list-type": "2",
-                    "delimiter": "/",
-                    "max-keys": str(_MAX_PAGE),
-                }
-                if prefix:
-                    params["prefix"] = prefix
-                if token is not None:
-                    params["continuation-token"] = token
-                payload = await self._get_bytes(client, S3_BUCKET_URL, params=params)
-                try:
-                    root = ET.fromstring(payload)  # ruff: ignore[suspicious-xml-element-tree-usage] - trusted AWS S3 endpoint
-                except ET.ParseError as exc:
-                    raise QueryError(S3_BUCKET_URL) from exc
-                for element in root.iter():
-                    if _local_name(element.tag) != "CommonPrefixes":
-                        continue
-                    item = _xml_text(element, "Prefix").rstrip("/")
-                    if item:
-                        names.add(item)
-                truncated = _xml_text(root, "IsTruncated").lower() == "true"
-                token = _xml_text(root, "NextContinuationToken") or None
-                if not truncated or token is None:
-                    break
-        return sorted(names)
 
     async def download(self, url: str, dest: Path, expected_size: int = 0) -> Path:
         """Stream ``url`` to ``dest`` atomically via a ``.part`` file.

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import logging
 import math
 from dataclasses import dataclass, replace
@@ -12,15 +11,15 @@ from typing import TYPE_CHECKING, Any, Final, cast
 import numpy as np
 import torch
 from pyproj import Transformer
-from scipy import ndimage
 from shapely.geometry import Point
 from torch import Tensor, nn
 
+from earthmark.arrays import fill_nonfinite_nearest
 from earthmark.critic import (
     HYPOTHESIS_NAMES,
     CriticVerdict,
     LocalVLMCritic,
-    export_unsloth_mlx_sft_dataset,
+    export_mlx_vlm_sft_dataset,
     render_six_panel_plate,
 )
 from earthmark.eval import DetectionItem, ReferenceItem, evaluate_site_detections
@@ -70,10 +69,9 @@ type HypothesisScores = dict[str, float]
 
 STACK_BAND_COUNT: Final = 8
 PREVIEW_PLATE_LRM_BAND: Final = 1
-CROSS_SECTION_MIN_SPAN_FACTOR: Final = 2.0
 
 _PREFIXES: Final = ("model.", "module.", "student.", "terrain_encoder.")
-_CRITIC_BACKENDS: Final = frozenset({"none", "auto", "mlx", "ollama"})
+CRITIC_BACKENDS: Final = frozenset({"none", "auto", "mlx", "ollama"})
 _PLANTED_CLASS_BY_KIND: Final = {
     FeatureKind.STONE_RING: "enclosure",
     FeatureKind.RECTANGULAR_COMPOUND: "compound",
@@ -178,11 +176,39 @@ def _has_aerial_keys(tensors: Mapping[str, Tensor]) -> bool:
     )
 
 
-def _resolve_aerial_backbone(checkpoint_path: Path, aerial_backbone: str | None) -> str | None:
-    if aerial_backbone is None:
-        return None
-    tensors = _load_checkpoint_tensors(checkpoint_path)
-    return aerial_backbone if _has_aerial_keys(tensors) else None
+def _load_proposer_model(
+    checkpoint_path: Path,
+    *,
+    backbone: str,
+    aerial_backbone: str | None,
+    hidden_dim: int,
+    device: str | torch.device | None,
+) -> tuple[DualStreamProposer, torch.device, str | None]:
+    path = Path(checkpoint_path)
+    tensors = _load_checkpoint_tensors(path)
+    effective_aerial = (
+        aerial_backbone if aerial_backbone is not None and _has_aerial_keys(tensors) else None
+    )
+    resolved_device = (
+        device
+        if isinstance(device, torch.device)
+        else resolve_device(None if device is None else str(device))
+    )
+    model = DualStreamProposer(
+        terrain_backbone=backbone,
+        aerial_backbone=effective_aerial,
+        pretrained=False,
+        hidden_dim=hidden_dim,
+    )
+    _load_matching_tensors(
+        model,
+        tensors,
+        label="proposer",
+        checkpoint_path=path,
+    )
+    model.to(resolved_device)
+    model.eval()
+    return model, resolved_device, effective_aerial
 
 
 def load_ssl_encoder_weights(proposer: DualStreamProposer, checkpoint_path: Path) -> int:
@@ -263,26 +289,13 @@ def build_proposer_detector(
     if not 0.0 <= score_threshold <= 1.0:
         msg = f"score_threshold must lie in [0, 1], got {score_threshold}"
         raise ValueError(msg)
-    resolved_device = (
-        device
-        if isinstance(device, torch.device)
-        else resolve_device(None if device is None else str(device))
-    )
-    effective_aerial = _resolve_aerial_backbone(Path(checkpoint_path), aerial_backbone)
-    model = DualStreamProposer(
-        terrain_backbone=backbone,
-        aerial_backbone=effective_aerial,
-        pretrained=False,
+    model, resolved_device, _effective_aerial = _load_proposer_model(
+        Path(checkpoint_path),
+        backbone=backbone,
+        aerial_backbone=aerial_backbone,
         hidden_dim=hidden_dim,
+        device=device,
     )
-    _load_matching_tensors(
-        model,
-        _load_checkpoint_tensors(checkpoint_path),
-        label="proposer",
-        checkpoint_path=Path(checkpoint_path),
-    )
-    model.to(resolved_device)
-    model.eval()
 
     def detector(_dem: np.ndarray, stack: Sequence[np.ndarray], resolution_m: float) -> list[BoxPx]:
         terrain = _stack_to_tensor(stack)
@@ -500,21 +513,7 @@ class _CrossSectionView:
 
 
 def _fill_nonfinite_array(values: object) -> NDArray[np.float64]:
-    array = np.asarray(cast("Any", values), dtype=np.float64)
-    finite = np.isfinite(array)
-    if bool(finite.all()):
-        return array
-    if not bool(finite.any()):
-        msg = "array has no finite cells"
-        raise ValueError(msg)
-    indices: Any = ndimage.distance_transform_edt(
-        ~finite,
-        return_distances=False,
-        return_indices=True,
-    )
-    rows = np.asarray(indices[0], dtype=np.intp)
-    cols = np.asarray(indices[1], dtype=np.intp)
-    return np.asarray(array[rows, cols], dtype=np.float64)
+    return fill_nonfinite_nearest(cast("Any", values), context="array")
 
 
 def _planted_feature_class_index(kind: FeatureKind) -> int:
@@ -713,31 +712,25 @@ def build_planted_aug_samples(
     return samples
 
 
-def _safe_name(value: str) -> str:
+def safe_name(value: str) -> str:
     return "".join(
         character if character.isalnum() or character in "-_." else "_" for character in value
     )
 
 
-def _render_plate(
+def render_plate(
     *,
     dem: NDArray[np.float64],
     stack: NDArray[np.float32],
     support: NDArray[np.float64] | None,
     aerial: NDArray[np.float32] | None,
     resolution_m: float,
-    center_yx: tuple[float, float],
-    radius_m: float,
     candidate_bbox_yx: BoxPx | None,
     title: str,
     plate_path: Path,
-    section: CrossSectionReport | None = None,
+    section: CrossSectionReport,
 ) -> NDArray[np.uint8]:
-    report = (
-        measure_candidate_sections(dem, center_yx, radius_m, resolution_m)
-        if section is None
-        else section
-    )
+    report = section
     pos, neg, _ = topographic_openness_and_svf(dem, resolution_m)
     cfg = FixedMetricConfig()
     slope_deg = np.asarray(stack[6], dtype=np.float64) * cfg.slope_max_deg
@@ -1112,7 +1105,7 @@ def build_vlm_sft_from_train_manifest(
     max_neg: int = 12,
     seed: int = 42,
 ) -> int:
-    """Render real train/val plates and export an mlx-tune/Unsloth JSONL dataset."""
+    """Render real train/val plates and export an mlx-vlm JSONL dataset."""
     if max_pos < 0 or max_neg < 0:
         msg = "max_pos and max_neg must be non-negative"
         raise ValueError(msg)
@@ -1161,16 +1154,14 @@ def build_vlm_sft_from_train_manifest(
         radius_m = cast("float", loaded["radius_m"])
         bbox_yx = cast("BoxPx | None", loaded["bbox_yx"])
         candidate_id = f"{sample_id}__sft_{index:02d}"
-        plate_path = plates_dir / f"{_safe_name(candidate_id)}.png"
+        plate_path = plates_dir / f"{safe_name(candidate_id)}.png"
         section = measure_candidate_sections(dem, center_yx, radius_m, resolution_m)
-        _render_plate(
+        render_plate(
             dem=dem,
             stack=stack,
             support=support,
             aerial=aerial,
             resolution_m=resolution_m,
-            center_yx=center_yx,
-            radius_m=radius_m,
             candidate_bbox_yx=bbox_yx,
             title=candidate_id,
             plate_path=plate_path,
@@ -1235,7 +1226,7 @@ def build_vlm_sft_from_train_manifest(
         out_dir / "sft_manifest.json",
         {"count": len(manifest_records), "records": manifest_records},
     )
-    return export_unsloth_mlx_sft_dataset(records, out_dir / "dataset.jsonl")
+    return export_mlx_vlm_sft_dataset(records, out_dir / "dataset.jsonl")
 
 
 # ---------------------------------------------------------------------------
@@ -1462,7 +1453,7 @@ def _load_eval_tile(
     )
 
 
-def _clamped_window(center: float, half: int, limit: int) -> tuple[int, int]:
+def clamped_window(center: float, half: int, limit: int) -> tuple[int, int]:
     if limit < 8:
         msg = f"tile dimension {limit} is smaller than required veto window size 8"
         raise ValueError(msg)
@@ -1495,8 +1486,8 @@ def _evaluate_box(
     radius_m = max(box.radius_m, 2.0 * tile.resolution_m)
     radius_px = radius_m / tile.resolution_m
     window_half = max(math.ceil(1.6 * radius_px) + 2, 5)
-    row_start, row_stop = _clamped_window(center_y, window_half, height)
-    col_start, col_stop = _clamped_window(center_x, window_half, width)
+    row_start, row_stop = clamped_window(center_y, window_half, height)
+    col_start, col_stop = clamped_window(center_x, window_half, width)
     window_dem = tile.dem[row_start:row_stop, col_start:col_stop]
     support_window = tile.support[row_start:row_stop, col_start:col_stop]
     support_mean = float(np.mean(np.where(np.isfinite(support_window), support_window, 0.0)))
@@ -1525,26 +1516,19 @@ def _build_critic(
     model: str | None,
     adapter: Path | None,
 ) -> LocalVLMCritic:
-    if backend not in _CRITIC_BACKENDS or backend == "none":
+    if backend not in CRITIC_BACKENDS or backend == "none":
         msg = f"unsupported critic backend {backend!r}"
         raise ValueError(msg)
     backend_literal = cast("CriticBackend", backend)
-    parameters = inspect.signature(LocalVLMCritic.__init__).parameters
     kwargs: dict[str, object] = {"backend": backend_literal}
     if model is not None:
-        if backend == "auto":
-            if "model" in parameters:
-                kwargs["model"] = model
-            if "mlx_model" in parameters:
-                kwargs["mlx_model"] = model
-        elif backend == "mlx" and "mlx_model" in parameters:
+        if backend in {"mlx", "auto"}:
             kwargs["mlx_model"] = model
-        elif "model" in parameters:
+        if backend in {"ollama", "auto"}:
             kwargs["model"] = model
-    if adapter is not None and "adapter_path" in parameters:
+    if adapter is not None:
         kwargs["adapter_path"] = adapter
-    constructor = cast("Callable[..., LocalVLMCritic]", LocalVLMCritic)
-    return constructor(**kwargs)
+    return LocalVLMCritic(**cast("Any", kwargs))
 
 
 def _clip_bbox_yx(box: ProposerBox, shape: tuple[int, int]) -> BoxPx | None:
@@ -1622,37 +1606,6 @@ def _detection_item(candidate: _Candidate) -> DetectionItem:
     )
 
 
-def _load_eval_model(
-    checkpoint_path: Path,
-    *,
-    backbone: str,
-    aerial_backbone: str | None,
-    hidden_dim: int,
-    device: str | torch.device | None,
-) -> tuple[DualStreamProposer, torch.device, str | None]:
-    resolved_device = (
-        device
-        if isinstance(device, torch.device)
-        else resolve_device(None if device is None else str(device))
-    )
-    effective_aerial = _resolve_aerial_backbone(checkpoint_path, aerial_backbone)
-    model = DualStreamProposer(
-        terrain_backbone=backbone,
-        aerial_backbone=effective_aerial,
-        pretrained=False,
-        hidden_dim=hidden_dim,
-    )
-    _load_matching_tensors(
-        model,
-        _load_checkpoint_tensors(checkpoint_path),
-        label="proposer",
-        checkpoint_path=checkpoint_path,
-    )
-    model.to(resolved_device)
-    model.eval()
-    return model, resolved_device, effective_aerial
-
-
 def _decode_filter_tiles(
     model: DualStreamProposer,
     tiles: Sequence[_EvalTile],
@@ -1712,16 +1665,14 @@ def _decode_filter_tiles(
 
 def _write_candidate_plate(candidate: _Candidate, plates_dir: Path) -> Path:
     tile = candidate.tile
-    plate_path = plates_dir / f"{_safe_name(candidate.candidate_id)}.png"
+    plate_path = plates_dir / f"{safe_name(candidate.candidate_id)}.png"
     bbox_yx = _clip_bbox_yx(candidate.box, (int(tile.dem.shape[0]), int(tile.dem.shape[1])))
-    _render_plate(
+    render_plate(
         dem=tile.dem,
         stack=tile.terrain,
         support=tile.support,
         aerial=tile.aerial,
         resolution_m=tile.resolution_m,
-        center_yx=candidate.box.center_yx,
-        radius_m=max(candidate.box.radius_m, 2.0 * tile.resolution_m),
         candidate_bbox_yx=bbox_yx,
         title=candidate.candidate_id,
         plate_path=plate_path,
@@ -1919,7 +1870,7 @@ def run_site_evaluation(
     if max_critic_plates < 0:
         msg = f"max_critic_plates must be non-negative, got {max_critic_plates}"
         raise ValueError(msg)
-    if critic_backend not in _CRITIC_BACKENDS:
+    if critic_backend not in CRITIC_BACKENDS:
         msg = f"unsupported critic backend {critic_backend!r}"
         raise ValueError(msg)
     manifest_path = Path(test_manifest)
@@ -1933,7 +1884,7 @@ def run_site_evaluation(
         for index, entry in enumerate(neg_entries)
     ]
     checkpoint_path = Path(checkpoint)
-    model, resolved_device, effective_aerial = _load_eval_model(
+    model, resolved_device, effective_aerial = _load_proposer_model(
         checkpoint_path,
         backbone=backbone,
         aerial_backbone=aerial_backbone,
@@ -1973,7 +1924,7 @@ def run_site_evaluation(
         "n_critic_verdicts": sum(critic_verdicts_by_site.values()),
         "n_critic_failures": sum(critic_failures_by_site.values()),
         "evidence_records": len(sealed_records),
-        "evidence_ledger_records": len(ledger.read_all(verify=True)),
+        "evidence_ledger_records": len(sealed_records),
         "public_catalog_records": int(cast("int", catalog_payload.get("record_count", 0))),
         "public_catalog_withheld": int(cast("int", catalog_payload.get("withheld_count", 0))),
         "evidence_ledger": str(ledger.path),

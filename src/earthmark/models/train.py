@@ -15,7 +15,7 @@ from earthmark.models.device import resolve_device
 from earthmark.models.proposer import DualStreamProposer, proposer_loss
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Sequence
+    from collections.abc import Iterable, Sequence
 
 BIN_KEY = tuple[int, int, int]
 
@@ -139,10 +139,6 @@ class TopographyMatchedSampler:
             _bin_index(sample.curvature_std, self._edges[2]),
         )
 
-    def topography_bin(self, sample: SiteTileSample) -> BIN_KEY:
-        """Alias for bin_of."""
-        return self.bin_of(sample)
-
     @property
     def bin_counts(self) -> dict[BIN_KEY, int]:
         """Counts of negatives in each occupied topography bin."""
@@ -235,15 +231,6 @@ class HardNegativeBank:
         """Number of stored negatives."""
         return len(self._samples)
 
-    def __iter__(self) -> Iterator[SiteTileSample]:
-        """Iterate over stored negatives."""
-        return iter(self._samples)
-
-    @property
-    def samples(self) -> tuple[SiteTileSample, ...]:
-        """Stored negatives as an immutable tuple."""
-        return tuple(self._samples)
-
     def add(self, sample: SiteTileSample) -> None:
         """Add one negative sample, rejecting positive samples."""
         if sample.is_positive:
@@ -299,7 +286,7 @@ class HardNegativeBank:
 def _to_tensor(value: object, *, dtype: torch.dtype) -> Tensor:
     if isinstance(value, Tensor):
         return value.detach().to(dtype=dtype)
-    array = np.asarray(cast("np.ndarray | list[object]", value), dtype=np.float32)
+    array = np.asarray(cast("np.ndarray | list[object]", value))
     return torch.as_tensor(array, dtype=dtype)
 
 
@@ -542,17 +529,7 @@ def train_proposer(
         target = Path(save_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         torch.save(best_state if best_state is not None else model.state_dict(), target)
-    final_val_loss = (
-        _evaluate_loss(
-            model,
-            val_samples,
-            resolved_device,
-            batch_size=batch_size,
-            pos_weight=pos_weight,
-        )
-        if val_samples
-        else final_train_loss
-    )
+    final_val_loss = best_val_loss if val_samples else final_train_loss
     return {
         "train_loss": float(final_train_loss),
         "val_loss": float(final_val_loss),

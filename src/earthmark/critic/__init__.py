@@ -16,7 +16,7 @@ from earthmark.critic.plates import CrossSectionLike, render_six_panel_plate
 from earthmark.critic.vlm import (
     CRITIC_SYSTEM_PROMPT,
     LocalVLMCritic,
-    export_unsloth_mlx_sft_dataset,
+    export_mlx_vlm_sft_dataset,
 )
 
 __all__ = [
@@ -28,7 +28,7 @@ __all__ = [
     "LocalVLMCritic",
     "MlxVlmLoraConfig",
     "build_mlx_vlm_train_command",
-    "export_unsloth_mlx_sft_dataset",
+    "export_mlx_vlm_sft_dataset",
     "parse_critic_verdict",
     "prepare_mlx_vlm_dataset",
     "render_six_panel_plate",

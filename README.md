@@ -10,22 +10,22 @@ Earthmark v2 replaces the v1 1 m patch-classifier pilot with a deterministic, ph
 
 | Stage | Responsibility | Modules |
 | --- | --- | --- |
-| 0 | Sources, PDAL DFM, fixed-metric 8-band stack, radial cross-sections, planted tiles | `sources/us_3dep.py`, `sources/naip.py`, `sources/vectors.py`, `sources/transfer.py`, `terrain/lidar.py`, `terrain/relief.py`, `terrain/cross_section.py`, `terrain/planted.py` |
+| 0 | Real-data ingestion, sources, PDAL DFM, fixed-metric 8-band stack, radial cross-sections, planted tiles | `pipeline/ingest.py`, `sources/us_3dep.py`, `sources/naip.py`, `sources/vectors.py`, `sources/transfer.py`, `terrain/lidar.py`, `terrain/relief.py`, `terrain/cross_section.py`, `terrain/planted.py` |
 | 1 | DINO-CV cross-view SSL, dual-stream proposer, site-disjoint anti-shortcut training | `models/device.py`, `models/dino_cv.py`, `models/proposer.py`, `models/train.py` |
 | 2 | Deterministic physics and GIS veto stack | `vetoes/stack.py` |
-| 3 | 6-panel diagnostic plates, 5 competing hypotheses, local VLM critic, SFT export | `critic/plates.py`, `critic/hypotheses.py`, `critic/vlm.py` |
-| 4 | Sealed evidence ledger, public catalog export, site-disjoint metrics, planted calibration | `evidence/graph.py`, `eval/metrics.py`, `eval/planted_bench.py` |
+| 3 | 6-panel diagnostic plates, 5 competing hypotheses, local VLM critic, SFT export and LoRA preparation | `critic/plates.py`, `critic/hypotheses.py`, `critic/vlm.py`, `critic/lora.py` |
+| 4 | Site evaluation, sealed evidence ledger, public catalog export, site-disjoint metrics, planted calibration | `pipeline/infer.py`, `evidence/graph.py`, `eval/metrics.py`, `eval/planted_bench.py` |
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for exact interfaces, thresholds, band encodings, and module boundaries.
 
 ## Setup (macOS Apple Silicon)
 
-Target workstation: M2 Max with 64 GB unified RAM. The project requires Python 3.15 (`requires-python = ">=3.15"`), Homebrew `pdal` and `gdal`, and the optional `vlm` extra (`mlx-vlm`, `mlx-tune`; macOS arm64 only).
+Target workstation: M2 Max with 64 GB unified RAM. The project requires Python 3.15 (`requires-python = ">=3.15"`), Homebrew `pdal` and `gdal`, and the optional `vlm` extra (`mlx-vlm`; macOS arm64 only).
 
 ```bash
 brew install pdal gdal
 uv sync                    # core pipeline (PyTorch, timm, rasterio, geopandas, ...)
-uv sync --extra vlm        # optional: mlx-vlm + mlx-tune for Stage 3 local VLM critic
+uv sync --extra vlm        # optional: mlx-vlm for Stage 3 local VLM critic and LoRA training
 ```
 
 `make check` runs `ruff check src tests`, `ty check`, and `ruff format --check src tests`; `make test` runs `pytest -q`. All Makefile targets set `PYTHONPATH=src` and use the local `.venv`.
@@ -45,6 +45,10 @@ earthmark train --manifest <path> --out <dir>
 earthmark train --synthetic --out <dir>
 earthmark export-vlm-sft --manifest <path> --out <dir>
 earthmark export-vlm-sft --synthetic --out <dir>
+earthmark build-vlm-sft --train-manifest <path> --out <dir>
+earthmark ingest-sw --out <dir>
+earthmark refresh-vectors --test-manifest <path>
+earthmark run-eval --checkpoint <path> --test-manifest <path> --out <dir>
 earthmark eval --pred <path> --ref <path> --out <path>
 ```
 
@@ -52,7 +56,7 @@ earthmark eval --pred <path> --ref <path> --out <path>
 
 ## Configuration
 
-Region metadata and role-labelled AOIs live in [`configs/regions/us_southwest.yaml`](configs/regions/us_southwest.yaml), loaded and validated by `earthmark.config.load_region_config` into `RegionConfig`, `ReliefConfig`, `VetoConfig`, `ProposerConfig`, and `PipelineConfig`. Default working roots are `data_v2/` and `runs_v2/` (both gitignored).
+Region metadata and role-labelled AOIs live in [`configs/regions/us_southwest.yaml`](configs/regions/us_southwest.yaml), loaded and validated by `earthmark.config.load_region_config` into `RegionConfig` and `AoiSpec`. Stage-specific thresholds live with their implementing modules (`FixedMetricConfig`, `VetoThresholds`, `VetoStack`). Default working roots are `data_v2/` and `runs_v2/` (both gitignored).
 
 ## Documentation
 

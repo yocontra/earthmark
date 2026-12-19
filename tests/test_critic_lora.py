@@ -18,7 +18,7 @@ from earthmark.critic import (
     LocalVLMCritic,
     MlxVlmLoraConfig,
     build_mlx_vlm_train_command,
-    export_unsloth_mlx_sft_dataset,
+    export_mlx_vlm_sft_dataset,
     prepare_mlx_vlm_dataset,
     run_mlx_vlm_lora_sft,
 )
@@ -66,7 +66,7 @@ def _make_sft(tmp_path: Path, count: int) -> tuple[Path, list[Path]]:
             }
         )
     out = tmp_path / "sft.jsonl"
-    export_unsloth_mlx_sft_dataset(records, out)
+    export_mlx_vlm_sft_dataset(records, out)
     return out, images
 
 

@@ -12,16 +12,11 @@ from pydantic import ValidationError
 import earthmark
 from earthmark.config import (
     AoiSpec,
-    PipelineConfig,
-    ProposerConfig,
     RegionConfig,
-    ReliefConfig,
-    VetoConfig,
     load_region_config,
 )
 from earthmark.geo import (
     bbox_around,
-    bbox_intersects,
     haversine_m,
     round_coords_for_public,
 )
@@ -106,19 +101,6 @@ def test_bbox_around_orders_lon_lat_and_scales_with_latitude() -> None:
 def test_bbox_around_rejects_invalid_inputs(lat: float, lon: float, buffer_m: float) -> None:
     with pytest.raises(ValueError, match=r"out of range|non-negative"):
         bbox_around(lat, lon, buffer_m)
-
-
-def test_bbox_intersects_detects_overlap_touch_and_separation() -> None:
-    base = (-112.0, 33.0, -111.0, 34.0)
-    assert bbox_intersects(base, (-111.5, 33.5, -110.0, 34.5))
-    assert bbox_intersects(base, (-111.0, 33.0, -110.0, 34.0))
-    assert not bbox_intersects(base, (-110.0, 33.0, -109.0, 34.0))
-    assert not bbox_intersects(base, (-111.5, 34.5, -110.5, 35.5))
-
-
-def test_bbox_intersects_rejects_malformed_boxes() -> None:
-    with pytest.raises(ValueError, match="four"):
-        bbox_intersects((0.0, 0.0, 1.0), (0.0, 0.0, 1.0, 1.0))
 
 
 def test_haversine_m_matches_known_distances() -> None:
@@ -361,45 +343,3 @@ def test_load_region_config_rejects_non_mapping_yaml(tmp_path: Path) -> None:
 def test_load_region_config_rejects_unknown_region_name(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         load_region_config(tmp_path / "does_not_exist.yaml")
-
-
-def test_relief_config_defaults_to_eight_unique_bands() -> None:
-    relief = ReliefConfig()
-    assert len(relief.bands) == 8
-    assert len(set(relief.bands)) == 8
-    with pytest.raises(ValidationError, match="unique"):
-        ReliefConfig(bands=("dem", "dem"))
-    with pytest.raises(ValidationError):
-        ReliefConfig(hillshade_azimuth_deg=360.0)
-    with pytest.raises(ValidationError):
-        ReliefConfig(svf_radius_m=0.0)
-
-
-def test_veto_and_proposer_config_validation() -> None:
-    veto = VetoConfig()
-    assert veto.max_slope_deg == 25.0
-    with pytest.raises(ValidationError, match="min_elevation_m"):
-        VetoConfig(min_elevation_m=5000.0, max_elevation_m=100.0)
-    with pytest.raises(ValidationError, match="min_area_m2"):
-        VetoConfig(min_area_m2=500.0, max_area_m2=100.0)
-
-    proposer = ProposerConfig()
-    assert proposer.tile_stride <= proposer.tile_size
-    with pytest.raises(ValidationError, match="tile_stride"):
-        ProposerConfig(tile_size=256, tile_stride=512)
-    with pytest.raises(ValidationError, match="greater than 0"):
-        ProposerConfig(tile_size=0)
-
-
-def test_pipeline_config_composes_region_and_stage_defaults() -> None:
-    region = _southwest()
-    pipeline = PipelineConfig(region=region)
-    assert pipeline.region == region
-    assert pipeline.relief == ReliefConfig()
-    assert pipeline.vetoes == VetoConfig()
-    assert pipeline.proposer == ProposerConfig()
-    assert pipeline.seed == 42
-    assert pipeline.data_root == "data_v2"
-    assert pipeline.runs_root == "runs_v2"
-    with pytest.raises(ValidationError):
-        PipelineConfig.model_validate({"region": region.model_dump(), "extra": 1})

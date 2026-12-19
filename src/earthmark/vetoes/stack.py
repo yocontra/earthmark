@@ -402,6 +402,9 @@ class VetoStack:
         if striping_ratio > t.max_striping_ratio:
             reasons.append("periodic_striping")
 
+        if (vectors is None) != (geometry is None):
+            msg = "vectors and geometry must be provided together"
+            raise ValueError(msg)
         if vectors is not None and geometry is not None:
             vector_reasons, vector_metrics = _vector_buffer_vetoes(vectors, geometry, t)
             reasons.extend(vector_reasons)

@@ -1,9 +1,3 @@
-data/
-runs/
-review/
-web/dist/
-review_site/
-paper/figures/examples/
 *.laz
 *.las
 *.tif
@@ -16,9 +10,6 @@ sites.parquet
 __pycache__/
 .venv
 *.egg-info/
-data_hires/
-runs_general/
-review_hires/
 data_v2/
 runs_v2/
 
@@ -34,8 +25,6 @@ build/
 .claude/
 .env
 .env.*
-!.env.example
-.mypy_cache/
 .ipynb_checkpoints/
 *.ipynb
 .idea/

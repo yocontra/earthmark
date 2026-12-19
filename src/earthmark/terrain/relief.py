@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy import ndimage
+
+from earthmark.arrays import fill_nonfinite_nearest
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -98,19 +100,7 @@ def _validate_resolution(resolution_m: float) -> float:
 
 def _fill_missing(values: FloatArray, valid: BoolArray) -> FloatArray:
     """Nearest-neighbour fill so local filters never see nodata walls."""
-    if valid.all():
-        return values.copy()
-    if not valid.any():
-        msg = "DEM has no valid cells"
-        raise ValueError(msg)
-    # scipy is untyped here; the overload with return_indices=True yields (2, H, W).
-    indices: Any = ndimage.distance_transform_edt(
-        ~valid, return_distances=False, return_indices=True
-    )
-    row_index = np.asarray(indices[0], dtype=np.intp)
-    col_index = np.asarray(indices[1], dtype=np.intp)
-    filled: FloatArray = np.asarray(values[row_index, col_index], dtype=np.float64)
-    return filled
+    return fill_nonfinite_nearest(values, valid, context="DEM")
 
 
 def _gaussian_lowpass(filled: FloatArray, resolution_m: float, scale_m: float) -> FloatArray:

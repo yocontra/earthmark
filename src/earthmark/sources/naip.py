@@ -11,13 +11,14 @@ import httpx
 import numpy as np
 from PIL import Image
 
+from earthmark.constants import USER_AGENT
+
 if TYPE_CHECKING:
     from earthmark.geo import BBox
 
 NAIP_EXPORT_URL: Final = (
     "https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPImagery/ImageServer/exportImage"
 )
-USER_AGENT: Final = "earthmark/0.2 (research)"
 
 
 def build_naip_export_url(

@@ -19,18 +19,6 @@ _NAME_PATTERN = re.compile(r"^[a-z0-9_]+$")
 
 type AoiRole = Literal["train", "val", "test", "negative_control"]
 type SensitivityLevel = Literal["public", "restricted", "sensitive"]
-type DeviceKind = Literal["auto", "cpu", "cuda", "mps"]
-
-RELIEF_BANDS: tuple[str, ...] = (
-    "dem",
-    "slope",
-    "hillshade",
-    "svf",
-    "positive_openness",
-    "negative_openness",
-    "slrm",
-    "local_relief",
-)
 
 
 class FrozenModel(BaseModel):
@@ -152,88 +140,6 @@ class RegionConfig(FrozenModel):
     def role_names(self, role: AoiRole) -> tuple[str, ...]:
         """Return AOI names assigned to a role in config order."""
         return tuple(name for name, aoi in self.aois.items() if aoi.role == role)
-
-
-class ReliefConfig(FrozenModel):
-    """Fixed-metric relief derivations and cross-section geometry."""
-
-    resolution_m: float = Field(default=0.5, gt=0.0)
-    bands: tuple[str, ...] = Field(default=RELIEF_BANDS, min_length=1)
-    hillshade_azimuth_deg: float = Field(default=315.0, ge=0.0, lt=360.0)
-    hillshade_altitude_deg: float = Field(default=45.0, gt=0.0, le=90.0)
-    svf_radius_m: float = Field(default=5.0, gt=0.0)
-    openness_radius_m: float = Field(default=5.0, gt=0.0)
-    slrm_radius_m: float = Field(default=5.0, gt=0.0)
-    local_relief_radius_m: float = Field(default=10.0, gt=0.0)
-    cross_section_length_m: float = Field(default=200.0, gt=0.0)
-
-    @field_validator("bands")
-    @classmethod
-    def validate_bands(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        if len(set(value)) != len(value):
-            msg = "relief bands must be unique"
-            raise ValueError(msg)
-        return value
-
-
-class VetoConfig(FrozenModel):
-    """Deterministic physics and GIS veto thresholds."""
-
-    max_slope_deg: float = Field(default=25.0, ge=0.0, le=90.0)
-    min_elevation_m: float = 300.0
-    max_elevation_m: float = 4_500.0
-    max_urban_fraction: float = Field(default=0.2, ge=0.0, le=1.0)
-    max_water_fraction: float = Field(default=0.2, ge=0.0, le=1.0)
-    water_buffer_m: float = Field(default=30.0, ge=0.0)
-    road_buffer_m: float = Field(default=15.0, ge=0.0)
-    mining_buffer_m: float = Field(default=100.0, ge=0.0)
-    min_distance_to_known_site_m: float = Field(default=50.0, ge=0.0)
-    min_area_m2: float = Field(default=100.0, gt=0.0)
-    max_area_m2: float = Field(default=100_000.0, gt=0.0)
-    require_public_land: bool = False
-
-    @model_validator(mode="after")
-    def validate_ranges(self) -> Self:
-        if self.min_elevation_m >= self.max_elevation_m:
-            msg = "min_elevation_m must be below max_elevation_m"
-            raise ValueError(msg)
-        if self.min_area_m2 >= self.max_area_m2:
-            msg = "min_area_m2 must be below max_area_m2"
-            raise ValueError(msg)
-        return self
-
-
-class ProposerConfig(FrozenModel):
-    """Candidate proposal tiling and scoring parameters."""
-
-    tile_size: int = Field(default=512, gt=0)
-    tile_stride: int = Field(default=256, gt=0)
-    top_k: int = Field(default=100, gt=0)
-    score_threshold: float = Field(default=0.05, ge=0.0, le=1.0)
-    nms_radius_m: float = Field(default=25.0, ge=0.0)
-    batch_size: int = Field(default=8, gt=0)
-    embedding_dim: int = Field(default=768, gt=0)
-    hard_negative_ratio: float = Field(default=3.0, gt=0.0)
-    device: DeviceKind = "auto"
-
-    @model_validator(mode="after")
-    def validate_tiling(self) -> Self:
-        if self.tile_stride > self.tile_size:
-            msg = "tile_stride must not exceed tile_size"
-            raise ValueError(msg)
-        return self
-
-
-class PipelineConfig(FrozenModel):
-    """End-to-end pipeline configuration composing region and stage settings."""
-
-    region: RegionConfig
-    relief: ReliefConfig = Field(default_factory=ReliefConfig)
-    vetoes: VetoConfig = Field(default_factory=VetoConfig)
-    proposer: ProposerConfig = Field(default_factory=ProposerConfig)
-    seed: int = Field(default=42, ge=0)
-    data_root: str = "data_v2"
-    runs_root: str = "runs_v2"
 
 
 def _resolve_region_path(name_or_path: str | Path) -> Path:

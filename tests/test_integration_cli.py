@@ -23,7 +23,7 @@ from earthmark.cli import app
 from earthmark.critic import (
     HYPOTHESIS_NAMES,
     LocalVLMCritic,
-    export_unsloth_mlx_sft_dataset,
+    export_mlx_vlm_sft_dataset,
     render_six_panel_plate,
 )
 from earthmark.evidence import EvidenceLedger, EvidenceRecord, export_public_catalog
@@ -269,7 +269,7 @@ def test_end_to_end_offline_pipeline(tmp_path: Path) -> None:
         "verdict": verdict.model_dump(),
         "context": "E2E candidate",
     }
-    count = export_unsloth_mlx_sft_dataset([record_payload], sft_path)
+    count = export_mlx_vlm_sft_dataset([record_payload], sft_path)
     assert count == 1
     lines = sft_path.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 1
@@ -336,7 +336,6 @@ def test_cli_info_reports_environment() -> None:
     assert "us_southwest" in output
     assert "Preserved labels" in output
     assert "mlx_vlm" in output
-    assert "mlx_tune" in output
 
 
 def test_cli_terrain_geotiff_writes_outputs(tmp_path: Path) -> None:

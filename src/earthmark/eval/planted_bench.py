@@ -1,4 +1,4 @@
-"""Planted calibration benchmark with structural protocols for Wave 2 terrain and vetoes."""
+"""Planted calibration benchmark with structural protocols for Stage 2 terrain and vetoes."""
 
 from __future__ import annotations
 
@@ -9,24 +9,28 @@ from typing import TYPE_CHECKING, Any, Protocol
 import cv2
 import numpy as np
 
+from earthmark.terrain.relief import METRIC_BAND_NAMES, FixedMetricConfig
+from earthmark.vetoes.stack import VetoThresholds
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
 type BoxPx = tuple[float, float, float, float]
 
-LRM_BAND_2M = 0
-LRM_BAND_6M = 1
-SUPPORT_BAND = 7
-MIN_STACK_BANDS = 8
-LRM_2M_CLIP_M = 1.5
-LRM_6M_CLIP_M = 3.0
-DEFAULT_SUPPORT_MAX_PTS_M2 = 25.0
+_METRIC_CONFIG = FixedMetricConfig()
+LRM_BAND_2M = METRIC_BAND_NAMES.index("lrm_2m")
+LRM_BAND_6M = METRIC_BAND_NAMES.index("lrm_6m")
+SUPPORT_BAND = METRIC_BAND_NAMES.index("support_log")
+MIN_STACK_BANDS = len(METRIC_BAND_NAMES)
+LRM_2M_CLIP_M = _METRIC_CONFIG.clips_m[0]
+LRM_6M_CLIP_M = _METRIC_CONFIG.clips_m[1]
+DEFAULT_SUPPORT_MAX_PTS_M2 = _METRIC_CONFIG.support_max_pts_m2
 NORMALIZED_CENTER = 0.5
 NORMALIZED_MIN_MEDIAN = 0.1
 NORMALIZED_MAX_MEDIAN = 0.9
 NORMALIZED_LOW_BOUND = -0.05
 NORMALIZED_HIGH_BOUND = 1.05
-MIN_SUPPORT_PTS_PER_M2 = 2.0
+MIN_SUPPORT_PTS_PER_M2 = VetoThresholds().min_support_pts_m2
 MIN_LRM_RESIDUAL_M = 0.18
 MAX_LRM_RESIDUAL_M = 0.27
 NOISE_SIGMA_FACTOR = 5.0
@@ -185,8 +189,8 @@ def baseline_relief_detector(
 
     When ``support_max_pts_m2`` is provided, band 7 is treated as
     ``log1p(pts/m^2) / log1p(support_max_pts_m2)`` normalized into [0, 1], matching
-    ``terrain.relief.derive_fixed_metric_stack``. When it is ``None``, band 7 is read as
-    raw ``log1p(pts/m^2)``.
+    ``earthmark.terrain.relief.derive_fixed_metric_stack``. When it is ``None``,
+    band 7 is read as raw ``log1p(pts/m^2)``.
     """
     if not resolution_m > 0.0:
         msg = f"resolution_m must be positive, got {resolution_m}"
@@ -402,11 +406,9 @@ def run_planted_calibration(
         density_tally.triggered += triggered
 
         feature_class = _feature_class_tallies(features, detections, tolerance_px)
-        for class_name, class_found in feature_class.items():
+        for class_name, (class_total, class_found) in feature_class.items():
             class_tally = _tally_for(class_tallies, class_name)
-            class_tally.positives += sum(
-                1 for feature in features if feature.class_name == class_name
-            )
+            class_tally.positives += class_total
             class_tally.found += class_found
 
     by_class = {
@@ -446,10 +448,14 @@ def _feature_class_tallies(
     features: Sequence[PlantedFeatureLike],
     detections: Sequence[BoxPx],
     tolerance_px: float,
-) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    class_names = sorted({feature.class_name for feature in features})
-    for class_name in class_names:
-        class_features = [feature for feature in features if feature.class_name == class_name]
-        counts[class_name] = _count_found_features(detections, class_features, tolerance_px)
-    return counts
+) -> dict[str, tuple[int, int]]:
+    grouped: dict[str, list[PlantedFeatureLike]] = {}
+    for feature in features:
+        grouped.setdefault(feature.class_name, []).append(feature)
+    return {
+        class_name: (
+            len(class_features),
+            _count_found_features(detections, class_features, tolerance_px),
+        )
+        for class_name, class_features in sorted(grouped.items())
+    }

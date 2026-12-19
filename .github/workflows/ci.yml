@@ -23,4 +23,4 @@ jobs:
           enable-cache: true
       - run: uv sync --frozen --all-extras
       - run: uv run prek run --all-files
-      - run: uv run --extra frontier pytest
+      - run: uv run pytest

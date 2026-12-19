@@ -32,7 +32,6 @@ class TransferSource:
     source_url: str
     license_url: str
     attribution: str
-    notes: str = ""
 
 
 TRANSFER_SOURCES: Final[dict[str, TransferSource]] = {
@@ -46,7 +45,6 @@ TRANSFER_SOURCES: Final[dict[str, TransferSource]] = {
         source_url="https://github.com/EarthObservation/adaf",
         license_url="https://www.apache.org/licenses/LICENSE-2.0",
         attribution="EarthObservation ADAF contributors / Discovery Programme",
-        notes="Ireland ALS archaeological feature detection dataset and tooling.",
     ),
     "chactun_maya": TransferSource(
         key="chactun_maya",
@@ -58,7 +56,6 @@ TRANSFER_SOURCES: Final[dict[str, TransferSource]] = {
         source_url="https://doi.org/10.6084/m9.figshare.22202395",
         license_url="https://creativecommons.org/licenses/by/4.0/",
         attribution="Chactun Lidar archaeological project (Figshare)",
-        notes="480x480 building, platform, and aguada masks with lidar visualisations.",
     ),
     "historic_england_aim_uk": TransferSource(
         key="historic_england_aim_uk",
@@ -70,7 +67,6 @@ TRANSFER_SOURCES: Final[dict[str, TransferSource]] = {
         source_url=HE_AIM_FEATURESERVER,
         license_url=("https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/"),
         attribution="Historic England (Open Government Licence v3.0)",
-        notes="Aerial Investigation Mapping features; weak external supervision only.",
     ),
 }
 
@@ -90,14 +86,9 @@ def load_preserved_southwest_labels(path: Path) -> geopandas.GeoDataFrame:
     gdf = gdf.loc[~gdf.geometry.is_empty].reset_index(drop=True)
     if gdf.empty:
         return cast("geopandas.GeoDataFrame", gdf)
-    repaired: list[BaseGeometry | None] = []
-    for geometry in gdf.geometry:
-        if geometry is None or geometry.is_empty:
-            repaired.append(None)
-        elif geometry.is_valid:
-            repaired.append(geometry)
-        else:
-            repaired.append(make_valid(geometry))
+    repaired: list[BaseGeometry] = [
+        geometry if geometry.is_valid else make_valid(geometry) for geometry in gdf.geometry
+    ]
     repaired_series = geopandas.GeoSeries(repaired, index=gdf.index, crs=gdf.crs)
     keep = ~repaired_series.isna() & ~repaired_series.is_empty
     if not bool(keep.all()):

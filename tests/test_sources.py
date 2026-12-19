@@ -206,43 +206,6 @@ async def test_us3dep_query_raises_query_error_on_http_error() -> None:
     assert exc_info.value.status == 404
 
 
-async def test_us3dep_list_s3_prefixes_paginates_unsigned() -> None:
-    requests: list[httpx.Request] = []
-    first_body = (
-        '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
-        "<IsTruncated>true</IsTruncated>"
-        "<CommonPrefixes><Prefix>AZ_NorthCentral_B23/</Prefix></CommonPrefixes>"
-        "<CommonPrefixes><Prefix>AZ_MaricopaPinal_2020_B20/</Prefix></CommonPrefixes>"
-        "<NextContinuationToken>next-page</NextContinuationToken>"
-        "</ListBucketResult>"
-    )
-    second_body = (
-        '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
-        "<IsTruncated>false</IsTruncated>"
-        "<CommonPrefixes><Prefix>UT_Central/</Prefix></CommonPrefixes>"
-        "</ListBucketResult>"
-    )
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        body = first_body if request.url.params.get("continuation-token") is None else second_body
-        return httpx.Response(
-            200,
-            content=body.encode(),
-            headers={"content-type": "application/xml"},
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        prefixes = await US3DEP(client=client).list_s3_prefixes()
-
-    assert prefixes == ["AZ_MaricopaPinal_2020_B20", "AZ_NorthCentral_B23", "UT_Central"]
-    assert len(requests) == 2
-    assert requests[0].url.params.get("list-type") == "2"
-    assert requests[0].url.params.get("delimiter") == "/"
-    assert "authorization" not in requests[0].headers
-    assert requests[1].url.params.get("continuation-token") == "next-page"
-
-
 async def test_us3dep_download_streams_atomically_and_reuses_cache(tmp_path: Path) -> None:
     data = b"laz-bytes" * 64
     requests: list[httpx.Request] = []
@@ -456,7 +419,6 @@ def test_veto_layers_container_lookup_and_total() -> None:
     assert layers.by_name("water") == layers.water
     assert layers.by_name("powerlines") == []
     assert layers.by_name("mines") == []
-    assert layers.total_features == 3
     with pytest.raises(KeyError, match="unknown veto layer"):
         layers.by_name("nope")
 
@@ -521,7 +483,6 @@ def test_load_veto_layers_from_dir_reprojects_supported_formats(tmp_path: Path) 
     assert len(layers.water) == 1
     assert len(layers.powerlines) == 1
     assert len(layers.mines) == 1
-    assert layers.total_features == 5
 
     transformer = Transformer.from_crs("EPSG:4326", "EPSG:32612", always_xy=True)
     expected_minx, expected_miny = transformer.transform(-111.0, 33.0)

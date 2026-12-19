@@ -26,7 +26,6 @@ CLASS_NAMES: tuple[str, ...] = (
 )
 AERIAL_CHANNELS = 4
 AERIAL_DROPOUT = 0.30
-DINOV3_SAT493M_BACKBONE = "vit_large_patch16_dinov3.sat493m"
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,12 +89,8 @@ class DualStreamProposer(nn.Module):
         if not 0.0 <= aerial_dropout <= 1.0:
             msg = f"aerial_dropout must be in [0, 1], got {aerial_dropout}"
             raise ValueError(msg)
-        self.terrain_backbone = terrain_backbone
-        self.aerial_backbone = aerial_backbone
         self.in_channels = in_channels
         self.aerial_channels = aerial_channels
-        self.num_classes = num_classes
-        self.hidden_dim = hidden_dim
         self.aerial_dropout = aerial_dropout
         self.terrain_encoder = TerrainEncoder(
             terrain_backbone,
@@ -119,17 +114,21 @@ class DualStreamProposer(nn.Module):
         self.aerial_lateral = nn.ModuleList(
             nn.Conv2d(channels, hidden_dim, kernel_size=1) for channels in self.aerial_channels_list
         )
-        self.fusion_gates = nn.ModuleList(
-            nn.Sequential(
-                nn.Conv2d(2 * hidden_dim, hidden_dim, kernel_size=3, padding=1),
-                nn.GELU(),
-                nn.Conv2d(hidden_dim, hidden_dim, kernel_size=1),
+        self.fusion_gates = (
+            nn.ModuleList(
+                nn.Sequential(
+                    nn.Conv2d(2 * hidden_dim, hidden_dim, kernel_size=3, padding=1),
+                    nn.GELU(),
+                    nn.Conv2d(hidden_dim, hidden_dim, kernel_size=1),
+                )
+                for _ in self.terrain_channels
             )
-            for _ in self.terrain_channels
+            if self.aerial_encoder is not None
+            else nn.ModuleList()
         )
         self.smooth = nn.ModuleList(
             nn.Conv2d(hidden_dim, hidden_dim, kernel_size=3, padding=1)
-            for _ in self.terrain_channels
+            for _ in self.terrain_channels[:-1]
         )
         self.head = nn.Sequential(
             nn.Conv2d(hidden_dim, hidden_dim, kernel_size=3, padding=1),
@@ -178,7 +177,7 @@ class DualStreamProposer(nn.Module):
         fused_levels: list[Tensor] = []
         for index, terrain_feature in enumerate(terrain_features):
             terrain_projected = cast("Tensor", self.terrain_lateral[index](terrain_feature))
-            if aerial_projected is None or not aerial_sizes:
+            if aerial_projected is None:
                 fused_levels.append(terrain_projected)
                 continue
             aerial_index = _nearest_level_index(

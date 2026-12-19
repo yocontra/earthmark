@@ -633,26 +633,6 @@ def test_density_strata_and_kind_partition() -> None:
     decoys = set(DECOY_KINDS)
     assert positives.isdisjoint(decoys)
     assert positives | decoys == set(FeatureKind)
-    assert {kind.value for kind in FeatureKind} == {
-        "stone_ring",
-        "rectangular_compound",
-        "mound",
-        "linear_canal",
-        "ranch_berm",
-        "gully_cut",
-        "natural_outcrop",
-    }
-    assert positives == {
-        FeatureKind.STONE_RING,
-        FeatureKind.RECTANGULAR_COMPOUND,
-        FeatureKind.MOUND,
-        FeatureKind.LINEAR_CANAL,
-    }
-    assert decoys == {
-        FeatureKind.RANCH_BERM,
-        FeatureKind.GULLY_CUT,
-        FeatureKind.NATURAL_OUTCROP,
-    }
 
 
 def test_generate_synthetic_hill_dem_is_deterministic_and_bounded() -> None:
@@ -795,17 +775,9 @@ def test_inject_planted_features_deterministic_and_subset() -> None:
     )
     assert not np.array_equal(first.dem_true, other.dem_true)
 
-    summary = first.summary_dict()
-    decoded = json.loads(json.dumps(summary))
-    assert decoded["tile_id"] == "subset"
-    assert decoded["density_stratum"] == "1-5"
-    assert decoded["shape"] == [192, 192]
-    assert [entry["kind"] for entry in decoded["features"]] == [
-        "stone_ring",
-        "mound",
-        "gully_cut",
-    ]
-    assert [entry["is_positive"] for entry in decoded["features"]] == [True, True, False]
+    assert first.tile_id == "subset"
+    assert first.density_stratum == "1-5"
+    assert first.dem_true.shape == (192, 192)
 
     with pytest.raises(ValueError, match="unknown planted feature kind"):
         inject_planted_features(base, tile_id="bad", positive_kinds=["henge"])

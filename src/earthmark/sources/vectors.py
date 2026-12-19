@@ -51,17 +51,6 @@ class VetoLayers:
             msg = f"unknown veto layer {name!r}; expected one of {', '.join(sorted(layers))}"
             raise KeyError(msg) from None
 
-    @property
-    def total_features(self) -> int:
-        """Total number of geometries across every layer."""
-        return (
-            len(self.roads)
-            + len(self.buildings)
-            + len(self.water)
-            + len(self.powerlines)
-            + len(self.mines)
-        )
-
 
 def build_overpass_query(bbox: BBox, *, timeout_s: int = 30) -> str:
     """Build an Overpass QL query for the five veto feature families."""

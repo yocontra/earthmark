@@ -46,7 +46,7 @@ aois:
     role: val
     sensitivity: public
 
-  # Training sites (public coordinates preserved from v1 az_hires).
+  # Training sites (public coordinates).
   perry_mesa:
     bbox: [-112.035861, 34.191017, -112.014139, 34.208983]
     role: train

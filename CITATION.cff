@@ -1,18 +1,18 @@
 cff-version: 1.2.0
 message: "If you use this software or its evaluation harness, cite it as below."
-title: "Earthmark: open LiDAR candidate detector for ancestral earthworks in the US Southwest"
+title: "Earthmark v2: physics-first detection of ancestral earthworks in the US Southwest"
 abstract: >-
-  Earthmark is an open, reproducible pipeline that converts public 1 m USGS 3DEP
-  terrain into bare-earth derivatives, screens them with a label-efficient patch
-  classifier and context U-Net, and packages candidate locations for desk review.
-  The Arizona pilot is a negative result: held-out detection AP is 0.00287 on four
-  weak labels, with 157 false positives and no field confirmation. It is a candidate
-  detector, not an archaeological authority.
+  Earthmark v2 is a local, deterministic five-stage pipeline for detecting
+  ancestral archaeological earthworks in public USGS 3DEP terrain and NAIP
+  imagery. It combines fixed-metric terrain encoding, cross-view self-supervised
+  pretraining, a dual-stream proposer, a zero-ML physics and GIS veto stack, a
+  local multimodal critic, site-disjoint evaluation, planted-feature calibration,
+  and a hash-sealed evidence ledger.
 type: software
 authors:
   - name: "Earthmark contributors"
-version: "0.1.0"
-date-released: "2026-11-24"
+version: "0.2.0"
+date-released: "2026-12-19"
 license: "Apache-2.0"
 keywords:
   - lidar
@@ -30,4 +30,4 @@ references:
         given-names: "Masato"
     year: 2024
     doi: "10.1073/pnas.2407652121"
-    notes: "Closest prior work; 303 field-confirmed geoglyphs. No parity is claimed."
+    notes: "Related prior work in remote-sensing archaeology; no parity is claimed."

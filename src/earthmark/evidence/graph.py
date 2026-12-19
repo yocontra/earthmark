@@ -77,7 +77,7 @@ class EvidenceRecord(FrozenModel):
 
     def sealed(self) -> bool:
         """Return whether the record carries a non-empty seal string."""
-        return bool(self.record_seal)
+        return bool(self.record_seal.strip())
 
     def verify_seal(self) -> bool:
         """Return whether the stored seal matches the recomputed content seal."""
@@ -113,7 +113,7 @@ class EvidenceLedger:
         return sealed
 
     def read_all(self, *, verify: bool = True) -> list[EvidenceRecord]:
-        """Read every record, failing closed when a line is malformed or tampered."""
+        """Read records, ignoring blank lines and failing closed on bad or tampered lines."""
         if not self._path.exists():
             return []
         records: list[EvidenceRecord] = []

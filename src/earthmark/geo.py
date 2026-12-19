@@ -3,10 +3,6 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from collections.abc import Sequence
 
 type BBox = tuple[float, float, float, float]
 type LatLon = tuple[float, float]
@@ -35,14 +31,6 @@ def bbox_around(lat: float, lon: float, buffer_m: float) -> BBox:
     cos_lat = max(math.cos(math.radians(lat)), 1e-6)
     dlon = buffer_m / (METERS_PER_DEGREE_LAT * cos_lat)
     return (lon - dlon, lat - dlat, lon + dlon, lat + dlat)
-
-
-def bbox_intersects(a: Sequence[float], b: Sequence[float]) -> bool:
-    """Return True when two lon/lat bounding boxes overlap or touch."""
-    if len(a) != 4 or len(b) != 4:
-        msg = f"bounding boxes must have exactly four coordinates, got {len(a)} and {len(b)}"
-        raise ValueError(msg)
-    return not (a[2] < b[0] or b[2] < a[0] or a[3] < b[1] or b[3] < a[1])
 
 
 def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
