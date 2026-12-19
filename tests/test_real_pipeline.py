@@ -286,6 +286,80 @@ def test_cli_train_with_ssl_checkpoint_and_hard_negatives(tmp_path: Path) -> Non
     assert float(cast("float", metrics["hard_negatives"])) >= 0.0
 
 
+def test_cli_train_filters_oversized_positive_masks(tmp_path: Path) -> None:
+    """max_pos_fg_fraction drops flood-tile positives while keeping localized masks."""
+    manifest_dir = tmp_path / "mask_train"
+    manifest_dir.mkdir()
+    dem = _ring_dem(64, ring_radius_m=10.0)
+    terrain = derive_fixed_metric_stack(dem, RESOLUTION_M)
+    specs = (
+        ("train", "pos_local", True, "localized"),
+        ("train", "pos_flood", True, "flood"),
+        ("train", "neg_train", False, "empty"),
+        ("val", "neg_val", False, "empty"),
+    )
+    entries: list[dict[str, object]] = []
+    for index, (split, sample_id, positive, mask_kind) in enumerate(specs):
+        fg_mask = np.zeros((64, 64), dtype=np.float32)
+        class_mask = np.zeros((64, 64), dtype=np.int64)
+        if mask_kind == "localized":
+            fg_mask[24:40, 24:40] = 1.0
+            class_mask[24:40, 24:40] = 1
+        elif mask_kind == "flood":
+            fg_mask[:, :] = 1.0
+            class_mask[:, :] = 1
+        terrain_path = manifest_dir / f"terrain_{index}.npy"
+        fg_path = manifest_dir / f"fg_{index}.npy"
+        class_path = manifest_dir / f"class_{index}.npy"
+        np.save(terrain_path, terrain.astype(np.float32))
+        np.save(fg_path, fg_mask)
+        np.save(class_path, class_mask)
+        entries.append(
+            {
+                "split": split,
+                "sample_id": sample_id,
+                "site_id": f"site_{index}",
+                "terrain": terrain_path.name,
+                "fg_mask": fg_path.name,
+                "class_mask": class_path.name,
+                "is_positive": positive,
+                "mean_slope_deg": 2.0 + index,
+                "mean_elevation_m": 1000.0,
+                "curvature_std": 0.1,
+            }
+        )
+    manifest = manifest_dir / "manifest.json"
+    write_json(manifest, entries)
+    out = tmp_path / "mask_train_out"
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "train",
+            "--manifest",
+            str(manifest),
+            "--max-pos-fg-fraction",
+            "0.45",
+            "--device",
+            "cpu",
+            "--batch-size",
+            "2",
+            "--backbone",
+            "resnet18",
+            "--hidden-dim",
+            "8",
+            "--epochs",
+            "1",
+            "--out",
+            str(out),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    history = _read_json_object(out / "history.json")
+    assert int(cast("int", history["excluded_oversized_positives"])) == 1
+    assert int(cast("int", history["train_samples"])) == 2
+
+
 def test_cli_planted_bench_with_checkpoint(tmp_path: Path) -> None:
     """Planted bench CLI decodes boxes with a trained proposer checkpoint offline."""
     checkpoint = _save_proposer_checkpoint(tmp_path / "proposer.pt", hidden_dim=16)
@@ -382,8 +456,9 @@ def test_cli_build_vlm_sft_from_synthetic_train_manifest(tmp_path: Path) -> None
         entry = _as_dict(record)
         context = cast("str", entry["context"])
         assert "positive=" not in context
+        assert "site=" not in context
+        assert "candidate=" not in context
         for token in (
-            "site=",
             "max_delta_z_m=",
             "mean_rim_relief_m=",
             "interior_delta_z_m=",
@@ -391,6 +466,8 @@ def test_cli_build_vlm_sft_from_synthetic_train_manifest(tmp_path: Path) -> None
             "mean_slope_deg=",
             "support_pts_m2=",
             "lrm_max_residual_m=",
+            "mean_elevation_m=",
+            "curvature_std=",
         ):
             assert token in context
         assert re.search(r"max_delta_z_m=-?\d+\.\d{3}", context)
@@ -398,6 +475,8 @@ def test_cli_build_vlm_sft_from_synthetic_train_manifest(tmp_path: Path) -> None
         assert re.search(r"mean_slope_deg=\d+\.\d{2}", context)
         assert re.search(r"support_pts_m2=\d+\.\d{2}", context)
         assert re.search(r"lrm_max_residual_m=-?\d+\.\d{3}", context)
+        assert re.search(r"mean_elevation_m=-?\d+\.\d", context)
+        assert re.search(r"curvature_std=\d+\.\d{4}", context)
         verdict = _as_dict(entry["verdict"])
         observations = [cast("str", item) for item in _as_list(verdict["evidence_observations"])]
         assert observations
@@ -410,6 +489,8 @@ def test_cli_build_vlm_sft_from_synthetic_train_manifest(tmp_path: Path) -> None
             "mean_slope_deg=",
             "support_pts_m2=",
             "lrm_max_residual_m=",
+            "mean_elevation_m=",
+            "curvature_std=",
         ):
             assert token in observation_text
         assert re.search(r"max_delta_z_m=-?\d+\.\d{3}", observation_text)
@@ -418,10 +499,18 @@ def test_cli_build_vlm_sft_from_synthetic_train_manifest(tmp_path: Path) -> None
         assert re.search(r"closure_ratio=\d+\.\d{2}", observation_text)
         assert re.search(r"mean_slope_deg=\d+\.\d{2}", observation_text)
         assert re.search(r"support_pts_m2=\d+\.\d{2}", observation_text)
+        assert re.search(r"lrm_max_residual_m=-?\d+\.\d{3}", observation_text)
+        assert re.search(r"mean_elevation_m=-?\d+\.\d", observation_text)
+        assert re.search(r"curvature_std=\d+\.\d{4}", observation_text)
+        assert "site=" not in observation_text
+        assert "candidate=" not in observation_text
+        assert "positive=" not in observation_text
         assert "concrete panel-by-panel observation" not in observation_text
         assert "<specific" not in observation_text
         falsifying = cast("str", verdict["falsifying_check"])
-        assert str(entry["site_id"]) in falsifying
+        assert "site=" not in falsifying
+        assert "candidate=" not in falsifying
+        assert "positive=" not in falsifying
         assert "closure_ratio=" in falsifying
         image_paths = _as_list(entry["images"])
         assert len(image_paths) == 1
@@ -451,11 +540,118 @@ def test_cli_build_vlm_sft_from_synthetic_train_manifest(tmp_path: Path) -> None
         roles = [_as_dict(message)["role"] for message in messages]
         assert roles == ["system", "user", "assistant"]
         user_content = cast("str", _as_dict(messages[1])["content"])
-        assert "positive=" not in user_content
-        assert "max_delta_z_m=" in user_content
-        assert "lrm_max_residual_m=" in user_content
-        verdict = _as_dict(json.loads(cast("str", _as_dict(messages[2])["content"])))
+        assistant_content = cast("str", _as_dict(messages[2])["content"])
+        for content in (user_content, assistant_content):
+            assert "site=" not in content
+            assert "candidate=" not in content
+            assert "positive=" not in content
+        for token in (
+            "max_delta_z_m=",
+            "mean_rim_relief_m=",
+            "interior_delta_z_m=",
+            "closure_ratio=",
+            "mean_slope_deg=",
+            "support_pts_m2=",
+            "lrm_max_residual_m=",
+            "mean_elevation_m=",
+            "curvature_std=",
+        ):
+            assert token in user_content
+        verdict = _as_dict(json.loads(assistant_content))
         assert verdict["backend"] == "plate_sft"
+
+
+def test_build_vlm_sft_hard_decoys_cover_all_negative_hypotheses(tmp_path: Path) -> None:
+    """hard_decoys adds calibrated plates across all four non-archaeological hypotheses."""
+    manifest_dir = tmp_path / "decoy_train"
+    manifest_dir.mkdir()
+    dem = _ring_dem(64, ring_radius_m=10.0)
+    entries: dict[str, list[dict[str, object]]] = {"train": [], "val": []}
+    for role, site_id, positive in (
+        ("train", "pos_decoy", True),
+        ("train", "neg_decoy", False),
+    ):
+        paths = _write_npy_tile(manifest_dir, site_id, dem=dem, positive=positive)
+        entries[role].append(
+            {
+                "site_id": site_id,
+                "sample_id": site_id,
+                "role": role,
+                "resolution_m": RESOLUTION_M,
+                **paths,
+                "aerial": None,
+                "is_positive": positive,
+                "references": [],
+                "notes": site_id,
+            }
+        )
+    manifest = manifest_dir / "train_manifest.json"
+    write_json(manifest, entries)
+    out = tmp_path / "decoy_sft"
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "build-vlm-sft",
+            "--train-manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--max-pos",
+            "1",
+            "--max-neg",
+            "1",
+            "--hard-decoys",
+            "4",
+            "--seed",
+            "7",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    payload = _read_json_object(out / "sft_manifest.json")
+    assert int(cast("int", payload["count"])) == 6
+    records = [_as_dict(item) for item in _as_list(payload["records"])]
+    decoys = [record for record in records if str(record["candidate_id"]).startswith("hard_decoy_")]
+    assert len(decoys) == 4
+    expected_hypotheses = {
+        "modern_ranching_or_mining",
+        "hydrology_or_drainage",
+        "natural_geology",
+        "lidar_artifact",
+    }
+    assert {str(record["hypothesis"]) for record in decoys} == expected_hypotheses
+    metric_tokens = (
+        "max_delta_z_m=",
+        "mean_rim_relief_m=",
+        "interior_delta_z_m=",
+        "closure_ratio=",
+        "mean_slope_deg=",
+        "support_pts_m2=",
+        "lrm_max_residual_m=",
+        "mean_elevation_m=",
+        "curvature_std=",
+    )
+    for record in decoys:
+        assert bool(record["is_positive"]) is False
+        verdict = _as_dict(record["verdict"])
+        assert verdict["winning_hypothesis"] == record["hypothesis"]
+        assert verdict["winning_hypothesis"] in expected_hypotheses
+        calibrated = float(cast("float", verdict["calibrated_arch_prob"]))
+        assert 0.08 <= calibrated <= 0.22
+        context = cast("str", record["context"])
+        for forbidden in ("site=", "candidate=", "positive="):
+            assert forbidden not in context
+        for token in metric_tokens:
+            assert token in context
+        observation_text = " ".join(
+            cast("str", item) for item in _as_list(verdict["evidence_observations"])
+        )
+        for token in metric_tokens:
+            assert token in observation_text
+        assert "site=" not in observation_text
+        assert "candidate=" not in observation_text
+        for image_path in _as_list(record["images"]):
+            assert Path(cast("str", image_path)).is_file()
 
 
 def test_cli_run_eval_offline_end_to_end(
@@ -666,6 +862,22 @@ def test_cli_run_eval_offline_end_to_end(
     assert int(cast("int", summary["evidence_records"])) == 3
     assert int(cast("int", summary["public_catalog_records"])) == 2
     assert int(cast("int", summary["public_catalog_withheld"])) == 1
+    proposer_only = _as_dict(summary["proposer_only_metrics"])
+    assert int(cast("int", proposer_only["n_decoded_test"])) == 2
+    assert int(cast("int", proposer_only["n_decoded_negative_control"])) == 1
+    assert int(cast("int", proposer_only["n_matched"])) == 2
+    assert float(cast("float", proposer_only["recall"])) == pytest.approx(1.0)
+    assert float(cast("float", proposer_only["precision"])) == pytest.approx(1.0)
+    assert float(cast("float", proposer_only["negative_control_fp_per_km2"])) == pytest.approx(
+        1.0 / expected_tile_area_km2
+    )
+    post_critic = _as_dict(summary["post_critic_metrics"])
+    assert int(cast("int", post_critic["n_surviving_test"])) == 0
+    assert int(cast("int", post_critic["n_surviving_negative_control"])) == 0
+    assert int(cast("int", post_critic["n_matched"])) == 0
+    assert float(cast("float", post_critic["recall"])) == pytest.approx(0.0)
+    assert float(cast("float", post_critic["precision"])) == pytest.approx(0.0)
+    assert float(cast("float", post_critic["negative_control_fp_per_km2"])) == pytest.approx(0.0)
     by_site = _as_dict(summary["by_site"])
     assert set(by_site) == {"test_public_ring", "test_restricted_ring", "neg_control_ring"}
     for site_id in ("test_public_ring", "test_restricted_ring"):
@@ -677,6 +889,7 @@ def test_cli_run_eval_offline_end_to_end(
         assert int(cast("int", site["n_critic_verdicts"])) == 0
         assert int(cast("int", site["n_critic_failures"])) == 0
         assert float(cast("float", site["max_score"])) == pytest.approx(0.91)
+        assert site["veto_reasons"] == []
     negative = _as_dict(by_site["neg_control_ring"])
     assert negative["role"] == "negative_control"
     assert int(cast("int", negative["n_decoded"])) == 1
@@ -684,6 +897,7 @@ def test_cli_run_eval_offline_end_to_end(
     assert int(cast("int", negative["n_matched"])) == 0
     assert int(cast("int", negative["n_critic_verdicts"])) == 0
     assert float(cast("float", negative["max_score"])) == pytest.approx(0.91)
+    assert negative["veto_reasons"] == []
 
 
 def test_run_site_evaluation_handles_critic_value_error(
@@ -837,7 +1051,11 @@ def test_run_site_evaluation_handles_critic_value_error(
     assert any(expected_warning in record.message for record in caplog.records)
     assert len(seen_contexts) == 2
     for context in seen_contexts:
-        assert "candidate=" in context
+        assert "site=" not in context
+        assert "candidate=" not in context
+        assert "positive=" not in context
+        assert "test_a_ring" not in context
+        assert "test_b_ring" not in context
         assert "class=enclosure" in context
         assert "score=0.910" in context
         for token in (
@@ -848,6 +1066,8 @@ def test_run_site_evaluation_handles_critic_value_error(
             "mean_slope_deg=",
             "support_pts_m2=",
             "lrm_max_residual_m=",
+            "mean_elevation_m=",
+            "curvature_std=",
         ):
             assert token in context
         assert re.search(r"max_delta_z_m=-?\d+\.\d{3}", context)
@@ -855,14 +1075,30 @@ def test_run_site_evaluation_handles_critic_value_error(
         assert re.search(r"mean_slope_deg=\d+\.\d{2}", context)
         assert re.search(r"support_pts_m2=\d+\.\d{2}", context)
         assert re.search(r"lrm_max_residual_m=-?\d+\.\d{3}", context)
+        assert re.search(r"mean_elevation_m=-?\d+\.\d", context)
+        assert re.search(r"curvature_std=\d+\.\d{4}", context)
     site_breakdown = _as_dict(persisted["by_site"])
     assert set(site_breakdown) == {"test_a_ring", "test_b_ring"}
     site_a = _as_dict(site_breakdown["test_a_ring"])
     assert int(cast("int", site_a["n_critic_failures"])) == 1
     assert int(cast("int", site_a["n_critic_verdicts"])) == 0
+    assert site_a["veto_reasons"] == []
     site_b = _as_dict(site_breakdown["test_b_ring"])
     assert int(cast("int", site_b["n_critic_verdicts"])) == 1
     assert int(cast("int", site_b["n_matched"])) == 1
+    assert site_b["veto_reasons"] == []
+    proposer_only = _as_dict(persisted["proposer_only_metrics"])
+    assert int(cast("int", proposer_only["n_decoded_test"])) == 2
+    assert int(cast("int", proposer_only["n_decoded_negative_control"])) == 0
+    assert int(cast("int", proposer_only["n_matched"])) == 2
+    assert float(cast("float", proposer_only["recall"])) == pytest.approx(1.0)
+    assert float(cast("float", proposer_only["precision"])) == pytest.approx(1.0)
+    post_critic = _as_dict(persisted["post_critic_metrics"])
+    assert int(cast("int", post_critic["n_surviving_test"])) == 0
+    assert int(cast("int", post_critic["n_surviving_negative_control"])) == 0
+    assert int(cast("int", post_critic["n_matched"])) == 0
+    assert float(cast("float", post_critic["recall"])) == pytest.approx(0.0)
+    assert float(cast("float", post_critic["precision"])) == pytest.approx(0.0)
     ledger = EvidenceLedger(out / "evidence.jsonl")
     records = ledger.read_all(verify=True)
     assert len(records) == 2
