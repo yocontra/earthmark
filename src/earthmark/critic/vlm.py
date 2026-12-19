@@ -295,9 +295,19 @@ def _verdict_decoding_schema() -> dict[str, object]:
             "calibrated_arch_prob": dict(unit_score_schema),
             "evidence_observations": {
                 "type": "array",
-                "items": {"type": "string"},
+                "minItems": 1,
+                "maxItems": 3,
+                "items": {
+                    "type": "string",
+                    "maxLength": 220,
+                    "pattern": r"^[\x20-\x7E]*$",
+                },
             },
-            "falsifying_check": {"type": "string"},
+            "falsifying_check": {
+                "type": "string",
+                "maxLength": 260,
+                "pattern": r"^[\x20-\x7E]*$",
+            },
         },
         "required": [
             "scores",
