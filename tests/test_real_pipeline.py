@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any, cast
 
 import anyio
 import geopandas
+import httpx
 import numpy as np
 import pytest
 import torch
@@ -18,11 +20,18 @@ from typer.testing import CliRunner
 from earthmark.cli import app
 from earthmark.evidence import EvidenceLedger
 from earthmark.jsonio import read_json, write_json
-from earthmark.models import DinoCVModel, DualStreamProposer, ProposerBox, SiteTileSample
+from earthmark.models import (
+    CLASS_NAMES,
+    DinoCVModel,
+    DualStreamProposer,
+    ProposerBox,
+    SiteTileSample,
+    assert_site_disjoint,
+)
 from earthmark.pipeline import SitePlan, cluster_label_polygons, split_leakage_polygons
 from earthmark.pipeline import infer as infer_module
 from earthmark.pipeline import ingest as ingest_module
-from earthmark.pipeline.infer import load_ssl_encoder_weights
+from earthmark.pipeline.infer import build_planted_aug_samples, load_ssl_encoder_weights
 from earthmark.pipeline.ingest import (
     build_ept_dfm_pipeline,
     find_matching_ept_urls,
@@ -371,6 +380,30 @@ def test_cli_build_vlm_sft_from_synthetic_train_manifest(tmp_path: Path) -> None
     for record in records:
         entry = _as_dict(record)
         verdict = _as_dict(entry["verdict"])
+        observations = [cast("str", item) for item in _as_list(verdict["evidence_observations"])]
+        assert observations
+        observation_text = " ".join(observations)
+        for token in (
+            "max_delta_z_m=",
+            "mean_rim_relief_m=",
+            "interior_delta_z_m=",
+            "closure_ratio=",
+            "mean_slope_deg=",
+            "support_pts_m2=",
+            "lrm_max_residual_m=",
+        ):
+            assert token in observation_text
+        assert re.search(r"max_delta_z_m=-?\d+\.\d{3}", observation_text)
+        assert re.search(r"mean_rim_relief_m=-?\d+\.\d{3}", observation_text)
+        assert re.search(r"interior_delta_z_m=-?\d+\.\d{3}", observation_text)
+        assert re.search(r"closure_ratio=\d+\.\d{2}", observation_text)
+        assert re.search(r"mean_slope_deg=\d+\.\d{2}", observation_text)
+        assert re.search(r"support_pts_m2=\d+\.\d{2}", observation_text)
+        assert "concrete panel-by-panel observation" not in observation_text
+        assert "<specific" not in observation_text
+        falsifying = cast("str", verdict["falsifying_check"])
+        assert str(entry["site_id"]) in falsifying
+        assert "closure_ratio=" in falsifying
         image_paths = _as_list(entry["images"])
         assert len(image_paths) == 1
         image_path = Path(cast("str", image_paths[0]))
@@ -948,3 +981,234 @@ async def test_skip_ql1_disables_test_aoi_ql1_fetching(
     )
     assert rasters.source_mode == "dem_1m_cog"
     assert calls == ["cog"]
+
+
+@pytest.mark.parametrize(
+    ("failure_mode", "status", "body"),
+    [
+        ("status", 406, b"<html>406 Not Acceptable</html>"),
+        ("status", 200, b"<html>Overpass error page</html>"),
+        ("status", 502, b"bad gateway"),
+        ("status", 429, b"rate limited"),
+        ("timeout", 406, b""),
+    ],
+)
+async def test_overpass_mirror_fallback_advances_past_failures(
+    failure_mode: str,
+    status: int,
+    body: bytes,
+) -> None:
+    """406/429/5xx, timeouts, and HTML bodies advance to the next working mirror."""
+    attempts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        attempts.append(url)
+        assert request.headers.get("user-agent") == "earthmark/0.2 (research)"
+        if url == ingest_module.OVERPASS_URLS[0]:
+            if failure_mode == "timeout":
+                timeout_msg = "mirror timed out"
+                raise httpx.ReadTimeout(timeout_msg, request=request)
+            return httpx.Response(status, content=body, headers={"content-type": "text/html"})
+        if url == ingest_module.OVERPASS_URLS[1]:
+            return httpx.Response(
+                200,
+                json={
+                    "elements": [
+                        {
+                            "type": "way",
+                            "tags": {"highway": "residential"},
+                            "geometry": [
+                                {"lat": 35.0, "lon": -111.0},
+                                {"lat": 35.001, "lon": -111.001},
+                            ],
+                        },
+                        {
+                            "type": "node",
+                            "tags": {"building": "yes"},
+                            "lat": 35.0,
+                            "lon": -111.0,
+                        },
+                    ],
+                },
+            )
+        msg = f"unexpected mirror attempt: {url}"
+        raise AssertionError(msg)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        hit, features_by_layer = await ingest_module._fetch_overpass_layers(
+            (-111.0, 35.0, -110.9, 35.1),
+            site_id="site_mirror",
+            client=client,
+            timeout_s=5.0,
+        )
+    assert hit is True
+    assert attempts == [ingest_module.OVERPASS_URLS[0], ingest_module.OVERPASS_URLS[1]]
+    assert len(features_by_layer["roads"]) == 1
+    assert len(features_by_layer["buildings"]) == 1
+    assert features_by_layer["water"] == []
+
+
+def test_refresh_overpass_vectors_writes_geojson_for_all_sites(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """refresh_overpass_vectors fetches each test and negative-control site and writes GeoJSONs."""
+    manifest_dir = tmp_path / "run"
+    manifest_dir.mkdir()
+    to_metric = Transformer.from_crs("EPSG:4326", "EPSG:32612", always_xy=True)
+    entries: dict[str, list[dict[str, object]]] = {"test": [], "negative_control": []}
+    for role, site_id, lat, lon in (
+        ("test", "test_site", 35.0, -111.0),
+        ("negative_control", "neg_site", 35.1, -111.1),
+    ):
+        center_x, center_y = to_metric.transform(lon, lat)
+        entries[role].append(
+            {
+                "site_id": site_id,
+                "role": role,
+                "lat": lat,
+                "lon": lon,
+                "bounds_32612": [
+                    float(center_x) - 64.0,
+                    float(center_y) - 64.0,
+                    float(center_x) + 64.0,
+                    float(center_y) + 64.0,
+                ],
+                "resolution_m": RESOLUTION_M,
+                "vectors_dir": f"vectors/{site_id}",
+            }
+        )
+    manifest = manifest_dir / "test_manifest.json"
+    write_json(manifest, entries)
+    calls: list[str] = []
+
+    async def fake_fetch(
+        bbox_wgs84: tuple[float, float, float, float],
+        *,
+        site_id: str,
+        client: httpx.AsyncClient | None = None,
+        timeout_s: float = 45.0,
+    ) -> tuple[bool, dict[str, list[dict[str, object]]]]:
+        del bbox_wgs84, client, timeout_s
+        await anyio.lowlevel.checkpoint()
+        calls.append(site_id)
+        features_by_layer: dict[str, list[dict[str, object]]] = {name: [] for name in VETO_LAYERS}
+        features_by_layer["roads"] = [
+            {
+                "type": "Feature",
+                "properties": {"highway": "residential"},
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-111.0, 35.0], [-111.001, 35.001]],
+                },
+            }
+        ]
+        return True, features_by_layer
+
+    monkeypatch.setattr(ingest_module, "_fetch_overpass_layers", fake_fetch)
+    summary = ingest_module.refresh_overpass_vectors(manifest)
+    assert summary["sites"] == 2
+    assert summary["hits"] == 2
+    assert summary["layer_counts"] == {
+        "roads": 2,
+        "buildings": 0,
+        "water": 0,
+        "powerlines": 0,
+        "mines": 0,
+    }
+    assert calls == ["test_site", "neg_site"]
+    for site_id in ("test_site", "neg_site"):
+        vectors_dir = manifest_dir / "vectors" / site_id
+        for name in VETO_LAYERS:
+            payload = _read_json_object(vectors_dir / f"{name}.geojson")
+            assert payload["type"] == "FeatureCollection"
+            assert isinstance(payload["features"], list)
+        roads = _read_json_object(vectors_dir / "roads.geojson")
+        assert len(cast("list[object]", roads["features"])) == 1
+
+    calls.clear()
+    skipped_summary = ingest_module.refresh_overpass_vectors(manifest, skip_if_nonempty=True)
+    assert calls == []
+    assert skipped_summary["sites"] == 2
+    assert skipped_summary["hits"] == 0
+    assert skipped_summary["layer_counts"]["roads"] == 2
+
+
+def test_cli_refresh_vectors_reports_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """refresh-vectors CLI command forwards options and prints the summary table."""
+    manifest = tmp_path / "test_manifest.json"
+    write_json(manifest, {"test": [], "negative_control": []})
+    captured: list[tuple[Path, float, bool]] = []
+
+    def fake_refresh(
+        test_manifest_path: Path,
+        *,
+        timeout_s: float = 45.0,
+        skip_if_nonempty: bool = False,
+    ) -> dict[str, Any]:
+        captured.append((test_manifest_path, timeout_s, skip_if_nonempty))
+        return {"sites": 3, "hits": 2, "layer_counts": {"roads": 5, "buildings": 1}}
+
+    monkeypatch.setattr("earthmark.cli.refresh_overpass_vectors", fake_refresh)
+    result = CliRunner().invoke(
+        app,
+        [
+            "refresh-vectors",
+            "--test-manifest",
+            str(manifest),
+            "--timeout-s",
+            "12.5",
+            "--skip-if-nonempty",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert captured == [(manifest, 12.5, True)]
+    assert "Sites" in result.output
+    assert "Layer counts" in result.output
+    assert "roads" in result.output
+
+
+def test_build_planted_aug_samples_localized_positive_masks_and_disjoint_sites() -> None:
+    """Planted augmentation yields localized masks across all four positive kinds."""
+    samples = build_planted_aug_samples(4, size=128, resolution_m=RESOLUTION_M, seed=11)
+    positives = [sample for sample in samples if sample.is_positive]
+    negatives = [sample for sample in samples if not sample.is_positive]
+    assert len(positives) == 4
+    assert len(negatives) == 1
+    assert [sample.site_id for sample in positives] == [
+        f"planted_aug_{index:03d}" for index in range(4)
+    ]
+    assert len({sample.site_id for sample in samples}) == len(samples)
+    assert all(sample.aerial is None for sample in samples)
+
+    observed_classes: set[int] = set()
+    for sample in positives:
+        fg_mask = np.asarray(cast("np.ndarray", sample.fg_mask), dtype=np.float64)
+        class_mask = np.asarray(cast("np.ndarray", sample.class_mask), dtype=np.int64)
+        assert fg_mask.shape == (128, 128)
+        assert class_mask.shape == (128, 128)
+        foreground = fg_mask > 0.5
+        assert bool(foreground.any())
+        area_fraction = float(foreground.mean())
+        assert 0.0 < area_fraction < 0.25
+        assert not bool(foreground.all())
+        classes = {int(value) for value in np.unique(class_mask[foreground])} - {0}
+        assert classes
+        assert all(value > 0 for value in classes)
+        observed_classes |= classes
+    expected_classes = {
+        CLASS_NAMES.index(name) for name in ("enclosure", "compound", "mound", "linear_earthwork")
+    }
+    assert observed_classes == expected_classes
+
+    for sample in negatives:
+        assert not bool(np.asarray(cast("np.ndarray", sample.fg_mask), dtype=np.float64).any())
+        assert not bool(np.asarray(cast("np.ndarray", sample.class_mask), dtype=np.int64).any())
+
+    assert_site_disjoint(positives[:2], positives[2:], negatives)
+    with pytest.raises(ValueError, match="site_id leakage"):
+        assert_site_disjoint(positives[:1], positives[:1])

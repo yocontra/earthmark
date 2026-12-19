@@ -28,6 +28,7 @@ from earthmark.evidence import EvidenceLedger, EvidenceRecord, export_public_cat
 from earthmark.hashing import sha256_bytes, sha256_file
 from earthmark.jsonio import read_json, write_json
 from earthmark.models import (
+    CLASS_NAMES,
     DualStreamProposer,
     HardNegativeBank,
     ProposerBox,
@@ -39,8 +40,11 @@ from earthmark.models import (
 )
 from earthmark.sources import VetoLayers, load_veto_layers_from_dir
 from earthmark.terrain import (
+    FeatureKind,
     FixedMetricConfig,
     derive_fixed_metric_stack,
+    generate_synthetic_hill_dem,
+    inject_planted_features,
     measure_candidate_sections,
     render_chiba_red_relief,
     render_multi_hillshade,
@@ -55,7 +59,7 @@ if TYPE_CHECKING:
 
     from earthmark.critic.hypotheses import HypothesisName
     from earthmark.critic.vlm import CriticBackend
-    from earthmark.terrain import CrossSectionReport
+    from earthmark.terrain import CrossSectionReport, PlantedFeature
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +74,12 @@ CROSS_SECTION_MIN_SPAN_FACTOR: Final = 2.0
 
 _PREFIXES: Final = ("model.", "module.", "student.", "terrain_encoder.")
 _CRITIC_BACKENDS: Final = frozenset({"none", "auto", "mlx", "ollama"})
+_PLANTED_CLASS_BY_KIND: Final = {
+    FeatureKind.STONE_RING: "enclosure",
+    FeatureKind.RECTANGULAR_COMPOUND: "compound",
+    FeatureKind.MOUND: "mound",
+    FeatureKind.LINEAR_CANAL: "linear_earthwork",
+}
 _NEGATIVE_MODERN_TOKENS: Final = (
     "mine",
     "mining",
@@ -507,6 +517,202 @@ def _fill_nonfinite_array(values: object) -> NDArray[np.float64]:
     return np.asarray(array[rows, cols], dtype=np.float64)
 
 
+def _planted_feature_class_index(kind: FeatureKind) -> int:
+    class_name = _PLANTED_CLASS_BY_KIND.get(kind)
+    if class_name is None:
+        msg = f"unsupported planted positive feature kind: {kind!r}"
+        raise ValueError(msg)
+    return CLASS_NAMES.index(class_name)
+
+
+def _planted_feature_mask(
+    feature: PlantedFeature,
+    *,
+    rows: NDArray[np.float64],
+    cols: NDArray[np.float64],
+    resolution_m: float,
+) -> NDArray[np.bool_]:
+    center_row, center_col = feature.center_yx
+    x_m = (cols - center_col) * resolution_m
+    y_m = (rows - center_row) * resolution_m
+    azimuth_rad = math.radians(feature.azimuth_deg)
+    cos_a = math.cos(azimuth_rad)
+    sin_a = math.sin(azimuth_rad)
+    x_rot = cos_a * x_m + sin_a * y_m
+    y_rot = -sin_a * x_m + cos_a * y_m
+    extent_m = float(feature.half_extent_m)
+    kind = feature.kind
+    if kind is FeatureKind.STONE_RING:
+        radius = np.hypot(x_rot, y_rot)
+        return np.asarray((radius <= 0.95 * extent_m) & (radius >= 0.5 * extent_m))
+    if kind is FeatureKind.RECTANGULAR_COMPOUND:
+        return np.asarray((np.abs(x_rot) <= 0.75 * extent_m) & (np.abs(y_rot) <= 0.6 * extent_m))
+    if kind is FeatureKind.MOUND:
+        return np.asarray(np.hypot(x_rot, y_rot) <= 0.9 * extent_m)
+    if kind is FeatureKind.LINEAR_CANAL:
+        half_width_m = max(1.5 * resolution_m, 0.15 * extent_m)
+        return np.asarray((np.abs(x_rot) <= 0.95 * extent_m) & (np.abs(y_rot) <= half_width_m))
+    msg = f"unsupported planted positive feature kind: {kind!r}"
+    raise ValueError(msg)
+
+
+def _rasterize_planted_masks(
+    features: Sequence[PlantedFeature],
+    *,
+    shape: tuple[int, int],
+    resolution_m: float,
+) -> tuple[NDArray[np.float32], NDArray[np.int64]]:
+    height, width = shape
+    fg_mask = np.zeros((height, width), dtype=np.float32)
+    class_mask = np.zeros((height, width), dtype=np.int64)
+    for feature in features:
+        if not feature.is_positive:
+            continue
+        class_index = _planted_feature_class_index(feature.kind)
+        center_row, center_col = feature.center_yx
+        half_px = math.ceil(feature.half_extent_m / resolution_m) + 1
+        row_start = max(0, math.floor(center_row) - half_px)
+        row_stop = min(height, math.ceil(center_row) + half_px + 1)
+        col_start = max(0, math.floor(center_col) - half_px)
+        col_stop = min(width, math.ceil(center_col) + half_px + 1)
+        if row_start >= row_stop or col_start >= col_stop:
+            continue
+        rows = np.arange(row_start, row_stop, dtype=np.float64)[:, None]
+        cols = np.arange(col_start, col_stop, dtype=np.float64)[None, :]
+        mask = _planted_feature_mask(
+            feature,
+            rows=rows,
+            cols=cols,
+            resolution_m=resolution_m,
+        )
+        fg_mask[row_start:row_stop, col_start:col_stop][mask] = 1.0
+        class_mask[row_start:row_stop, col_start:col_stop][mask] = class_index
+    return fg_mask, class_mask
+
+
+def _planted_aug_sample(
+    *,
+    sample_id: str,
+    observed_dem: NDArray[np.float32] | NDArray[np.float64],
+    support: NDArray[np.float32] | None,
+    features: Sequence[PlantedFeature],
+    resolution_m: float,
+    is_positive: bool,
+) -> SiteTileSample:
+    stack = derive_fixed_metric_stack(
+        observed_dem,
+        resolution_m,
+        support_pts_m2=support,
+    )
+    shape = (int(stack.shape[1]), int(stack.shape[2]))
+    fg_mask, class_mask = _rasterize_planted_masks(
+        features,
+        shape=shape,
+        resolution_m=resolution_m,
+    )
+    finite_dem = _fill_nonfinite_array(observed_dem)
+    cfg = FixedMetricConfig()
+    mean_slope_deg = float(np.mean(np.asarray(stack[6], dtype=np.float64) * cfg.slope_max_deg))
+    curvature = np.gradient(np.gradient(finite_dem, resolution_m, axis=0), resolution_m, axis=0)
+    return SiteTileSample(
+        sample_id=sample_id,
+        site_id=sample_id,
+        terrain=np.asarray(stack, dtype=np.float32),
+        fg_mask=fg_mask,
+        class_mask=class_mask,
+        mean_slope_deg=mean_slope_deg,
+        mean_elevation_m=float(np.mean(finite_dem)),
+        curvature_std=float(np.std(curvature)),
+        is_positive=is_positive,
+        aerial=None,
+    )
+
+
+def build_planted_aug_samples(
+    count: int,
+    *,
+    size: int = 256,
+    resolution_m: float = 0.5,
+    seed: int = 42,
+) -> list[SiteTileSample]:
+    """Generate terrain-only planted augmentation samples with localized masks.
+
+    Produces ``count`` positive tiles (all four positive earthwork kinds plus
+    decoys, density stratum ``>=5``) and ``count // 3`` negative tiles
+    (alternating decoy-only and bare gentle-hill terrain). ``aerial`` is
+    always ``None`` so terrain-only robustness is reinforced.
+    """
+    if count < 0:
+        msg = f"count must be non-negative, got {count}"
+        raise ValueError(msg)
+    if size < 8:
+        msg = f"size must be at least 8, got {size}"
+        raise ValueError(msg)
+    if not math.isfinite(resolution_m) or resolution_m <= 0.0:
+        msg = f"resolution_m must be positive and finite, got {resolution_m}"
+        raise ValueError(msg)
+    samples: list[SiteTileSample] = []
+    for index in range(count):
+        base_dem = generate_synthetic_hill_dem(
+            size=size,
+            resolution_m=resolution_m,
+            seed=seed + index,
+            relief_m=1.0,
+        )
+        tile = inject_planted_features(
+            base_dem,
+            tile_id=f"planted_aug_{index:03d}",
+            resolution_m=resolution_m,
+            density_stratum=">=5",
+            seed=seed + index,
+        )
+        samples.append(
+            _planted_aug_sample(
+                sample_id=f"planted_aug_{index:03d}",
+                observed_dem=tile.dem_observed,
+                support=tile.support_pts_m2,
+                features=tile.features,
+                resolution_m=resolution_m,
+                is_positive=True,
+            )
+        )
+    negative_seed_offset = 10_000
+    for index in range(count // 3):
+        base_dem = generate_synthetic_hill_dem(
+            size=size,
+            resolution_m=resolution_m,
+            seed=seed + negative_seed_offset + index,
+            relief_m=1.0,
+        )
+        if index % 2 == 0:
+            tile = inject_planted_features(
+                base_dem,
+                tile_id=f"planted_aug_neg_{index:03d}",
+                resolution_m=resolution_m,
+                density_stratum=">=5",
+                positive_kinds=(),
+                seed=seed + negative_seed_offset + index,
+            )
+            observed_dem = tile.dem_observed
+            support = tile.support_pts_m2
+            features: Sequence[PlantedFeature] = tile.features
+        else:
+            observed_dem = base_dem
+            support = None
+            features = ()
+        samples.append(
+            _planted_aug_sample(
+                sample_id=f"planted_aug_neg_{index:03d}",
+                observed_dem=observed_dem,
+                support=support,
+                features=features,
+                resolution_m=resolution_m,
+                is_positive=False,
+            )
+        )
+    return samples
+
+
 def _safe_name(value: str) -> str:
     return "".join(
         character if character.isalnum() or character in "-_." else "_" for character in value
@@ -644,11 +850,26 @@ def _positive_hypothesis_verdict(
     candidate_id: str,
     positive: bool,
     winner: HypothesisName,
-    mean_slope_deg: float,
+    section: CrossSectionReport,
+    mean_support_pts_m2: float,
+    lrm_max_residual_m: float,
     mean_elevation_m: float,
     curvature_std: float,
 ) -> CriticVerdict:
     scores: HypothesisScores = dict.fromkeys(HYPOTHESIS_NAMES, 0.05)
+    section_observations = (
+        f"max_delta_z_m={section.max_delta_z_m:.3f}, "
+        f"mean_rim_relief_m={section.mean_rim_relief_m:.3f}, "
+        f"interior_delta_z_m={section.interior_delta_z_m:.3f}, "
+        f"closure_ratio={section.closure_ratio:.2f}, "
+        f"mean_slope_deg={section.mean_slope_deg:.2f}"
+    )
+    context_observations = (
+        f"support_pts_m2={mean_support_pts_m2:.2f}, "
+        f"lrm_max_residual_m={lrm_max_residual_m:.3f}, "
+        f"mean_elevation_m={mean_elevation_m:.1f}, "
+        f"curvature_std={curvature_std:.4f}"
+    )
     if positive:
         scores["archaeological_earthwork"] = 0.86
         scores["natural_geology"] = 0.07
@@ -657,28 +878,32 @@ def _positive_hypothesis_verdict(
         scores["lidar_artifact"] = 0.02
         winning: HypothesisName = "archaeological_earthwork"
         calibrated = 0.82
-        rim_observation = (
-            f"{candidate_id}: closed relief anomaly with coherent rim on a "
-            f"{mean_slope_deg:.1f} deg slope"
+        observations = [
+            f"{candidate_id}: closed relief anomaly with coherent rim; {section_observations}",
+            f"{candidate_id}: terrain and ground-support context; {context_observations}",
+        ]
+        falsifying = (
+            f"{candidate_id}: a deterministic radial cross-section on a blind re-survey showing "
+            f"no closed rim above 0.15 m (closure_ratio < 0.25 and mean_rim_relief_m < 0.15 m) "
+            f"would falsify archaeological_earthwork; measured closure_ratio="
+            f"{section.closure_ratio:.2f} and mean_rim_relief_m="
+            f"{section.mean_rim_relief_m:.3f} m"
         )
-        elevation_observation = (
-            f"Mean elevation {mean_elevation_m:.1f} m with curvature std {curvature_std:.4f}"
-        )
-        observations = [rim_observation, elevation_observation]
-        falsifying = "field survey finds no wall or compaction anomaly at the candidate center"
     else:
         scores[winner] = 0.68
         scores["archaeological_earthwork"] = 0.08
         winning = winner
         calibrated = 0.07
-        terrain_observation = f"{candidate_id}: terrain pattern best explained by {winner}"
-        metrics_observation = (
-            f"Mean slope {mean_slope_deg:.1f} deg, elevation {mean_elevation_m:.1f} m, "
-            f"curvature std {curvature_std:.4f}"
-        )
-        observations = [terrain_observation, metrics_observation]
+        observations = [
+            f"{candidate_id}: terrain pattern best explained by {winner}; {section_observations}",
+            f"{candidate_id}: terrain and ground-support context; {context_observations}",
+        ]
         falsifying = (
-            "excavation or high-resolution survey reveals coherent anthropogenic ring walls"
+            f"{candidate_id}: excavation or 0.5 m LiDAR re-survey revealing a closed "
+            f"anthropogenic ring wall with mean_rim_relief_m >= 0.30 m and closure_ratio >= 0.70 "
+            f"would overturn the {winner} verdict; measured closure_ratio="
+            f"{section.closure_ratio:.2f} and mean_rim_relief_m="
+            f"{section.mean_rim_relief_m:.3f} m"
         )
     return CriticVerdict.model_validate(
         {
@@ -898,6 +1123,7 @@ def build_vlm_sft_from_train_manifest(
         bbox_yx = cast("BoxPx | None", loaded["bbox_yx"])
         candidate_id = f"{sample_id}__sft_{index:02d}"
         plate_path = plates_dir / f"{_safe_name(candidate_id)}.png"
+        section = measure_candidate_sections(dem, center_yx, radius_m, resolution_m)
         _render_plate(
             dem=dem,
             stack=stack,
@@ -909,8 +1135,21 @@ def build_vlm_sft_from_train_manifest(
             candidate_bbox_yx=bbox_yx,
             title=candidate_id,
             plate_path=plate_path,
+            section=section,
         )
-        mean_slope_deg = float(np.mean(np.asarray(stack[6], dtype=np.float64)) * 45.0)
+        cfg = FixedMetricConfig()
+        mean_slope_deg = float(np.mean(np.asarray(stack[6], dtype=np.float64)) * cfg.slope_max_deg)
+        lrm_max_residual_m = float(
+            np.max(np.asarray(stack[PREVIEW_PLATE_LRM_BAND], dtype=np.float64))
+            * cfg.clips_m[PREVIEW_PLATE_LRM_BAND]
+        )
+        if support is not None:
+            clean_support = np.where(np.isfinite(support), np.maximum(support, 0.0), 0.0)
+            mean_support_pts_m2 = float(np.mean(clean_support))
+        else:
+            support_log = np.clip(np.asarray(stack[7], dtype=np.float64), 0.0, 1.0)
+            decoded = np.expm1(support_log * math.log1p(cfg.support_max_pts_m2))
+            mean_support_pts_m2 = float(np.mean(decoded))
         mean_elevation_m = float(np.mean(dem))
         curvature = np.gradient(np.gradient(dem, resolution_m, axis=0), resolution_m, axis=0)
         curvature_std = float(np.std(curvature))
@@ -927,13 +1166,16 @@ def build_vlm_sft_from_train_manifest(
             candidate_id=candidate_id,
             positive=positive,
             winner=winner,
-            mean_slope_deg=mean_slope_deg,
+            section=section,
+            mean_support_pts_m2=mean_support_pts_m2,
+            lrm_max_residual_m=lrm_max_residual_m,
             mean_elevation_m=mean_elevation_m,
             curvature_std=curvature_std,
         )
         context = (
             f"site={site_id} sample={sample_id} positive={positive} "
-            f"slope_deg={mean_slope_deg:.1f} notes={notes}"
+            f"slope_deg={mean_slope_deg:.1f} support_pts_m2={mean_support_pts_m2:.2f} "
+            f"notes={notes}"
         )
         records.append({"images": [str(plate_path)], "verdict": verdict, "context": context})
         manifest_records.append(

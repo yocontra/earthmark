@@ -47,8 +47,8 @@ Return STRICT JSON only, with no markdown fences and no prose, matching exactly 
   },
   "winning_hypothesis": "archaeological_earthwork",
   "calibrated_arch_prob": 0.0,
-  "evidence_observations": ["concrete panel-by-panel observation"],
-  "falsifying_check": "deterministic check that would falsify the verdict",
+  "evidence_observations": ["<specific observation from the six panels>"],
+  "falsifying_check": "<specific check that would overturn the verdict>",
   "backend": "unknown"
 }
 
