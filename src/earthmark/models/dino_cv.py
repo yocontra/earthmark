@@ -248,8 +248,14 @@ class DinoCVModel(nn.Module):
         if not 0.0 <= teacher_momentum <= 1.0:
             msg = f"teacher_momentum must be in [0, 1], got {teacher_momentum}"
             raise ValueError(msg)
-        if teacher_temp <= 0.0 or student_temp <= 0.0:
-            msg = "distillation temperatures must be positive"
+        if not 0.0 <= center_momentum <= 1.0:
+            msg = f"center_momentum must be in [0, 1], got {center_momentum}"
+            raise ValueError(msg)
+        if not math.isfinite(teacher_temp) or teacher_temp <= 0.0:
+            msg = f"teacher_temp must be finite and positive, got {teacher_temp}"
+            raise ValueError(msg)
+        if not math.isfinite(student_temp) or student_temp <= 0.0:
+            msg = f"student_temp must be finite and positive, got {student_temp}"
             raise ValueError(msg)
         self.backbone_name = backbone_name
         self.in_channels = in_channels
@@ -380,15 +386,56 @@ class DinoCVTrainer:
         lr: float = 1e-3,
         weight_decay: float = 1e-4,
         device: str | torch.device | None = None,
+        total_epochs: int | None = None,
+        warmup_epochs: int = 2,
+        min_lr_ratio: float = 0.05,
     ) -> None:
         if lr <= 0.0:
             msg = f"lr must be positive, got {lr}"
             raise ValueError(msg)
+        if total_epochs is not None and total_epochs <= 0:
+            msg = f"total_epochs must be positive, got {total_epochs}"
+            raise ValueError(msg)
+        if warmup_epochs < 0:
+            msg = f"warmup_epochs must be non-negative, got {warmup_epochs}"
+            raise ValueError(msg)
+        if total_epochs is not None and warmup_epochs > total_epochs:
+            msg = (
+                f"warmup_epochs must not exceed total_epochs, got {warmup_epochs} > {total_epochs}"
+            )
+            raise ValueError(msg)
+        if not 0.0 < min_lr_ratio <= 1.0:
+            msg = f"min_lr_ratio must be in (0, 1], got {min_lr_ratio}"
+            raise ValueError(msg)
         self.model = model
         self.device = device if isinstance(device, torch.device) else resolve_device(device)
         self.model.to(self.device)
+        self.base_lr = lr
+        self.total_epochs = total_epochs
+        self.warmup_epochs = warmup_epochs
+        self.min_lr_ratio = min_lr_ratio
+        self.epoch = 0
         trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
         self.optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=weight_decay)
+
+    def lr_at_epoch(self, epoch: int) -> float:
+        """Return the scheduled learning rate for a zero-based epoch index."""
+        if epoch < 0:
+            msg = f"epoch must be non-negative, got {epoch}"
+            raise ValueError(msg)
+        if self.total_epochs is None:
+            return self.base_lr
+        if self.warmup_epochs > 0 and epoch < self.warmup_epochs:
+            return self.base_lr * (epoch + 1) / self.warmup_epochs
+        if epoch >= self.total_epochs:
+            return self.base_lr * self.min_lr_ratio
+        decay_epochs = self.total_epochs - self.warmup_epochs
+        if decay_epochs <= 0:
+            return self.base_lr
+        progress = (epoch - self.warmup_epochs) / decay_epochs
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        floor = self.base_lr * self.min_lr_ratio
+        return floor + (self.base_lr - floor) * cosine
 
     def train_epoch(
         self,
@@ -398,6 +445,10 @@ class DinoCVTrainer:
     ) -> float:
         """Run one distillation epoch and return the mean batch loss."""
         opt = self.optimizer if optimizer is None else optimizer
+        if self.total_epochs is not None:
+            epoch_lr = self.lr_at_epoch(self.epoch)
+            for group in opt.param_groups:
+                group["lr"] = epoch_lr
         self.model.train()
         total_loss = 0.0
         batches = 0
@@ -422,4 +473,5 @@ class DinoCVTrainer:
             self.model.update_teacher()
             total_loss += float(loss.detach().item())
             batches += 1
+        self.epoch += 1
         return total_loss / batches if batches else 0.0

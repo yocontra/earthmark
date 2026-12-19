@@ -156,11 +156,12 @@ def detect_seam_and_striping(window_dem: np.ndarray) -> tuple[float, float]:
     """Return ``(seam_step_m, striping_ratio)`` for a DEM window.
 
     The seam metric is the largest row/column median absolute difference minus
-    the background median absolute difference. The striping metric compares the
-    peak high-frequency axial FFT magnitude (excluding low axial frequencies
-    below ``max(4, dim // 6)`` on each axis) against the mean off-axis FFT
-    magnitude so smooth circular stone rings on flat terrain are not mistaken
-    for periodic stripes.
+    the background median absolute difference. The striping metric subtracts a
+    least-squares 2D plane and applies a 2D Hann window before the FFT, then
+    compares the peak high-frequency axial FFT magnitude (excluding low axial
+    frequencies below ``max(4, dim // 6)`` on each axis) against the mean
+    off-axis FFT magnitude so sloped terrain and smooth circular stone rings are
+    not mistaken for periodic stripes.
     """
     z = _as_float_dem(window_dem, min_size=8, name="window_dem")
     h, w = z.shape
@@ -169,7 +170,15 @@ def detect_seam_and_striping(window_dem: np.ndarray) -> tuple[float, float]:
     background = float(np.median(np.concatenate((row_diffs, col_diffs))))
     seam_step_m = max(float(np.max(row_diffs)), float(np.max(col_diffs))) - background
 
-    spectrum = np.abs(np.fft.fft2(z - float(np.mean(z))))
+    rows = np.arange(h, dtype=np.float64)[:, None]
+    cols = np.arange(w, dtype=np.float64)[None, :]
+    row_grid = np.broadcast_to(rows, (h, w))
+    col_grid = np.broadcast_to(cols, (h, w))
+    design = np.column_stack((row_grid.ravel(), col_grid.ravel(), np.ones(h * w, dtype=np.float64)))
+    coeffs, *_ = np.linalg.lstsq(design, z.ravel(), rcond=None)
+    plane = coeffs[0] * row_grid + coeffs[1] * col_grid + coeffs[2]
+    window = np.outer(np.hanning(h), np.hanning(w))
+    spectrum = np.abs(np.fft.fft2((z - plane) * window))
     low_y = max(_MIN_STRIPING_BAND, h // 6)
     low_x = max(_MIN_STRIPING_BAND, w // 6)
     axial_x = spectrum[0, low_x : w // 2 + 1]
