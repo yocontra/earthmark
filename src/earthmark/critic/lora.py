@@ -45,6 +45,10 @@ class MlxVlmLoraConfig:
     grad_clip: float = 1.0
     grad_checkpoint: bool = True
     clear_cache_threshold_bytes: int = 2_000_000_000
+    train_on_completions: bool = True
+    gradient_accumulation_steps: int = 4
+    lr_schedule: str | None = "cosine_decay"
+    resume_adapter_file: Path | str | None = None
 
     def __post_init__(self) -> None:
         """Validate configuration fields."""
@@ -75,7 +79,26 @@ class MlxVlmLoraConfig:
         if not math.isfinite(self.val_fraction) or not 0.0 < self.val_fraction < 1.0:
             msg = f"val_fraction must be in (0, 1), got {self.val_fraction}"
             raise ValueError(msg)
+        _validate_completion_config(self)
         _validate_memory_config(self)
+
+
+def _validate_completion_config(config: MlxVlmLoraConfig) -> None:
+    if config.gradient_accumulation_steps < 1:
+        msg = (
+            "gradient_accumulation_steps must be at least 1, got "
+            f"{config.gradient_accumulation_steps}"
+        )
+        raise ValueError(msg)
+    if config.lr_schedule is not None and not config.lr_schedule.strip():
+        msg = f"lr_schedule must be non-empty or None, got {config.lr_schedule!r}"
+        raise ValueError(msg)
+    if config.resume_adapter_file is not None and not str(config.resume_adapter_file).strip():
+        msg = (
+            "resume_adapter_file must be a non-empty path or None, got "
+            f"{config.resume_adapter_file!r}"
+        )
+        raise ValueError(msg)
 
 
 def _validate_memory_config(config: MlxVlmLoraConfig) -> None:
@@ -287,6 +310,14 @@ def build_mlx_vlm_train_command(
         command.append("--grad-checkpoint")
     if config.train_vision:
         command.append("--train-vision")
+    if config.train_on_completions:
+        command.append("--train-on-completions")
+    if config.gradient_accumulation_steps > 1:
+        command.extend(["--gradient-accumulation-steps", str(config.gradient_accumulation_steps)])
+    if config.lr_schedule is not None:
+        command.extend(["--lr-schedule", config.lr_schedule])
+    if config.resume_adapter_file is not None:
+        command.extend(["--resume-adapter-file", str(config.resume_adapter_file)])
     return command
 
 

@@ -182,9 +182,17 @@ def test_build_mlx_vlm_train_command_uses_installed_parser_flags(tmp_path: Path)
     )
     assert default_command[default_command.index("--grad-clip") + 1] == "1.0"
     assert "--grad-checkpoint" in default_command
+    assert "--train-on-completions" in default_command
+    assert default_command[default_command.index("--gradient-accumulation-steps") + 1] == "4"
+    assert default_command[default_command.index("--lr-schedule") + 1] == "cosine_decay"
+    assert "--resume-adapter-file" not in default_command
     default_args, default_settings = train_module.parse_args(default_command[3:])
     assert default_args.grad_clip == 1.0
     assert default_args.train_vision is False
+    assert default_args.train_on_completions is True
+    assert default_args.gradient_accumulation_steps == 4
+    assert default_args.lr_schedule == "cosine_decay"
+    assert default_args.resume_adapter_file is None
     assert default_settings.iters == default_config.max_iters
     assert default_args.max_memory_gb == default_config.max_memory_gb
     assert default_args.clear_cache_threshold == default_config.clear_cache_threshold_bytes
@@ -262,6 +270,47 @@ def test_build_mlx_vlm_train_command_omits_grad_clip_when_disabled(tmp_path: Pat
 def test_mlx_vlm_lora_config_rejects_negative_clear_cache_threshold():
     with pytest.raises(ValueError, match="clear_cache_threshold_bytes"):
         MlxVlmLoraConfig(clear_cache_threshold_bytes=-1)
+
+
+def test_build_mlx_vlm_train_command_omits_disabled_completion_options(tmp_path: Path):
+    config = MlxVlmLoraConfig(
+        train_on_completions=False,
+        gradient_accumulation_steps=1,
+        lr_schedule=None,
+    )
+    command = build_mlx_vlm_train_command(config, tmp_path / "data", tmp_path / "run")
+    assert "--train-on-completions" not in command
+    assert "--gradient-accumulation-steps" not in command
+    assert "--lr-schedule" not in command
+    assert "--resume-adapter-file" not in command
+
+
+def test_build_mlx_vlm_train_command_emits_resume_adapter_file(tmp_path: Path):
+    adapter = tmp_path / "prev" / "adapters.safetensors"
+    config = MlxVlmLoraConfig(resume_adapter_file=adapter)
+    command = build_mlx_vlm_train_command(config, tmp_path / "data", tmp_path / "run")
+    assert command[command.index("--resume-adapter-file") + 1] == str(adapter)
+
+
+def test_build_mlx_vlm_train_command_emits_string_resume_adapter_file(tmp_path: Path):
+    config = MlxVlmLoraConfig(resume_adapter_file="/tmp/prev/adapters.safetensors")
+    command = build_mlx_vlm_train_command(config, tmp_path / "data", tmp_path / "run")
+    assert command[command.index("--resume-adapter-file") + 1] == ("/tmp/prev/adapters.safetensors")
+
+
+def test_mlx_vlm_lora_config_rejects_invalid_gradient_accumulation_steps():
+    with pytest.raises(ValueError, match="gradient_accumulation_steps"):
+        MlxVlmLoraConfig(gradient_accumulation_steps=0)
+
+
+def test_mlx_vlm_lora_config_rejects_blank_lr_schedule():
+    with pytest.raises(ValueError, match="lr_schedule"):
+        MlxVlmLoraConfig(lr_schedule="  ")
+
+
+def test_mlx_vlm_lora_config_rejects_blank_resume_adapter_file():
+    with pytest.raises(ValueError, match="resume_adapter_file"):
+        MlxVlmLoraConfig(resume_adapter_file="  ")
 
 
 def test_run_mlx_vlm_lora_sft_with_mock_runner(tmp_path: Path):
