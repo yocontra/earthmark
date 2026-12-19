@@ -33,6 +33,7 @@ from earthmark.models import (
     ProposerBox,
     SiteTileSample,
     TopographyMatchedSampler,
+    assert_site_disjoint,
     decode_enclosures,
     resolve_device,
     train_proposer,
@@ -838,9 +839,394 @@ def _train_manifest_entries(path: Path) -> tuple[list[dict[str, object]], Path]:
     return entries, path.parent
 
 
+def _manifest_str(mapping: Mapping[str, object], key: str, *, default: str) -> str:
+    raw = mapping.get(key)
+    if isinstance(raw, str) and raw:
+        return raw
+    return default
+
+
+def _manifest_float(mapping: Mapping[str, object], key: str, *, default: float) -> float:
+    raw = mapping.get(key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        msg = f"{key!r} must be a finite number"
+        raise TypeError(msg)
+    value = float(raw)
+    if not math.isfinite(value):
+        msg = f"{key!r} must be a finite number"
+        raise ValueError(msg)
+    return value
+
+
+def _manifest_bool(mapping: Mapping[str, object], key: str, *, default: bool) -> bool:
+    raw = mapping.get(key)
+    if raw is None:
+        return default
+    if not isinstance(raw, bool):
+        msg = f"{key!r} must be a boolean"
+        raise TypeError(msg)
+    return raw
+
+
+def _load_training_manifest_terrain(
+    mapping: Mapping[str, object],
+    *,
+    base: Path,
+    sample_id: str,
+) -> NDArray[np.float32]:
+    terrain_path = _existing_entry_path(mapping, "terrain", base)
+    if terrain_path is not None:
+        terrain = np.asarray(_load_npy_array(terrain_path), dtype=np.float32)
+        if terrain.ndim != 3 or terrain.shape[0] != STACK_BAND_COUNT:
+            msg = (
+                f"manifest sample {sample_id!r} terrain must be "
+                f"({STACK_BAND_COUNT}, H, W), got {terrain.shape}"
+            )
+            raise ValueError(msg)
+        if not bool(np.isfinite(terrain).all()):
+            msg = f"manifest sample {sample_id!r} terrain must contain finite values"
+            raise ValueError(msg)
+        return terrain
+    dem_path = _existing_entry_path(mapping, "dem", base)
+    if dem_path is None:
+        msg = f"manifest sample {sample_id!r} requires an existing 'terrain' .npy path"
+        raise FileNotFoundError(msg)
+    dem = _fill_nonfinite_array(_load_npy_array(dem_path))
+    resolution_m = _manifest_float(mapping, "resolution_m", default=0.5)
+    if not math.isfinite(resolution_m) or resolution_m <= 0.0:
+        msg = f"manifest sample {sample_id!r} resolution_m must be positive"
+        raise ValueError(msg)
+    support_path = _existing_entry_path(mapping, "support", base)
+    support: NDArray[np.float64] | None = None
+    if support_path is not None:
+        support = np.asarray(_load_npy_array(support_path), dtype=np.float64)
+    return np.asarray(
+        derive_fixed_metric_stack(dem, resolution_m, support_pts_m2=support),
+        dtype=np.float32,
+    )
+
+
+def _load_training_manifest_sample(
+    entry: object,
+    *,
+    base: Path,
+    index: int,
+) -> SiteTileSample:
+    mapping = _json_object(entry, context=f"manifest sample {index}")
+    sample_id = _manifest_str(mapping, "sample_id", default=f"sample_{index:03d}")
+    site_id = _manifest_str(mapping, "site_id", default=f"site_{index:03d}")
+    terrain = _load_training_manifest_terrain(mapping, base=base, sample_id=sample_id)
+    height, width = int(terrain.shape[1]), int(terrain.shape[2])
+    fg_mask: NDArray[np.float32] = np.zeros((height, width), dtype=np.float32)
+    fg_path = _existing_entry_path(mapping, "fg_mask", base)
+    if fg_path is not None:
+        fg_raw = np.asarray(_load_npy_array(fg_path), dtype=np.float32)
+        if fg_raw.shape not in {(height, width), (1, height, width)}:
+            msg = (
+                f"manifest sample {sample_id!r} fg_mask shape {fg_raw.shape} "
+                f"does not match terrain {(height, width)}"
+            )
+            raise ValueError(msg)
+        fg_mask = fg_raw
+    class_mask: NDArray[np.int64] = np.zeros((height, width), dtype=np.int64)
+    class_path = _existing_entry_path(mapping, "class_mask", base)
+    if class_path is not None:
+        class_raw = np.asarray(_load_npy_array(class_path), dtype=np.int64)
+        if class_raw.shape not in {(height, width), (1, height, width)}:
+            msg = (
+                f"manifest sample {sample_id!r} class_mask shape {class_raw.shape} "
+                f"does not match terrain {(height, width)}"
+            )
+            raise ValueError(msg)
+        class_mask = class_raw
+    aerial: NDArray[np.float32] | None = None
+    aerial_path = _existing_entry_path(mapping, "aerial", base)
+    if aerial_path is not None:
+        aerial_raw = np.asarray(_load_npy_array(aerial_path), dtype=np.float32)
+        if aerial_raw.ndim != 3 or tuple(aerial_raw.shape[-2:]) != (height, width):
+            msg = (
+                f"manifest sample {sample_id!r} aerial shape {aerial_raw.shape} "
+                f"does not match terrain {(height, width)}"
+            )
+            raise ValueError(msg)
+        aerial = aerial_raw
+    return SiteTileSample(
+        sample_id=sample_id,
+        site_id=site_id,
+        terrain=terrain,
+        fg_mask=fg_mask,
+        class_mask=class_mask,
+        mean_slope_deg=_manifest_float(mapping, "mean_slope_deg", default=0.0),
+        mean_elevation_m=_manifest_float(mapping, "mean_elevation_m", default=0.0),
+        curvature_std=_manifest_float(mapping, "curvature_std", default=0.0),
+        is_positive=_manifest_bool(mapping, "is_positive", default=False),
+        aerial=aerial,
+    )
+
+
+def _load_training_manifest(path: Path) -> tuple[list[SiteTileSample], list[SiteTileSample]]:
+    manifest_path = Path(path)
+    if not manifest_path.is_file():
+        msg = f"manifest not found: {manifest_path}"
+        raise FileNotFoundError(msg)
+    payload = read_json(manifest_path)
+    base = manifest_path.parent
+    train_entries: list[object] = []
+    val_entries: list[object] = []
+    if isinstance(payload, list):
+        for index, entry in enumerate(_json_list(payload, context="manifest")):
+            mapping = _json_object(entry, context=f"manifest entry {index}")
+            split = mapping.get("split")
+            if split == "train":
+                train_entries.append(mapping)
+            elif split == "val":
+                val_entries.append(mapping)
+            else:
+                msg = f"unsupported split {split!r}; expected 'train' or 'val'"
+                raise ValueError(msg)
+    elif isinstance(payload, dict):
+        mapping = _json_object(payload, context="manifest")
+        raw_train = mapping.get("train")
+        raw_val = mapping.get("val")
+        if not isinstance(raw_train, list) or not isinstance(raw_val, list):
+            msg = "manifest object must contain 'train' and 'val' lists"
+            raise TypeError(msg)
+        train_entries = list(cast("list[object]", raw_train))
+        val_entries = list(cast("list[object]", raw_val))
+    else:
+        msg = "manifest must be a JSON object or list"
+        raise TypeError(msg)
+    train_samples = [
+        _load_training_manifest_sample(entry, base=base, index=index)
+        for index, entry in enumerate(train_entries)
+    ]
+    val_samples = [
+        _load_training_manifest_sample(entry, base=base, index=index)
+        for index, entry in enumerate(val_entries)
+    ]
+    return train_samples, val_samples
+
+
+def filter_oversized_positive_samples(
+    samples: Sequence[SiteTileSample],
+    *,
+    max_pos_fg_fraction: float = 0.45,
+) -> tuple[list[SiteTileSample], int]:
+    """Drop positive tiles whose foreground mask floods the tile.
+
+    The filter is skipped when it would leave zero positive tiles so tiny
+    fixtures still train.
+    """
+    if (
+        not math.isfinite(max_pos_fg_fraction)
+        or max_pos_fg_fraction <= 0.0
+        or max_pos_fg_fraction > 1.0
+    ):
+        msg = f"max_pos_fg_fraction must lie in (0, 1], got {max_pos_fg_fraction}"
+        raise ValueError(msg)
+    positive_fractions: list[float] = []
+    for sample in samples:
+        if not sample.is_positive:
+            continue
+        mask = np.asarray(cast("Any", sample.fg_mask), dtype=np.float32)
+        positive_fractions.append(float((mask > 0.5).mean()))
+    if not positive_fractions:
+        return list(samples), 0
+    if not any(fraction <= max_pos_fg_fraction for fraction in positive_fractions):
+        return list(samples), 0
+    kept: list[SiteTileSample] = []
+    excluded = 0
+    positive_index = 0
+    for sample in samples:
+        if not sample.is_positive:
+            kept.append(sample)
+            continue
+        fraction = positive_fractions[positive_index]
+        positive_index += 1
+        if fraction > max_pos_fg_fraction:
+            excluded += 1
+        else:
+            kept.append(sample)
+    if excluded > 0:
+        logger.warning(
+            "excluded %d oversized positive training tiles with fg_mask fraction > %.2f",
+            excluded,
+            max_pos_fg_fraction,
+        )
+    return kept, excluded
+
+
+def _topography_matched_training_samples(
+    samples: Sequence[SiteTileSample],
+    *,
+    seed: int,
+) -> list[SiteTileSample]:
+    positives = [sample for sample in samples if sample.is_positive]
+    negatives = [sample for sample in samples if not sample.is_positive]
+    if not positives or not negatives:
+        return list(samples)
+    sampler = TopographyMatchedSampler(positives, negatives, n_bins=4, seed=seed)
+    drawn = sampler.draw_negatives(max(len(positives), len(negatives)))
+    combined: list[SiteTileSample] = []
+    seen: set[str] = set()
+    for sample in [*positives, *drawn]:
+        if sample.sample_id in seen:
+            continue
+        seen.add(sample.sample_id)
+        combined.append(sample)
+    return combined
+
+
+def _manifest_tile_size(train_samples: Sequence[SiteTileSample], *, fallback: int) -> int:
+    if not train_samples:
+        return max(fallback, 256)
+    shape = np.asarray(train_samples[0].terrain).shape
+    if len(shape) != 3 or shape[1] != shape[2]:
+        msg = f"manifest terrain tiles must be square (C, H, W), got {shape}"
+        raise ValueError(msg)
+    return int(shape[1])
+
+
+def _augment_manifest_training_samples(
+    train_samples: Sequence[SiteTileSample],
+    val_samples: Sequence[SiteTileSample],
+    *,
+    planted_aug: int,
+    size: int,
+    resolution_m: float,
+    seed: int,
+) -> list[SiteTileSample]:
+    if planted_aug <= 0:
+        assert_site_disjoint(train_samples, val_samples)
+        return list(train_samples)
+    aug_size = _manifest_tile_size(train_samples, fallback=size)
+    augmented = build_planted_aug_samples(
+        planted_aug,
+        size=aug_size,
+        resolution_m=resolution_m,
+        seed=seed,
+    )
+    candidate_train = [*train_samples, *augmented]
+    assert_site_disjoint(candidate_train, val_samples)
+    return candidate_train
+
+
+def train_proposer_from_manifest(
+    train_manifest: Path,
+    out_dir: Path,
+    *,
+    epochs: int = 1,
+    batch_size: int = 2,
+    backbone: str = "resnet18",
+    aerial_backbone: str = "resnet18",
+    hidden_dim: int = 16,
+    lr: float = 1e-3,
+    seed: int = 42,
+    device: str | torch.device | None = "auto",
+    pretrained: bool = False,
+    ssl_checkpoint: Path | None = None,
+    hard_neg_rounds: int = 0,
+    planted_aug: int = 0,
+    size: int = 64,
+    resolution_m: float = 0.5,
+    max_pos_fg_fraction: float = 0.45,
+) -> dict[str, object]:
+    """Train the dual-stream proposer from a split train/val manifest."""
+    if epochs <= 0 or batch_size <= 0:
+        msg = "epochs and batch_size must be positive"
+        raise ValueError(msg)
+    if not math.isfinite(resolution_m) or resolution_m <= 0.0:
+        msg = f"resolution_m must be positive and finite, got {resolution_m}"
+        raise ValueError(msg)
+    if hard_neg_rounds < 0:
+        msg = f"hard_neg_rounds must be non-negative, got {hard_neg_rounds}"
+        raise ValueError(msg)
+    if planted_aug < 0:
+        msg = f"planted_aug must be non-negative, got {planted_aug}"
+        raise ValueError(msg)
+    if (
+        not math.isfinite(max_pos_fg_fraction)
+        or max_pos_fg_fraction <= 0.0
+        or max_pos_fg_fraction > 1.0
+    ):
+        msg = f"max_pos_fg_fraction must lie in (0, 1], got {max_pos_fg_fraction}"
+        raise ValueError(msg)
+    train_samples, val_samples = _load_training_manifest(Path(train_manifest))
+    train_samples, excluded_oversized = filter_oversized_positive_samples(
+        train_samples,
+        max_pos_fg_fraction=max_pos_fg_fraction,
+    )
+    train_samples = _topography_matched_training_samples(train_samples, seed=seed)
+    train_samples = _augment_manifest_training_samples(
+        train_samples,
+        val_samples,
+        planted_aug=planted_aug,
+        size=size,
+        resolution_m=resolution_m,
+        seed=seed,
+    )
+    has_aerial = any(sample.aerial is not None for sample in [*train_samples, *val_samples])
+    torch.manual_seed(seed)
+    model = DualStreamProposer(
+        terrain_backbone=backbone,
+        aerial_backbone=aerial_backbone if has_aerial else None,
+        pretrained=pretrained,
+        hidden_dim=hidden_dim,
+    )
+    ssl_matched = 0
+    if ssl_checkpoint is not None:
+        ssl_matched = load_ssl_encoder_weights(model, Path(ssl_checkpoint))
+    destination = Path(out_dir)
+    destination.mkdir(parents=True, exist_ok=True)
+    save_path = destination / "proposer.pt"
+    if hard_neg_rounds > 0:
+        metrics = mine_hard_negatives_and_finetune(
+            model,
+            train_samples,
+            val_samples,
+            rounds=hard_neg_rounds,
+            epochs=epochs,
+            batch_size=batch_size,
+            lr=lr,
+            device=device,
+            seed=seed,
+            save_path=save_path,
+        )
+    else:
+        metrics = train_proposer(
+            model,
+            train_samples,
+            val_samples,
+            epochs=epochs,
+            batch_size=batch_size,
+            lr=lr,
+            device=device,
+            seed=seed,
+            save_path=save_path,
+        )
+    summary: dict[str, object] = {
+        "metrics": metrics,
+        "epochs": epochs,
+        "train_samples": len(train_samples),
+        "val_samples": len(val_samples),
+        "backbone": backbone,
+        "aerial": has_aerial,
+        "aerial_backbone": aerial_backbone if has_aerial else None,
+        "pretrained": pretrained,
+        "ssl_checkpoint": None if ssl_checkpoint is None else str(ssl_checkpoint),
+        "ssl_matched_tensors": ssl_matched,
+        "hard_neg_rounds": hard_neg_rounds,
+        "planted_aug": planted_aug,
+        "excluded_oversized_positives": excluded_oversized,
+    }
+    write_json(destination / "history.json", summary)
+    return summary
+
+
 def _positive_hypothesis_verdict(
     *,
-    candidate_id: str,
     positive: bool,
     winner: HypothesisName,
     section: CrossSectionReport,
@@ -848,6 +1234,7 @@ def _positive_hypothesis_verdict(
     lrm_max_residual_m: float,
     mean_elevation_m: float,
     curvature_std: float,
+    calibrated_arch_prob: float | None = None,
 ) -> CriticVerdict:
     scores: HypothesisScores = dict.fromkeys(HYPOTHESIS_NAMES, 0.05)
     section_observations = (
@@ -872,13 +1259,13 @@ def _positive_hypothesis_verdict(
         winning: HypothesisName = "archaeological_earthwork"
         calibrated = 0.82
         observations = [
-            f"{candidate_id}: closed relief anomaly with coherent rim; {section_observations}",
-            f"{candidate_id}: terrain and ground-support context; {context_observations}",
+            f"closed relief anomaly with coherent rim; {section_observations}",
+            f"terrain and ground-support context; {context_observations}",
         ]
         falsifying = (
-            f"{candidate_id}: a deterministic radial cross-section on a blind re-survey showing "
-            f"no closed rim above 0.15 m (closure_ratio < 0.25 and mean_rim_relief_m < 0.15 m) "
-            f"would falsify archaeological_earthwork; measured closure_ratio="
+            "a deterministic radial cross-section on a blind re-survey showing "
+            "no closed rim above 0.15 m (closure_ratio < 0.25 and mean_rim_relief_m < 0.15 m) "
+            "would falsify archaeological_earthwork; measured closure_ratio="
             f"{section.closure_ratio:.2f} and mean_rim_relief_m="
             f"{section.mean_rim_relief_m:.3f} m"
         )
@@ -886,14 +1273,14 @@ def _positive_hypothesis_verdict(
         scores[winner] = 0.68
         scores["archaeological_earthwork"] = 0.08
         winning = winner
-        calibrated = 0.07
+        calibrated = 0.07 if calibrated_arch_prob is None else calibrated_arch_prob
         observations = [
-            f"{candidate_id}: terrain pattern best explained by {winner}; {section_observations}",
-            f"{candidate_id}: terrain and ground-support context; {context_observations}",
+            f"terrain pattern best explained by {winner}; {section_observations}",
+            f"terrain and ground-support context; {context_observations}",
         ]
         falsifying = (
-            f"{candidate_id}: excavation or 0.5 m LiDAR re-survey revealing a closed "
-            f"anthropogenic ring wall with mean_rim_relief_m >= 0.30 m and closure_ratio >= 0.70 "
+            "excavation or 0.5 m LiDAR re-survey revealing a closed "
+            "anthropogenic ring wall with mean_rim_relief_m >= 0.30 m and closure_ratio >= 0.70 "
             f"would overturn the {winner} verdict; measured closure_ratio="
             f"{section.closure_ratio:.2f} and mean_rim_relief_m="
             f"{section.mean_rim_relief_m:.3f} m"
@@ -937,6 +1324,8 @@ def _sft_tile_center(
     fg_mask: NDArray[np.float32] | None,
     references: Sequence[object],
     resolution_m: float,
+    stack: NDArray[np.float32],
+    positive: bool,
 ) -> tuple[tuple[float, float], float, BoxPx | None]:
     height, width = shape
     if fg_mask is not None and bool((fg_mask > 0.5).any()):
@@ -964,8 +1353,18 @@ def _sft_tile_center(
                 radius_raw = entry.get("radius_m", 10.0)
                 radius_m = max(float(cast("float", radius_raw)), 2.0 * resolution_m)
                 return center, radius_m, (y_min, x_min, y_max, x_max)
-    center = (height / 2.0, width / 2.0)
     radius_m = max(0.1 * min(height, width) * resolution_m, 2.0 * resolution_m)
+    if not positive and stack.shape[1:] == shape:
+        margin = min(48, min(height, width) // 4)
+        band = np.asarray(stack[PREVIEW_PLATE_LRM_BAND], dtype=np.float64)
+        relief = np.abs(band - np.median(band))
+        interior = relief[margin : height - margin, margin : width - margin]
+        if interior.size > 0:
+            flat = int(np.argmax(interior))
+            peak_row, peak_col = divmod(flat, int(interior.shape[1]))
+            center = (float(margin + peak_row), float(margin + peak_col))
+            return center, radius_m, None
+    center = (height / 2.0, width / 2.0)
     return center, radius_m, None
 
 
@@ -1036,16 +1435,19 @@ def _load_sft_entry(
     references = cast("list[object]", references_raw) if isinstance(references_raw, list) else []
     site_id = str(mapping.get("site_id") or f"site_{index:03d}")
     sample_id = str(mapping.get("sample_id") or f"{site_id}_{index:03d}")
+    positive = _entry_positive(mapping)
     center_yx, radius_m, bbox_yx = _sft_tile_center(
         shape,
         fg_mask=fg_mask,
         references=references,
         resolution_m=resolution_m,
+        stack=stack,
+        positive=positive,
     )
     return {
         "site_id": site_id,
         "sample_id": sample_id,
-        "positive": _entry_positive(mapping),
+        "positive": positive,
         "notes": _entry_notes(mapping),
         "resolution_m": resolution_m,
         "dem": dem,
@@ -1066,21 +1468,42 @@ def _lrm_max_residual_m(stack: NDArray[np.float32]) -> float:
     )
 
 
+def _terrain_summary_stats(
+    dem: NDArray[np.float64],
+    resolution_m: float,
+) -> tuple[float, float]:
+    mean_elevation_m = float(np.mean(dem))
+    curvature = np.gradient(np.gradient(dem, resolution_m, axis=0), resolution_m, axis=0)
+    return mean_elevation_m, float(np.std(curvature))
+
+
+def _mean_support_pts_m2(
+    stack: NDArray[np.float32],
+    support: NDArray[np.float64] | None,
+) -> float:
+    cfg = FixedMetricConfig()
+    if support is not None:
+        clean_support = np.where(np.isfinite(support), np.maximum(support, 0.0), 0.0)
+        return float(np.mean(clean_support))
+    support_log = np.clip(np.asarray(stack[7], dtype=np.float64), 0.0, 1.0)
+    decoded = np.expm1(support_log * math.log1p(cfg.support_max_pts_m2))
+    return float(np.mean(decoded))
+
+
 def _format_candidate_context(
     *,
-    site_id: str,
-    class_name: str,
     section: CrossSectionReport,
     support_pts_m2: float,
     lrm_max_residual_m: float,
-    candidate_id: str | None = None,
+    mean_elevation_m: float,
+    curvature_std: float,
+    class_name: str = "unlabeled",
     score: float | None = None,
 ) -> str:
     """Format the label-free measured candidate context shared by SFT and evaluation."""
     parts: list[str] = []
-    if candidate_id is not None:
-        parts.append(f"candidate={candidate_id}")
-    parts.extend((f"site={site_id}", f"class={class_name}"))
+    if class_name and class_name != "unlabeled":
+        parts.append(f"class={class_name}")
     if score is not None:
         parts.append(f"score={score:.3f}")
     parts.extend(
@@ -1092,24 +1515,132 @@ def _format_candidate_context(
             f"mean_slope_deg={section.mean_slope_deg:.2f}",
             f"support_pts_m2={support_pts_m2:.2f}",
             f"lrm_max_residual_m={lrm_max_residual_m:.3f}",
+            f"mean_elevation_m={mean_elevation_m:.1f}",
+            f"curvature_std={curvature_std:.4f}",
         )
     )
     return " ".join(parts)
 
 
-def build_vlm_sft_from_train_manifest(
-    train_manifest: Path,
-    out_dir: Path,
+def _append_sft_record(
     *,
-    max_pos: int = 12,
-    max_neg: int = 12,
-    seed: int = 42,
-) -> int:
-    """Render real train/val plates and export an mlx-vlm JSONL dataset."""
-    if max_pos < 0 or max_neg < 0:
-        msg = "max_pos and max_neg must be non-negative"
-        raise ValueError(msg)
-    entries, base = _train_manifest_entries(Path(train_manifest))
+    records: list[dict[str, object]],
+    manifest_records: list[dict[str, object]],
+    candidate_id: str,
+    sample_id: str,
+    site_id: str,
+    positive: bool,
+    winner: HypothesisName,
+    class_name: str,
+    dem: NDArray[np.float64],
+    stack: NDArray[np.float32],
+    support: NDArray[np.float64] | None,
+    aerial: NDArray[np.float32] | None,
+    resolution_m: float,
+    center_yx: tuple[float, float],
+    radius_m: float,
+    bbox_yx: BoxPx | None,
+    plate_path: Path,
+    mean_elevation_m: float,
+    curvature_std: float,
+    calibrated_arch_prob: float | None = None,
+) -> None:
+    section = measure_candidate_sections(dem, center_yx, radius_m, resolution_m)
+    render_plate(
+        dem=dem,
+        stack=stack,
+        support=support,
+        aerial=aerial,
+        resolution_m=resolution_m,
+        candidate_bbox_yx=bbox_yx,
+        title=candidate_id,
+        plate_path=plate_path,
+        section=section,
+    )
+    lrm_max_residual_m = _lrm_max_residual_m(stack)
+    mean_support_pts_m2 = _mean_support_pts_m2(stack, support)
+    verdict = _positive_hypothesis_verdict(
+        positive=positive,
+        winner=winner,
+        section=section,
+        mean_support_pts_m2=mean_support_pts_m2,
+        lrm_max_residual_m=lrm_max_residual_m,
+        mean_elevation_m=mean_elevation_m,
+        curvature_std=curvature_std,
+        calibrated_arch_prob=calibrated_arch_prob,
+    )
+    context = _format_candidate_context(
+        class_name=class_name,
+        section=section,
+        support_pts_m2=mean_support_pts_m2,
+        lrm_max_residual_m=lrm_max_residual_m,
+        mean_elevation_m=mean_elevation_m,
+        curvature_std=curvature_std,
+    )
+    records.append({"images": [str(plate_path)], "verdict": verdict, "context": context})
+    manifest_records.append(
+        {
+            "candidate_id": candidate_id,
+            "images": [str(plate_path)],
+            "context": context,
+            "verdict": verdict.model_dump(mode="json"),
+            "sample_id": sample_id,
+            "site_id": site_id,
+            "is_positive": positive,
+            "hypothesis": str(winner),
+        }
+    )
+
+
+def _load_sft_proposer(
+    checkpoint: Path,
+    *,
+    backbone: str,
+    aerial_backbone: str | None,
+    hidden_dim: int,
+    device: str | torch.device | None,
+) -> tuple[DualStreamProposer, torch.device]:
+    model, resolved_device, _effective_aerial = _load_proposer_model(
+        Path(checkpoint),
+        backbone=backbone,
+        aerial_backbone=aerial_backbone,
+        hidden_dim=hidden_dim,
+        device=device,
+    )
+    return model, resolved_device
+
+
+def _negative_proposer_center(
+    proposer_model: DualStreamProposer,
+    proposer_device: torch.device,
+    *,
+    stack: NDArray[np.float32],
+    aerial: NDArray[np.float32] | None,
+    resolution_m: float,
+) -> ProposerBox | None:
+    aerial_tensor: Tensor | None = None
+    if aerial is not None and proposer_model.has_aerial and int(aerial.shape[0]) == 4:
+        aerial_tensor = _array_to_tensor(aerial)
+    boxes = _predict_tile_boxes(
+        proposer_model,
+        _stack_to_tensor(stack),
+        aerial_tensor,
+        resolution_m=resolution_m,
+        score_threshold=0.35,
+        device=proposer_device,
+    )
+    if not boxes:
+        return None
+    return max(boxes, key=lambda item: float(item.score))
+
+
+def _sample_sft_entries(
+    entries: Sequence[dict[str, object]],
+    *,
+    max_pos: int,
+    max_neg: int,
+    seed: int,
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     positives = [entry for entry in entries if _entry_positive(entry)]
     negatives = [entry for entry in entries if not _entry_positive(entry)]
     rng = np.random.default_rng(seed)
@@ -1130,9 +1661,161 @@ def build_vlm_sft_from_train_manifest(
         negatives = [negatives[int(index)] for index in order[:max_neg]]
     else:
         negatives = []
-    if not positives and not negatives:
+    return positives, negatives
+
+
+def _hard_decoy_arrays(
+    decoy_index: int,
+    *,
+    decoy_kind: FeatureKind | None,
+    seed: int,
+) -> tuple[
+    NDArray[np.float64], NDArray[np.float32], NDArray[np.float64], tuple[float, float], float
+]:
+    decoy_size = 128
+    decoy_resolution_m = 0.5
+    tile_seed = seed + 20_000 + decoy_index
+    base_dem = generate_synthetic_hill_dem(
+        size=decoy_size,
+        resolution_m=decoy_resolution_m,
+        seed=tile_seed,
+        relief_m=1.0,
+    )
+    if decoy_kind is None:
+        tile = inject_planted_features(
+            base_dem,
+            tile_id=f"hard_decoy_{decoy_index:03d}",
+            resolution_m=decoy_resolution_m,
+            density_stratum="0.5-1",
+            positive_kinds=(),
+            decoy_kinds=(FeatureKind.NATURAL_OUTCROP,),
+            seed=tile_seed,
+        )
+        dem = _fill_nonfinite_array(tile.dem_observed)
+        height, width = int(dem.shape[0]), int(dem.shape[1])
+        dem[:, width // 2 :] += 1.25
+        support = np.asarray(tile.support_pts_m2, dtype=np.float64)
+        center_yx = (height / 2.0, float(width // 2))
+        radius_m = max(0.1 * min(height, width) * decoy_resolution_m, 2.0 * decoy_resolution_m)
+    else:
+        tile = inject_planted_features(
+            base_dem,
+            tile_id=f"hard_decoy_{decoy_index:03d}",
+            resolution_m=decoy_resolution_m,
+            density_stratum=">=5",
+            positive_kinds=(),
+            decoy_kinds=(decoy_kind,),
+            seed=tile_seed,
+        )
+        dem = _fill_nonfinite_array(tile.dem_observed)
+        support = np.asarray(tile.support_pts_m2, dtype=np.float64)
+        feature = tile.features[0] if tile.features else None
+        height, width = int(dem.shape[0]), int(dem.shape[1])
+        if feature is None:
+            center_yx = (height / 2.0, width / 2.0)
+            radius_m = max(
+                0.1 * min(height, width) * decoy_resolution_m,
+                2.0 * decoy_resolution_m,
+            )
+        else:
+            center_yx = feature.center_yx
+            radius_m = max(float(feature.half_extent_m), 2.0 * decoy_resolution_m)
+    stack = np.asarray(
+        derive_fixed_metric_stack(dem, decoy_resolution_m, support_pts_m2=support),
+        dtype=np.float32,
+    )
+    return dem, stack, support, center_yx, radius_m
+
+
+def _append_hard_decoys(
+    *,
+    hard_decoys: int,
+    seed: int,
+    plates_dir: Path,
+    records: list[dict[str, object]],
+    manifest_records: list[dict[str, object]],
+) -> None:
+    hard_decoy_specs: tuple[tuple[HypothesisName, FeatureKind | None], ...] = (
+        ("modern_ranching_or_mining", FeatureKind.RANCH_BERM),
+        ("hydrology_or_drainage", FeatureKind.GULLY_CUT),
+        ("natural_geology", FeatureKind.NATURAL_OUTCROP),
+        ("lidar_artifact", None),
+    )
+    decoy_resolution_m = 0.5
+    for decoy_index in range(hard_decoys):
+        winner, decoy_kind = hard_decoy_specs[decoy_index % len(hard_decoy_specs)]
+        dem, stack, support, center_yx, radius_m = _hard_decoy_arrays(
+            decoy_index,
+            decoy_kind=decoy_kind,
+            seed=seed,
+        )
+        decoy_candidate_id = f"hard_decoy_{decoy_index:03d}"
+        plate_path = plates_dir / f"{safe_name(decoy_candidate_id)}.png"
+        mean_elevation_m, curvature_std = _terrain_summary_stats(dem, decoy_resolution_m)
+        calibrated = 0.08 + 0.03 * float(decoy_index % 4)
+        _append_sft_record(
+            records=records,
+            manifest_records=manifest_records,
+            candidate_id=decoy_candidate_id,
+            sample_id=decoy_candidate_id,
+            site_id=decoy_candidate_id,
+            positive=False,
+            winner=winner,
+            class_name="unlabeled",
+            dem=dem,
+            stack=stack,
+            support=support,
+            aerial=None,
+            resolution_m=decoy_resolution_m,
+            center_yx=center_yx,
+            radius_m=radius_m,
+            bbox_yx=None,
+            plate_path=plate_path,
+            mean_elevation_m=mean_elevation_m,
+            curvature_std=curvature_std,
+            calibrated_arch_prob=calibrated,
+        )
+
+
+def build_vlm_sft_from_train_manifest(
+    train_manifest: Path,
+    out_dir: Path,
+    *,
+    max_pos: int = 12,
+    max_neg: int = 12,
+    seed: int = 42,
+    proposer_checkpoint: Path | None = None,
+    backbone: str = "convnext_small",
+    aerial_backbone: str | None = "resnet18",
+    hidden_dim: int = 128,
+    device: str | torch.device | None = "auto",
+    hard_decoys: int = 0,
+) -> int:
+    """Render real train/val plates and export an mlx-tune/Unsloth JSONL dataset."""
+    if max_pos < 0 or max_neg < 0 or hard_decoys < 0:
+        msg = "max_pos, max_neg, and hard_decoys must be non-negative"
+        raise ValueError(msg)
+    entries, base = _train_manifest_entries(Path(train_manifest))
+    positives, negatives = _sample_sft_entries(
+        entries,
+        max_pos=max_pos,
+        max_neg=max_neg,
+        seed=seed,
+    )
+    if not positives and not negatives and hard_decoys <= 0:
         msg = "no train or val tiles available for SFT export"
         raise ValueError(msg)
+    proposer_model: DualStreamProposer | None = None
+    proposer_device = torch.device("cpu")
+    if proposer_checkpoint is not None:
+        proposer_model, proposer_device = _load_sft_proposer(
+            proposer_checkpoint,
+            backbone=backbone,
+            aerial_backbone=aerial_backbone,
+            hidden_dim=hidden_dim,
+            device=device,
+        )
+    out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     plates_dir = out_dir / "plates"
     plates_dir.mkdir(parents=True, exist_ok=True)
@@ -1155,31 +1838,21 @@ def build_vlm_sft_from_train_manifest(
         bbox_yx = cast("BoxPx | None", loaded["bbox_yx"])
         candidate_id = f"{sample_id}__sft_{index:02d}"
         plate_path = plates_dir / f"{safe_name(candidate_id)}.png"
-        section = measure_candidate_sections(dem, center_yx, radius_m, resolution_m)
-        render_plate(
-            dem=dem,
-            stack=stack,
-            support=support,
-            aerial=aerial,
-            resolution_m=resolution_m,
-            candidate_bbox_yx=bbox_yx,
-            title=candidate_id,
-            plate_path=plate_path,
-            section=section,
-        )
+        if not positive and proposer_model is not None:
+            predicted = _negative_proposer_center(
+                proposer_model,
+                proposer_device,
+                stack=stack,
+                aerial=aerial,
+                resolution_m=resolution_m,
+            )
+            if predicted is not None:
+                center_yx = predicted.center_yx
+                radius_m = float(predicted.radius_m)
+                bbox_yx = predicted.bbox_yx
         cfg = FixedMetricConfig()
         mean_slope_deg = float(np.mean(np.asarray(stack[6], dtype=np.float64)) * cfg.slope_max_deg)
-        lrm_max_residual_m = _lrm_max_residual_m(stack)
-        if support is not None:
-            clean_support = np.where(np.isfinite(support), np.maximum(support, 0.0), 0.0)
-            mean_support_pts_m2 = float(np.mean(clean_support))
-        else:
-            support_log = np.clip(np.asarray(stack[7], dtype=np.float64), 0.0, 1.0)
-            decoded = np.expm1(support_log * math.log1p(cfg.support_max_pts_m2))
-            mean_support_pts_m2 = float(np.mean(decoded))
-        mean_elevation_m = float(np.mean(dem))
-        curvature = np.gradient(np.gradient(dem, resolution_m, axis=0), resolution_m, axis=0)
-        curvature_std = float(np.std(curvature))
+        mean_elevation_m, curvature_std = _terrain_summary_stats(dem, resolution_m)
         if positive:
             winner: HypothesisName = "archaeological_earthwork"
         else:
@@ -1189,39 +1862,36 @@ def build_vlm_sft_from_train_manifest(
                 mean_slope_deg=mean_slope_deg,
                 curvature_std=curvature_std,
             )
-        verdict = _positive_hypothesis_verdict(
+        class_raw = mapping.get("class_name", mapping.get("class"))
+        class_name = class_raw if isinstance(class_raw, str) and class_raw else "unlabeled"
+        _append_sft_record(
+            records=records,
+            manifest_records=manifest_records,
             candidate_id=candidate_id,
+            sample_id=sample_id,
+            site_id=site_id,
             positive=positive,
             winner=winner,
-            section=section,
-            mean_support_pts_m2=mean_support_pts_m2,
-            lrm_max_residual_m=lrm_max_residual_m,
+            class_name=class_name,
+            dem=dem,
+            stack=stack,
+            support=support,
+            aerial=aerial,
+            resolution_m=resolution_m,
+            center_yx=center_yx,
+            radius_m=radius_m,
+            bbox_yx=bbox_yx,
+            plate_path=plate_path,
             mean_elevation_m=mean_elevation_m,
             curvature_std=curvature_std,
         )
-        class_raw = mapping.get("class_name", mapping.get("class"))
-        class_name = class_raw if isinstance(class_raw, str) and class_raw else "unlabeled"
-        context = _format_candidate_context(
-            candidate_id=candidate_id,
-            site_id=site_id,
-            class_name=class_name,
-            section=section,
-            support_pts_m2=mean_support_pts_m2,
-            lrm_max_residual_m=lrm_max_residual_m,
-        )
-        records.append({"images": [str(plate_path)], "verdict": verdict, "context": context})
-        manifest_records.append(
-            {
-                "candidate_id": candidate_id,
-                "images": [str(plate_path)],
-                "context": context,
-                "verdict": verdict.model_dump(mode="json"),
-                "sample_id": sample_id,
-                "site_id": site_id,
-                "is_positive": positive,
-                "hypothesis": str(winner),
-            }
-        )
+    _append_hard_decoys(
+        hard_decoys=hard_decoys,
+        seed=seed,
+        plates_dir=plates_dir,
+        records=records,
+        manifest_records=manifest_records,
+    )
     write_json(
         out_dir / "sft_manifest.json",
         {"count": len(manifest_records), "records": manifest_records},
@@ -1612,10 +2282,11 @@ def _decode_filter_tiles(
     *,
     device: torch.device,
     score_threshold: float,
-) -> tuple[dict[str, int], dict[str, float], list[_Candidate]]:
+) -> tuple[dict[str, int], dict[str, float], list[_Candidate], list[_Candidate]]:
     to_wgs84 = Transformer.from_crs("EPSG:32612", "EPSG:4326", always_xy=True)
     decoded_by_site: dict[str, int] = {}
     max_score_by_site: dict[str, float] = {}
+    decoded_candidates: list[_Candidate] = []
     survivors: list[_Candidate] = []
     for tile in tiles:
         terrain_tensor = torch.as_tensor(np.ascontiguousarray(tile.terrain, dtype=np.float32))
@@ -1644,23 +2315,22 @@ def _decode_filter_tiles(
             vectors = load_veto_layers_from_dir(tile.vectors_dir)
         for box_index, box in enumerate(boxes):
             decision, section = _evaluate_box(tile, box, vectors=vectors)
-            if not decision.passed:
-                continue
             easting, northing = _pixel_to_metric(box.center_yx, tile)
             lon, lat = to_wgs84.transform(easting, northing)
-            survivors.append(
-                _Candidate(
-                    candidate_id=f"{tile.site_id}__c{box_index:03d}",
-                    tile=tile,
-                    box=box,
-                    lat=float(lat),
-                    lon=float(lon),
-                    decision=decision,
-                    section=section,
-                )
+            candidate = _Candidate(
+                candidate_id=f"{tile.site_id}__c{box_index:03d}",
+                tile=tile,
+                box=box,
+                lat=float(lat),
+                lon=float(lon),
+                decision=decision,
+                section=section,
             )
+            decoded_candidates.append(candidate)
+            if decision.passed:
+                survivors.append(candidate)
     survivors.sort(key=lambda candidate: (-candidate.box.score, candidate.candidate_id))
-    return decoded_by_site, max_score_by_site, survivors
+    return decoded_by_site, max_score_by_site, decoded_candidates, survivors
 
 
 def _write_candidate_plate(candidate: _Candidate, plates_dir: Path) -> Path:
@@ -1705,14 +2375,18 @@ def _render_and_critic(
             plates_written += 1
             if critic is not None:
                 site_id = candidate.tile.site_id
+                mean_elevation_m, curvature_std = _terrain_summary_stats(
+                    candidate.tile.dem,
+                    candidate.tile.resolution_m,
+                )
                 context = _format_candidate_context(
-                    candidate_id=candidate.candidate_id,
-                    site_id=site_id,
                     class_name=candidate.box.class_name,
                     score=float(candidate.box.score),
                     section=candidate.section,
                     support_pts_m2=float(candidate.decision.metrics["support_pts_m2"]),
                     lrm_max_residual_m=_lrm_max_residual_m(candidate.tile.terrain),
+                    mean_elevation_m=mean_elevation_m,
+                    curvature_std=curvature_std,
                 )
                 try:
                     verdict = critic.judge_plate(plate_path, context=context)
@@ -1809,10 +2483,64 @@ def _site_metrics(
     }
 
 
+def _critic_accepted(candidate: _Candidate) -> bool:
+    verdict = candidate.critic_verdict
+    if not isinstance(verdict, dict):
+        return False
+    if verdict.get("winning_hypothesis") != "archaeological_earthwork":
+        return False
+    probability = verdict.get("calibrated_arch_prob")
+    return (
+        isinstance(probability, (int, float))
+        and not isinstance(probability, bool)
+        and float(probability) >= 0.5
+    )
+
+
+def _stage_detection_metrics(
+    tiles: Sequence[_EvalTile],
+    candidates: Sequence[_Candidate],
+) -> dict[str, float | int]:
+    test_tiles = [tile for tile in tiles if tile.role == "test"]
+    test_candidates = [candidate for candidate in candidates if candidate.tile.role == "test"]
+    neg_tiles = [tile for tile in tiles if tile.role == "negative_control"]
+    neg_candidates = [
+        candidate for candidate in candidates if candidate.tile.role == "negative_control"
+    ]
+    test_area_km2 = _tile_area_km2(test_tiles)
+    neg_area_km2 = _tile_area_km2(neg_tiles)
+    recall = 0.0
+    precision = 0.0
+    n_matched = 0
+    if test_tiles and test_area_km2 > 0.0:
+        references = [reference for tile in test_tiles for reference in _reference_items(tile)]
+        detections = [_detection_item(candidate) for candidate in test_candidates]
+        report = evaluate_site_detections(
+            references,
+            detections,
+            area_km2=test_area_km2,
+            resolution_m=float(np.mean([tile.resolution_m for tile in test_tiles])),
+            bootstrap_iters=1,
+        )
+        recall = float(report.recall)
+        precision = float(report.precision)
+        n_matched = int(report.n_matched)
+    fp_per_km2 = float(len(neg_candidates)) / neg_area_km2 if neg_area_km2 > 0.0 else 0.0
+    return {
+        "recall": recall,
+        "precision": precision,
+        "n_matched": n_matched,
+        "n_test": len(test_candidates),
+        "n_negative_control": len(neg_candidates),
+        "negative_control_fp_per_km2": fp_per_km2,
+    }
+
+
 def _site_breakdown(
     tiles: Sequence[_EvalTile],
     survivors: Sequence[_Candidate],
     *,
+    decoded_candidates: Sequence[_Candidate],
     decoded_by_site: Mapping[str, int],
     max_score_by_site: Mapping[str, float],
     critic_verdicts_by_site: Mapping[str, int],
@@ -1824,6 +2552,9 @@ def _site_breakdown(
     survivors_by_site: dict[str, list[_Candidate]] = {}
     for candidate in survivors:
         survivors_by_site.setdefault(candidate.tile.site_id, []).append(candidate)
+    decoded_by_site_candidates: dict[str, list[_Candidate]] = {}
+    for candidate in decoded_candidates:
+        decoded_by_site_candidates.setdefault(candidate.tile.site_id, []).append(candidate)
     breakdown: dict[str, dict[str, object]] = {}
     for site_id, site_tiles in tiles_by_site.items():
         site_survivors = survivors_by_site.get(site_id, [])
@@ -1836,6 +2567,14 @@ def _site_breakdown(
             resolution_m=float(np.mean([tile.resolution_m for tile in site_tiles])),
             bootstrap_iters=1,
         )
+        veto_reasons = sorted(
+            {
+                reason
+                for candidate in decoded_by_site_candidates.get(site_id, [])
+                if not candidate.decision.passed
+                for reason in candidate.decision.reasons
+            }
+        )
         breakdown[site_id] = {
             "role": site_tiles[0].role,
             "n_decoded": int(decoded_by_site.get(site_id, 0)),
@@ -1844,6 +2583,7 @@ def _site_breakdown(
             "n_critic_verdicts": int(critic_verdicts_by_site.get(site_id, 0)),
             "n_critic_failures": int(critic_failures_by_site.get(site_id, 0)),
             "max_score": float(max_score_by_site.get(site_id, 0.0)),
+            "veto_reasons": veto_reasons,
         }
     return breakdown
 
@@ -1891,7 +2631,7 @@ def run_site_evaluation(
         hidden_dim=hidden_dim,
         device=device,
     )
-    decoded_by_site, max_score_by_site, survivors = _decode_filter_tiles(
+    decoded_by_site, max_score_by_site, decoded_candidates, survivors = _decode_filter_tiles(
         model,
         tiles,
         device=resolved_device,
@@ -1931,9 +2671,29 @@ def run_site_evaluation(
         "public_catalog": str(out_dir / "public_catalog.json"),
     }
     summary.update(_site_metrics(tiles, survivors))
+    proposer_stage = _stage_detection_metrics(tiles, decoded_candidates)
+    summary["proposer_only_metrics"] = {
+        "recall": proposer_stage["recall"],
+        "precision": proposer_stage["precision"],
+        "n_matched": proposer_stage["n_matched"],
+        "n_decoded_test": proposer_stage["n_test"],
+        "n_decoded_negative_control": proposer_stage["n_negative_control"],
+        "negative_control_fp_per_km2": proposer_stage["negative_control_fp_per_km2"],
+    }
+    critic_survivors = [candidate for candidate in survivors if _critic_accepted(candidate)]
+    post_critic_stage = _stage_detection_metrics(tiles, critic_survivors)
+    summary["post_critic_metrics"] = {
+        "recall": post_critic_stage["recall"],
+        "precision": post_critic_stage["precision"],
+        "n_matched": post_critic_stage["n_matched"],
+        "n_surviving_test": post_critic_stage["n_test"],
+        "n_surviving_negative_control": post_critic_stage["n_negative_control"],
+        "negative_control_fp_per_km2": post_critic_stage["negative_control_fp_per_km2"],
+    }
     summary["by_site"] = _site_breakdown(
         tiles,
         survivors,
+        decoded_candidates=decoded_candidates,
         decoded_by_site=decoded_by_site,
         max_score_by_site=max_score_by_site,
         critic_verdicts_by_site=critic_verdicts_by_site,

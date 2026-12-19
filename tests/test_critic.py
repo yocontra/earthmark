@@ -141,7 +141,7 @@ def test_render_six_panel_plate_uses_fallbacks_without_optional_layers(tmp_path:
         title="Fallback plate",
     )
     assert plate.ndim == 3
-    assert plate.shape == (800, 1200, 3)
+    assert plate.shape == (512, 768, 3)
     assert plate.dtype == np.uint8
     assert int(plate.max()) > 0
 
@@ -184,7 +184,7 @@ def test_render_six_panel_plate_with_precomputed_layers(tmp_path: Path):
         candidate_bbox_yx=(16, 20, 40, 48),
         out_path=out_path,
     )
-    assert plate.shape == (800, 1200, 3)
+    assert plate.shape == (512, 768, 3)
     assert plate.dtype == np.uint8
     assert out_path.is_file()
 

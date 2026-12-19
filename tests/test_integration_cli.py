@@ -237,7 +237,7 @@ def test_end_to_end_offline_pipeline(tmp_path: Path) -> None:
         title="E2E candidate",
         out_path=plate_path,
     )
-    assert plate.shape == (800, 1200, 3)
+    assert plate.shape == (512, 768, 3)
     assert plate.dtype == np.uint8
     assert plate_path.is_file()
 
