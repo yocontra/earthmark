@@ -62,6 +62,7 @@ from earthmark.pipeline.infer import (
     train_proposer_from_manifest,
 )
 from earthmark.pipeline.ingest import refresh_overpass_vectors
+from earthmark.release import ReleaseSpec, export_hf_release_bundle
 from earthmark.sources import load_preserved_southwest_labels
 from earthmark.terrain import (
     DENSITY_STRATA,
@@ -1899,6 +1900,112 @@ def export_vlm_sft_command(
     table.add_row("Records", str(count))
     table.add_row("JSONL", str(out_jsonl))
     table.add_row("Plates", str(destination / "plates"))
+    console.print(table)
+
+
+@app.command("export-release")
+def export_release_command(
+    *,
+    proposer_checkpoint: Annotated[
+        Path,
+        typer.Option(
+            "--proposer-checkpoint",
+            help="PyTorch proposer checkpoint (.pt) to package.",
+        ),
+    ],
+    out: Annotated[
+        Path,
+        typer.Option("--out", help="Output directory for the release bundle."),
+    ],
+    repo_id: Annotated[
+        str,
+        typer.Option("--repo-id", help="Target HuggingFace repository id."),
+    ],
+    version: Annotated[
+        str,
+        typer.Option("--version", help="Release version label."),
+    ],
+    backbone: Annotated[
+        str,
+        typer.Option("--backbone", help="Terrain backbone architecture name."),
+    ] = "convnext_small",
+    aerial_backbone: Annotated[
+        str | None,
+        typer.Option("--aerial-backbone", help="Aerial backbone architecture name."),
+    ] = "resnet18",
+    hidden_dim: Annotated[
+        int,
+        typer.Option("--hidden-dim", help="FPN hidden channel dimension."),
+    ] = 128,
+    score_threshold: Annotated[
+        float,
+        typer.Option("--score-threshold", help="Calibrated inference score threshold."),
+    ] = 0.35,
+    ssl_checkpoint: Annotated[
+        Path | None,
+        typer.Option("--ssl-checkpoint", help="Optional SSL encoder checkpoint (.pt)."),
+    ] = None,
+    critic_lora_dir: Annotated[
+        Path | None,
+        typer.Option("--critic-lora-dir", help="Optional critic LoRA adapter directory."),
+    ] = None,
+    critic_base_model: Annotated[
+        str | None,
+        typer.Option("--critic-base-model", help="Optional critic base model identifier."),
+    ] = None,
+    eval_report: Annotated[
+        Path | None,
+        typer.Option("--eval-report", help="Optional public evaluation report JSON."),
+    ] = None,
+    showcase_plate: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--showcase-plate",
+            help="Repeatable PNG showcase plate copied into assets/.",
+        ),
+    ] = None,
+) -> None:
+    """Package proposer weights, configs, model card, and checksums for release."""
+    if not proposer_checkpoint.is_file():
+        msg = f"--proposer-checkpoint file not found: {proposer_checkpoint}"
+        raise typer.BadParameter(msg)
+    if not repo_id.strip():
+        msg = "--repo-id must be non-empty"
+        raise typer.BadParameter(msg)
+    if not version.strip():
+        msg = "--version must be non-empty"
+        raise typer.BadParameter(msg)
+    if hidden_dim <= 0:
+        msg = f"--hidden-dim must be positive, got {hidden_dim}"
+        raise typer.BadParameter(msg)
+    if not math.isfinite(score_threshold) or not 0.0 <= score_threshold <= 1.0:
+        msg = f"--score-threshold must be in [0, 1], got {score_threshold}"
+        raise typer.BadParameter(msg)
+    spec = ReleaseSpec(
+        repo_id=repo_id,
+        version=version,
+        proposer_checkpoint=proposer_checkpoint,
+        out_dir=out,
+        backbone=backbone,
+        aerial_backbone=aerial_backbone,
+        hidden_dim=hidden_dim,
+        score_threshold=score_threshold,
+        ssl_checkpoint=ssl_checkpoint,
+        critic_lora_dir=critic_lora_dir,
+        critic_base_model=critic_base_model,
+        eval_report_path=eval_report,
+        showcase_plates=tuple(showcase_plate or ()),
+    )
+    summary = export_hf_release_bundle(spec)
+    table = Table(title="HuggingFace release bundle", show_header=False)
+    table.add_column("Item", style="bold")
+    table.add_column("Value")
+    table.add_row("Output", str(summary["out_dir"]))
+    table.add_row("Proposer", str(summary["proposer_safetensors"]))
+    table.add_row("Files", str(summary["checksum_count"]))
+    table.add_row("SSL encoder", "yes" if bool(summary["has_ssl"]) else "no")
+    table.add_row("Critic LoRA", "yes" if bool(summary["has_critic_lora"]) else "no")
+    table.add_row("Checksums", "SHA256SUMS.txt")
     console.print(table)
 
 
