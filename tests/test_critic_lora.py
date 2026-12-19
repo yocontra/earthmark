@@ -163,9 +163,21 @@ def test_build_mlx_vlm_train_command_uses_installed_parser_flags(tmp_path: Path)
     default_command = build_mlx_vlm_train_command(default_config, data_dir, out_dir)
     assert "--train-vision" not in default_command
     assert "--max-iters" not in default_command
+    assert default_command[default_command.index("--max-memory-gb") + 1] == str(
+        default_config.max_memory_gb
+    )
+    assert default_command[default_command.index("--clear-cache-threshold") + 1] == str(
+        default_config.clear_cache_threshold_bytes
+    )
+    assert "--grad-checkpoint" in default_command
     default_args, default_settings = train_module.parse_args(default_command[3:])
     assert default_args.train_vision is False
     assert default_settings.iters == default_config.max_iters
+    assert default_args.max_memory_gb == default_config.max_memory_gb
+    assert default_args.clear_cache_threshold == default_config.clear_cache_threshold_bytes
+    assert default_args.grad_checkpoint is True
+    assert default_settings.grad_checkpoint is True
+    assert default_settings.clear_cache_threshold == default_config.clear_cache_threshold_bytes
 
     config = MlxVlmLoraConfig(train_vision=True)
     command = build_mlx_vlm_train_command(config, data_dir, out_dir)
@@ -190,7 +202,40 @@ def test_build_mlx_vlm_train_command_uses_installed_parser_flags(tmp_path: Path)
     assert args.quantization_bits == config.quantization_bits
     assert args.seed == config.seed
     assert args.train_vision is True
+    assert args.max_memory_gb == config.max_memory_gb
+    assert args.clear_cache_threshold == config.clear_cache_threshold_bytes
+    assert args.grad_checkpoint is True
     assert args.adapter_file == str(out_dir / "adapters.safetensors")
+
+    disabled = MlxVlmLoraConfig(grad_checkpoint=False, clear_cache_threshold_bytes=0)
+    disabled_command = build_mlx_vlm_train_command(disabled, data_dir, out_dir)
+    assert "--grad-checkpoint" not in disabled_command
+    assert "--clear-cache-threshold" not in disabled_command
+    assert disabled_command[disabled_command.index("--max-memory-gb") + 1] == str(
+        disabled.max_memory_gb
+    )
+    disabled_args, _ = train_module.parse_args(disabled_command[3:])
+    assert disabled_args.grad_checkpoint is False
+    assert disabled_args.clear_cache_threshold == 0
+
+    custom = MlxVlmLoraConfig(max_memory_gb=12.5, clear_cache_threshold_bytes=500_000_000)
+    custom_command = build_mlx_vlm_train_command(custom, data_dir, out_dir)
+    assert custom_command[custom_command.index("--max-memory-gb") + 1] == "12.5"
+    assert custom_command[custom_command.index("--clear-cache-threshold") + 1] == "500000000"
+    custom_args, _ = train_module.parse_args(custom_command[3:])
+    assert custom_args.max_memory_gb == 12.5
+    assert custom_args.clear_cache_threshold == 500_000_000
+
+
+@pytest.mark.parametrize("value", [0.0, -1.0, float("inf"), float("nan")])
+def test_mlx_vlm_lora_config_rejects_invalid_max_memory_gb(value: float):
+    with pytest.raises(ValueError, match="max_memory_gb"):
+        MlxVlmLoraConfig(max_memory_gb=value)
+
+
+def test_mlx_vlm_lora_config_rejects_negative_clear_cache_threshold():
+    with pytest.raises(ValueError, match="clear_cache_threshold_bytes"):
+        MlxVlmLoraConfig(clear_cache_threshold_bytes=-1)
 
 
 def test_run_mlx_vlm_lora_sft_with_mock_runner(tmp_path: Path):
@@ -340,3 +385,25 @@ def test_local_vlm_critic_adapter_cache_isolation_and_load_forwarding(
     assert load_calls[1] == (("fake/model",), {"adapter_path": str(adapter_a)})
     assert load_calls[2] == (("fake/model",), {"adapter_path": str(adapter_b)})
     assert len(list(cache_dir.glob("*.json"))) == 3
+
+
+def test_local_vlm_critic_reuses_loaded_mlx_model_across_plates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    verdict_json = json.dumps(_verdict_payload())
+    load_calls, generate_calls = _install_fake_mlx_vlm(monkeypatch, verdict_json)
+    plate_a = tmp_path / "plate_a.png"
+    plate_b = tmp_path / "plate_b.png"
+    plate_a.write_bytes(b"plate a")
+    plate_b.write_bytes(b"plate b")
+    cache_dir = tmp_path / "cache"
+
+    critic = LocalVLMCritic(backend="mlx", mlx_model="fake/model", cache_dir=cache_dir)
+    first = critic.judge_plate(plate_a)
+    second = critic.judge_plate(plate_b)
+
+    assert first == second
+    assert first.winning_hypothesis == "archaeological_earthwork"
+    assert load_calls == [(("fake/model",), {})]
+    assert len(generate_calls) == 2
+    assert len(list(cache_dir.glob("*.json"))) == 2

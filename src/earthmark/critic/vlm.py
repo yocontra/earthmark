@@ -23,6 +23,8 @@ type CriticBackend = Literal["auto", "mlx", "ollama"]
 OLLAMA_GENERATE_URL = "http://127.0.0.1:11434/api/generate"
 DEFAULT_OLLAMA_MODEL = "qwen2.5vl:7b"
 DEFAULT_MLX_MODEL = "mlx-community/Qwen2.5-VL-7B-Instruct-4bit"
+MLX_MEMORY_LIMIT_BYTES = 20_000_000_000
+MLX_CACHE_LIMIT_BYTES = 2_000_000_000
 
 CRITIC_SYSTEM_PROMPT = """Earthmark Stage 3 multi-witness critic for US Southwest archaeology.
 Inspect the attached six-panel terrain plate: Fixed-Metric LRM 6 m, Chiba Red Relief,
@@ -91,6 +93,7 @@ class LocalVLMCritic:
         self.max_tokens = max_tokens
         self.timeout_s = timeout_s
         self._http_client = http_client
+        self._mlx_cache: tuple[str, str | None, object, object, object] | None = None
 
     def judge_plate(self, plate_path: Path | str, *, context: str = "") -> CriticVerdict:
         """Judge one six-panel plate, reusing the SHA-256-keyed cache when present."""
@@ -150,33 +153,51 @@ class LocalVLMCritic:
         prompt = _build_critic_prompt(context=context)
         if self._resolve_backend() == "ollama":
             return self._generate_ollama(plate_path, prompt)
+        return self._generate_mlx(plate_path, prompt)
+
+    def _generate_mlx(self, plate_path: Path, prompt: str) -> str:
         # Lazy runtime import: mlx-vlm is optional and macOS-arm64 only.
         import mlx_vlm  # ruff: ignore[import-outside-top-level]
         from mlx_vlm.prompt_utils import apply_chat_template  # ruff: ignore[import-outside-top-level]
         from mlx_vlm.utils import load_config  # ruff: ignore[import-outside-top-level]
 
-        if self.adapter_path is None:
-            model, processor = mlx_vlm.load(self.mlx_model)
-        else:
-            model, processor = mlx_vlm.load(self.mlx_model, adapter_path=str(self.adapter_path))
-        config = load_config(self.mlx_model)
-        formatted_prompt = apply_chat_template(processor, config, prompt, num_images=1)
-        mlx_generate = cast("Callable[..., object]", mlx_vlm.generate)
-        output = mlx_generate(
-            model,
-            processor,
-            formatted_prompt,
-            str(plate_path),
-            max_tokens=self.max_tokens,
-            verbose=False,
-        )
-        if isinstance(output, str):
-            return output
-        text_attribute = "text"
-        text = getattr(output, text_attribute, None)
-        if isinstance(text, str):
-            return text
-        return str(output)
+        mx = _load_mlx_core()
+        if mx is not None:
+            _configure_mlx_memory(mx)
+        try:
+            adapter_key = None if self.adapter_path is None else str(self.adapter_path)
+            cached = self._mlx_cache
+            if cached is not None and cached[0] == self.mlx_model and cached[1] == adapter_key:
+                model, processor, config = cached[2], cached[3], cached[4]
+            else:
+                if self.adapter_path is None:
+                    model, processor = mlx_vlm.load(self.mlx_model)
+                else:
+                    model, processor = mlx_vlm.load(
+                        self.mlx_model, adapter_path=str(self.adapter_path)
+                    )
+                config = load_config(self.mlx_model)
+                self._mlx_cache = (self.mlx_model, adapter_key, model, processor, config)
+            formatted_prompt = apply_chat_template(processor, config, prompt, num_images=1)
+            mlx_generate = cast("Callable[..., object]", mlx_vlm.generate)
+            output = mlx_generate(
+                model,
+                processor,
+                formatted_prompt,
+                str(plate_path),
+                max_tokens=self.max_tokens,
+                verbose=False,
+            )
+            if isinstance(output, str):
+                return output
+            text_attribute = "text"
+            text = getattr(output, text_attribute, None)
+            if isinstance(text, str):
+                return text
+            return str(output)
+        finally:
+            if mx is not None:
+                _clear_mlx_cache(mx)
 
     def _generate_ollama(self, plate_path: Path, prompt: str) -> str:
         if self._http_client is not None:
@@ -206,6 +227,29 @@ class LocalVLMCritic:
             msg = f"Ollama did not return critic text from {self.ollama_url}"
             raise ValueError(msg)
         return text
+
+
+def _load_mlx_core() -> object | None:
+    try:
+        import mlx.core as mx  # ruff: ignore[import-outside-top-level]
+    except ImportError:
+        return None
+    return mx
+
+
+def _configure_mlx_memory(mx: object) -> None:
+    set_memory_limit = getattr(mx, "set_memory_limit", None)
+    if callable(set_memory_limit):
+        cast("Callable[[int], object]", set_memory_limit)(MLX_MEMORY_LIMIT_BYTES)
+    set_cache_limit = getattr(mx, "set_cache_limit", None)
+    if callable(set_cache_limit):
+        cast("Callable[[int], object]", set_cache_limit)(MLX_CACHE_LIMIT_BYTES)
+
+
+def _clear_mlx_cache(mx: object) -> None:
+    clear_cache = getattr(mx, "clear_cache", None)
+    if callable(clear_cache):
+        cast("Callable[[], object]", clear_cache)()
 
 
 def _build_critic_prompt(*, context: str = "") -> str:
