@@ -24,6 +24,39 @@ _LAYER_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("mines", ("mine", "quarry")),
 )
 _VECTOR_SUFFIXES: frozenset[str] = frozenset({".gpkg", ".geojson", ".parquet"})
+VEHICULAR_HIGHWAY_TYPES: frozenset[str] = frozenset(
+    {
+        "motorway",
+        "trunk",
+        "primary",
+        "secondary",
+        "tertiary",
+        "unclassified",
+        "residential",
+        "service",
+        "living_street",
+        "motorway_link",
+        "trunk_link",
+        "primary_link",
+        "secondary_link",
+        "tertiary_link",
+        "busway",
+        "road",
+    }
+)
+NON_VEHICULAR_HIGHWAY_TYPES: frozenset[str] = frozenset(
+    {
+        "footway",
+        "path",
+        "steps",
+        "bridleway",
+        "pedestrian",
+        "cycleway",
+        "track",
+        "corridor",
+        "via_ferrata",
+    }
+)
 
 
 @dataclass(slots=True)
@@ -73,10 +106,11 @@ def build_overpass_query(bbox: BBox, *, timeout_s: int = 30) -> str:
         msg = f"bbox must have increasing extents: {bbox}"
         raise ValueError(msg)
     area = f"{lat_min:.6f},{lon_min:.6f},{lat_max:.6f},{lon_max:.6f}"
+    highway_pattern = "|".join(sorted(VEHICULAR_HIGHWAY_TYPES))
     lines = [
         f"[out:json][timeout:{timeout_s}];",
         "(",
-        f'  way["highway"]({area});',
+        f'  way["highway"~"^({highway_pattern})$"]({area});',
         f'  nwr["building"]({area});',
         f'  nwr["natural"="water"]({area});',
         f'  nwr["waterway"]({area});',
@@ -116,6 +150,30 @@ def _iter_layers(path: Path) -> Iterator[tuple[str, geopandas.GeoDataFrame]]:
         yield path.stem, cast("geopandas.GeoDataFrame", geopandas.read_parquet(path))
 
 
+def _is_non_vehicular_highway(value: object) -> bool:
+    return isinstance(value, str) and bool(value) and value not in VEHICULAR_HIGHWAY_TYPES
+
+
+def _iter_bucket_geometries(
+    projected: geopandas.GeoDataFrame,
+    attribute: str,
+) -> Iterator[BaseGeometry]:
+    if attribute == "roads" and "highway" in projected.columns:
+        for highway, geometry in zip(
+            projected["highway"],
+            projected.geometry,
+            strict=True,
+        ):
+            if _is_non_vehicular_highway(highway):
+                continue
+            if geometry is not None and not geometry.is_empty:
+                yield cast("BaseGeometry", geometry)
+        return
+    for geometry in projected.geometry:
+        if geometry is not None and not geometry.is_empty:
+            yield cast("BaseGeometry", geometry)
+
+
 def _to_target_crs(gdf: geopandas.GeoDataFrame, target: CRS) -> geopandas.GeoDataFrame:
     if gdf.crs is None:
         return gdf.set_crs(target)
@@ -152,9 +210,5 @@ def load_veto_layers_from_dir(
             if attribute is None:
                 continue
             projected = _to_target_crs(gdf, target)
-            bucket = buckets[attribute]
-            for geometry in projected.geometry:
-                if geometry is None or geometry.is_empty:
-                    continue
-                bucket.append(geometry)
+            buckets[attribute].extend(_iter_bucket_geometries(projected, attribute))
     return layers

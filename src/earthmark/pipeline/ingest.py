@@ -34,6 +34,7 @@ from earthmark.models.proposer import CLASS_NAMES
 from earthmark.models.train import SiteTileSample, assert_site_disjoint
 from earthmark.sources import (
     US3DEP,
+    VEHICULAR_HIGHWAY_TYPES,
     DemTile,
     LidarTile,
     SourceError,
@@ -1165,7 +1166,7 @@ async def _maybe_fetch_naip(
 
 
 def _overpass_layer(tags: Mapping[str, object]) -> str | None:
-    if "highway" in tags:
+    if "highway" in tags and str(tags.get("highway", "")) in VEHICULAR_HIGHWAY_TYPES:
         return "roads"
     if "building" in tags:
         return "buildings"

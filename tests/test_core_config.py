@@ -28,7 +28,22 @@ from earthmark.geo import (
 from earthmark.hashing import sha256_bytes, sha256_file
 from earthmark.jsonio import read_json, write_json
 
-EXPECTED_TEST_NAMES = frozenset({"circlestone", "cane_spring", "chaco_bonito", "aztec_ruins"})
+EXPECTED_TEST_NAMES = frozenset(
+    {
+        "circlestone",
+        "cane_spring",
+        "chaco_bonito",
+        "aztec_ruins",
+        "puerco_pueblo",
+        "agate_house_pueblo",
+        "crack_in_rock_pueblo",
+        "tusayan_ruin",
+        "goat_hill_site",
+        "honey_bee_village",
+        "presidio_terrenate",
+        "bright_angel_site",
+    }
+)
 EXPECTED_VAL_NAMES = frozenset({"casa_grande", "tuzigoot", "sears_kay"})
 EXPECTED_TRAIN_NAMES = frozenset(
     {
