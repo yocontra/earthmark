@@ -53,6 +53,8 @@ from earthmark.pipeline import (
     mine_hard_negatives_and_finetune,
     run_site_evaluation,
 )
+from earthmark.pipeline.infer import build_planted_aug_samples
+from earthmark.pipeline.ingest import refresh_overpass_vectors
 from earthmark.sources import load_preserved_southwest_labels
 from earthmark.terrain import (
     DENSITY_STRATA,
@@ -1630,6 +1632,13 @@ def train_command(
         int,
         typer.Option("--hard-neg-rounds", help="Hard-negative mining fine-tune rounds."),
     ] = 0,
+    planted_aug: Annotated[
+        int,
+        typer.Option(
+            "--planted-aug",
+            help="Planted terrain-only augmentation samples appended to train_samples.",
+        ),
+    ] = 0,
     out: Annotated[Path | None, typer.Option("--out", help="Output directory.")] = None,
 ) -> None:
     """Train the dual-stream proposer with site-disjoint splits and topography matching."""
@@ -1645,6 +1654,9 @@ def train_command(
     if hard_neg_rounds < 0:
         msg = f"--hard-neg-rounds must be non-negative, got {hard_neg_rounds}"
         raise typer.BadParameter(msg)
+    if planted_aug < 0:
+        msg = f"--planted-aug must be non-negative, got {planted_aug}"
+        raise typer.BadParameter(msg)
     if ssl_checkpoint is not None and not ssl_checkpoint.is_file():
         msg = f"--ssl-checkpoint file not found: {ssl_checkpoint}"
         raise typer.BadParameter(msg)
@@ -1656,7 +1668,15 @@ def train_command(
         seed=seed,
     )
     train_samples = _apply_topography_sampler(train_samples, seed=seed)
-    assert_site_disjoint(train_samples, val_samples)
+    train_samples = _apply_planted_augmentation(
+        train_samples,
+        val_samples,
+        planted_aug=planted_aug,
+        size=size,
+        resolution_m=resolution_m,
+        seed=seed,
+        synthetic=synthetic,
+    )
     has_aerial = any(sample.aerial is not None for sample in [*train_samples, *val_samples])
     torch.manual_seed(seed)
     model, ssl_matched = _build_training_model(
@@ -1693,6 +1713,7 @@ def train_command(
         "ssl_checkpoint": None if ssl_checkpoint is None else str(ssl_checkpoint),
         "ssl_matched_tensors": ssl_matched,
         "hard_neg_rounds": hard_neg_rounds,
+        "planted_aug": planted_aug,
     }
     write_json(destination / "history.json", history)
     table = Table(title="Proposer training", show_header=False)
@@ -1707,8 +1728,45 @@ def train_command(
         table.add_row("SSL matched tensors", str(ssl_matched))
     if hard_neg_rounds > 0:
         table.add_row("Hard-negative rounds", str(hard_neg_rounds))
+    if planted_aug > 0:
+        table.add_row("Planted augmentation", str(planted_aug))
     table.add_row("Checkpoint", str(destination / "proposer.pt"))
     console.print(table)
+
+
+def _manifest_tile_size(samples: Sequence[SiteTileSample], *, fallback: int) -> int:
+    if not samples:
+        return max(fallback, 256)
+    shape = np.asarray(samples[0].terrain).shape
+    if len(shape) != 3 or shape[1] != shape[2]:
+        msg = f"manifest terrain tiles must be square (C, H, W), got {shape}"
+        raise typer.BadParameter(msg)
+    return int(shape[1])
+
+
+def _apply_planted_augmentation(
+    train_samples: Sequence[SiteTileSample],
+    val_samples: Sequence[SiteTileSample],
+    *,
+    planted_aug: int,
+    size: int,
+    resolution_m: float,
+    seed: int,
+    synthetic: bool,
+) -> list[SiteTileSample]:
+    if planted_aug <= 0:
+        assert_site_disjoint(train_samples, val_samples)
+        return list(train_samples)
+    aug_size = size if synthetic else _manifest_tile_size(train_samples, fallback=size)
+    augmented = build_planted_aug_samples(
+        planted_aug,
+        size=aug_size,
+        resolution_m=resolution_m,
+        seed=seed,
+    )
+    candidate_train = [*train_samples, *augmented]
+    assert_site_disjoint(candidate_train, val_samples)
+    return candidate_train
 
 
 @app.command("export-vlm-sft")
@@ -1844,6 +1902,47 @@ def ingest_sw_command(
     table.add_row("Overpass hits", str(summary.get("overpass_hits")))
     table.add_row("Skipped sites", str(len(cast("list[object]", summary.get("skipped_sites", [])))))
     table.add_row("Disk bytes", str(summary.get("total_disk_bytes")))
+    console.print(table)
+
+
+@app.command("refresh-vectors")
+def refresh_vectors_command(
+    *,
+    test_manifest: Annotated[
+        Path,
+        typer.Option("--test-manifest", help="Ingested test_manifest.json path."),
+    ],
+    timeout_s: Annotated[
+        float,
+        typer.Option("--timeout-s", help="Per-mirror Overpass timeout in seconds."),
+    ] = 45.0,
+    skip_if_nonempty: Annotated[
+        bool,
+        typer.Option(
+            "--skip-if-nonempty",
+            help="Skip sites whose veto vector layers already contain features.",
+        ),
+    ] = False,
+) -> None:
+    """Refresh OSM Overpass veto vectors for test and negative-control sites."""
+    if not test_manifest.is_file():
+        msg = f"--test-manifest file not found: {test_manifest}"
+        raise typer.BadParameter(msg)
+    if not math.isfinite(timeout_s) or timeout_s <= 0.0:
+        msg = f"--timeout-s must be positive and finite, got {timeout_s}"
+        raise typer.BadParameter(msg)
+    summary = refresh_overpass_vectors(
+        test_manifest,
+        timeout_s=timeout_s,
+        skip_if_nonempty=skip_if_nonempty,
+    )
+    table = Table(title="Overpass vector refresh", show_header=False)
+    table.add_column("Item", style="bold")
+    table.add_column("Value")
+    table.add_row("Manifest", str(test_manifest))
+    table.add_row("Sites", str(summary["sites"]))
+    table.add_row("Hits", str(summary["hits"]))
+    table.add_row("Layer counts", str(summary["layer_counts"]))
     console.print(table)
 
 

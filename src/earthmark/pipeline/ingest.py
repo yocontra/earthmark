@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import shutil
@@ -66,7 +67,12 @@ DEFAULT_RESOLUTION_M: Final = 0.5
 FALLBACK_DISK_RADIUS_M: Final = 15.0
 BACKGROUND_OFFSET_M: Final = 800.0
 QL1_CACHE_CAP_BYTES: Final = 1 << 30
-OVERPASS_URL: Final = "https://overpass-api.de/api/interpreter"
+OVERPASS_URLS: Final = (
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+    "https://overpass-api.de/api/interpreter",
+)
 EPT_RESOURCES_URL: Final = (
     "https://raw.githubusercontent.com/hobuinc/usgs-lidar/master/boundaries/resources.geojson"
 )
@@ -1250,38 +1256,97 @@ def _write_veto_geojson(
         )
 
 
-async def _request_overpass(bbox_wgs84: tuple[float, float, float, float]) -> httpx.Response:
-    query = build_overpass_query(bbox_wgs84)
-    async with httpx.AsyncClient(timeout=OVERPASS_TIMEOUT_S, follow_redirects=True) as client:
-        return await client.post(
-            OVERPASS_URL,
-            data={"data": query},
-            headers={"User-Agent": USE_USER_AGENT},
-            timeout=OVERPASS_TIMEOUT_S,
-        )
-
-
-def _extract_overpass_response(
-    response: httpx.Response,
+async def _try_overpass_mirrors(
+    client: httpx.AsyncClient,
+    *,
+    query: str,
     features_by_layer: dict[str, list[dict[str, object]]],
+    site_id: str,
+    timeout_s: float,
+) -> bool:
+    headers = {"User-Agent": USE_USER_AGENT}
+    for url in OVERPASS_URLS:
+        try:
+            response = await client.post(
+                url,
+                data={"data": query},
+                headers=headers,
+                timeout=timeout_s,
+            )
+        except (httpx.HTTPError, OSError, TimeoutError) as exc:
+            logger.warning("Overpass mirror %s failed for %s: %s", url, site_id, exc)
+            continue
+        if response.status_code != 200:
+            logger.warning(
+                "Overpass mirror %s returned HTTP %s for %s; trying next mirror",
+                url,
+                response.status_code,
+                site_id,
+            )
+            continue
+        try:
+            payload = cast("object", response.json())
+        except (ValueError, httpx.HTTPError) as exc:
+            logger.warning(
+                "Overpass mirror %s returned non-JSON body for %s: %s; trying next mirror",
+                url,
+                site_id,
+                exc,
+            )
+            continue
+        if not isinstance(payload, dict):
+            logger.warning("Overpass mirror %s returned unexpected payload for %s", url, site_id)
+            continue
+        elements = cast("dict[str, object]", payload).get("elements")
+        if not isinstance(elements, list):
+            logger.warning(
+                "Overpass mirror %s returned JSON without elements for %s; trying next mirror",
+                url,
+                site_id,
+            )
+            continue
+        _parse_overpass_elements(cast("list[object]", elements), features_by_layer)
+        logger.info("Overpass mirror %s succeeded for %s", url, site_id)
+        return True
+    logger.warning("All Overpass mirrors failed for %s; writing empty layers", site_id)
+    return False
+
+
+async def _fetch_overpass_layers(
+    bbox_wgs84: tuple[float, float, float, float],
     *,
     site_id: str,
-) -> bool:
-    if response.status_code != 200:
-        logger.warning(
-            "Overpass returned status %s for %s; writing empty layers",
-            response.status_code,
-            site_id,
+    client: httpx.AsyncClient | None = None,
+    timeout_s: float = OVERPASS_TIMEOUT_S,
+) -> tuple[bool, dict[str, list[dict[str, object]]]]:
+    features_by_layer: dict[str, list[dict[str, object]]] = {name: [] for name in VETO_LAYER_NAMES}
+    query = build_overpass_query(bbox_wgs84)
+    if client is not None:
+        hit = await _try_overpass_mirrors(
+            client,
+            query=query,
+            features_by_layer=features_by_layer,
+            site_id=site_id,
+            timeout_s=timeout_s,
         )
-        return False
-    payload = cast("object", response.json())
-    if not isinstance(payload, dict):
-        return False
-    elements = cast("dict[str, object]", payload).get("elements")
-    if not isinstance(elements, list):
-        return False
-    _parse_overpass_elements(cast("list[object]", elements), features_by_layer)
-    return True
+        return hit, features_by_layer
+    try:
+        async with httpx.AsyncClient(
+            timeout=timeout_s,
+            follow_redirects=True,
+            headers={"User-Agent": USE_USER_AGENT},
+        ) as owned:
+            hit = await _try_overpass_mirrors(
+                owned,
+                query=query,
+                features_by_layer=features_by_layer,
+                site_id=site_id,
+                timeout_s=timeout_s,
+            )
+    except (httpx.HTTPError, OSError, ValueError) as exc:
+        logger.warning("Overpass fetch failed for %s: %s; writing empty layers", site_id, exc)
+        return False, features_by_layer
+    return hit, features_by_layer
 
 
 async def fetch_overpass_vectors(
@@ -1289,18 +1354,186 @@ async def fetch_overpass_vectors(
     vectors_dir: Path,
     *,
     site_id: str,
+    client: httpx.AsyncClient | None = None,
+    timeout_s: float = OVERPASS_TIMEOUT_S,
 ) -> bool:
     """Fetch OSM veto vectors and write the five GeoJSON layers; never raises."""
-    features_by_layer: dict[str, list[dict[str, object]]] = {name: [] for name in VETO_LAYER_NAMES}
-    hit = False
-    try:
-        response = await _request_overpass(bbox_wgs84)
-    except (httpx.HTTPError, OSError, ValueError) as exc:
-        logger.warning("Overpass fetch failed for %s: %s; writing empty layers", site_id, exc)
-    else:
-        hit = _extract_overpass_response(response, features_by_layer, site_id=site_id)
+    hit, features_by_layer = await _fetch_overpass_layers(
+        bbox_wgs84,
+        site_id=site_id,
+        client=client,
+        timeout_s=timeout_s,
+    )
     _write_veto_geojson(vectors_dir, features_by_layer)
     return hit
+
+
+def _vector_layers_nonempty(vectors_dir: Path) -> bool:
+    for name in VETO_LAYER_NAMES:
+        path = vectors_dir / f"{name}.geojson"
+        if not path.is_file():
+            continue
+        try:
+            payload = read_json(path)
+        except OSError, TypeError, ValueError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        features = cast("dict[str, Any]", payload).get("features")
+        if isinstance(features, list) and len(cast("list[object]", features)) > 0:
+            return True
+    return False
+
+
+def _existing_layer_counts(vectors_dir: Path) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for name in VETO_LAYER_NAMES:
+        path = vectors_dir / f"{name}.geojson"
+        count = 0
+        if path.is_file():
+            try:
+                payload = read_json(path)
+            except OSError, TypeError, ValueError:
+                payload = None
+            if isinstance(payload, dict):
+                features = cast("dict[str, Any]", payload).get("features")
+                if isinstance(features, list):
+                    count = len(cast("list[object]", features))
+        counts[name] = count
+    return counts
+
+
+def _manifest_vector_sites(
+    manifest_path: Path,
+) -> list[tuple[str, dict[str, Any], Path]]:
+    payload = read_json(manifest_path)
+    if not isinstance(payload, dict):
+        msg = f"test manifest must be a JSON object: {manifest_path}"
+        raise TypeError(msg)
+    mapping = cast("dict[str, Any]", payload)
+    base = manifest_path.parent
+    sites: list[tuple[str, dict[str, Any], Path]] = []
+    index = 0
+    for split in ("test", "negative_control"):
+        raw_entries = mapping.get(split, [])
+        if not isinstance(raw_entries, list):
+            msg = f"test manifest {split!r} must be a list"
+            raise TypeError(msg)
+        for raw_entry in cast("list[object]", raw_entries):
+            if not isinstance(raw_entry, dict):
+                msg = f"test manifest {split!r} entries must be JSON objects"
+                raise TypeError(msg)
+            entry = cast("dict[str, Any]", raw_entry)
+            raw_site_id = entry.get("site_id")
+            site_id = (
+                raw_site_id if isinstance(raw_site_id, str) and raw_site_id else f"site_{index:03d}"
+            )
+            index += 1
+            raw_vectors = entry.get("vectors_dir")
+            if isinstance(raw_vectors, str) and raw_vectors:
+                candidate = Path(raw_vectors)
+                vectors_dir = candidate if candidate.is_absolute() else base / candidate
+            else:
+                vectors_dir = base / "vectors" / site_id
+            sites.append((site_id, entry, vectors_dir))
+    return sites
+
+
+def _entry_bbox_wgs84(
+    entry: Mapping[str, Any],
+    *,
+    to_wgs84: Transformer,
+) -> tuple[float, float, float, float]:
+    raw_bounds = entry.get("bounds_32612")
+    if isinstance(raw_bounds, (list, tuple)) and len(raw_bounds) == 4:
+        items = cast("list[object] | tuple[object, ...]", raw_bounds)
+        if all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in items):
+            numbers = [float(cast("float", value)) for value in items]
+            return _bounds_wgs84(
+                (numbers[0], numbers[1], numbers[2], numbers[3]),
+                to_wgs84,
+            )
+    lat = entry.get("lat")
+    lon = entry.get("lon")
+    if (
+        isinstance(lat, (int, float))
+        and isinstance(lon, (int, float))
+        and not isinstance(lat, bool)
+        and not isinstance(lon, bool)
+    ):
+        delta = 0.005
+        return (
+            float(cast("float", lon)) - delta,
+            float(cast("float", lat)) - delta,
+            float(cast("float", lon)) + delta,
+            float(cast("float", lat)) + delta,
+        )
+    msg = "manifest site requires bounds_32612 or lat/lon"
+    raise ValueError(msg)
+
+
+async def _refresh_overpass_vectors_async(
+    sites: Sequence[tuple[str, dict[str, Any], Path]],
+    *,
+    timeout_s: float,
+    skip_if_nonempty: bool,
+) -> dict[str, Any]:
+    to_wgs84 = Transformer.from_crs("EPSG:32612", "EPSG:4326", always_xy=True)
+    layer_counts: dict[str, int] = dict.fromkeys(VETO_LAYER_NAMES, 0)
+    hits = 0
+    async with httpx.AsyncClient(
+        timeout=timeout_s,
+        follow_redirects=True,
+        headers={"User-Agent": USE_USER_AGENT},
+    ) as client:
+        for site_id, entry, vectors_dir in sites:
+            if skip_if_nonempty and _vector_layers_nonempty(vectors_dir):
+                existing = _existing_layer_counts(vectors_dir)
+                for name in VETO_LAYER_NAMES:
+                    layer_counts[name] += existing[name]
+                continue
+            bbox_wgs84 = _entry_bbox_wgs84(entry, to_wgs84=to_wgs84)
+            hit, features_by_layer = await _fetch_overpass_layers(
+                bbox_wgs84,
+                site_id=site_id,
+                client=client,
+                timeout_s=timeout_s,
+            )
+            _write_veto_geojson(vectors_dir, features_by_layer)
+            if hit:
+                hits += 1
+            for name in VETO_LAYER_NAMES:
+                layer_counts[name] += len(features_by_layer[name])
+    return {"sites": len(sites), "hits": hits, "layer_counts": layer_counts}
+
+
+def refresh_overpass_vectors(
+    test_manifest_path: Path,
+    *,
+    timeout_s: float = 45.0,
+    skip_if_nonempty: bool = False,
+) -> dict[str, Any]:
+    """Refresh OSM Overpass veto GeoJSONs for test and negative-control sites.
+
+    ``hits`` counts sites whose fresh fetch succeeded through a working mirror;
+    sites skipped by ``skip_if_nonempty`` contribute their existing layer counts
+    to ``layer_counts`` but are not counted as fresh hits.
+    """
+    if not math.isfinite(timeout_s) or timeout_s <= 0.0:
+        msg = f"timeout_s must be positive and finite, got {timeout_s}"
+        raise ValueError(msg)
+    manifest_path = Path(test_manifest_path)
+    if not manifest_path.is_file():
+        msg = f"test manifest not found: {manifest_path}"
+        raise FileNotFoundError(msg)
+    sites = _manifest_vector_sites(manifest_path)
+    return asyncio.run(
+        _refresh_overpass_vectors_async(
+            sites,
+            timeout_s=timeout_s,
+            skip_if_nonempty=skip_if_nonempty,
+        )
+    )
 
 
 def _cap_plan(

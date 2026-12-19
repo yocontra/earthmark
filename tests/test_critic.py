@@ -101,6 +101,13 @@ def test_verdict_requires_all_five_hypotheses():
         CriticVerdict.model_validate(_validation_payload(negative))
 
 
+def test_critic_system_prompt_uses_placeholder_tokens():
+    assert "concrete panel-by-panel observation" not in CRITIC_SYSTEM_PROMPT
+    assert "deterministic check that would falsify the verdict" not in CRITIC_SYSTEM_PROMPT
+    assert "<specific observation from the six panels>" in CRITIC_SYSTEM_PROMPT
+    assert "<specific check that would overturn the verdict>" in CRITIC_SYSTEM_PROMPT
+
+
 def test_parse_critic_verdict_extracts_fenced_and_prose_json():
     payload = _verdict_payload()
     fenced = (
