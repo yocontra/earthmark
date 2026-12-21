@@ -12,7 +12,9 @@ import numpy as np
 import pytest
 import torch
 from pyproj import Transformer
+from typer.testing import CliRunner
 
+from earthmark.cli import app
 from earthmark.critic import HYPOTHESIS_NAMES, CriticVerdict
 from earthmark.evidence import EvidenceLedger
 from earthmark.jsonio import read_json, write_json
@@ -708,6 +710,132 @@ async def test_low_support_and_nan_tiles_logged_no_data(tmp_path: Path) -> None:
     assert summary["n_novel_candidates"] == 0
     assert (config.out_dir / "discoveries.json").is_file()
     assert (config.out_dir / "report.html").is_file()
+
+
+def test_cli_scan_help_lists_all_flags() -> None:
+    """Scan CLI help exposes every scan configuration option."""
+    runner = CliRunner()
+    result = runner.invoke(app, ["scan", "--help"], env={"COLUMNS": "200"})
+    assert result.exit_code == 0, result.output
+    for option in (
+        "--out",
+        "--checkpoint",
+        "--ept-project",
+        "--bbox",
+        "--backbone",
+        "--aerial-backbone",
+        "--hidden-dim",
+        "--tile-size",
+        "--stride-px",
+        "--resolution-m",
+        "--coarse-threshold",
+        "--fine-threshold",
+        "--critic-backend",
+        "--critic-model",
+        "--critic-adapter",
+        "--critic-min-prob",
+        "--max-tiles",
+        "--max-critic-plates",
+        "--known-sites-path",
+        "--known-match-radius-m",
+        "--ept-cache-path",
+        "--device",
+        "--tta",
+        "--no-tta",
+        "--terrain-floor-weight",
+    ):
+        assert option in result.output, f"missing option {option}"
+
+
+def test_cli_ingest_sw_help_lists_known_site_flags() -> None:
+    """ingest-sw CLI help exposes expanded known-site and hard-negative flags."""
+    runner = CliRunner()
+    result = runner.invoke(app, ["ingest-sw", "--help"], env={"COLUMNS": "200"})
+    assert result.exit_code == 0, result.output
+    for option in (
+        "--include-known-sites",
+        "--no-include-known-sites",
+        "--known-sites-path",
+        "--max-hard-neg-buildings",
+    ):
+        assert option in result.output, f"missing option {option}"
+
+
+def test_cli_scan_validates_inputs(tmp_path: Path) -> None:
+    """Scan CLI rejects missing checkpoints, absent area filters, bad bboxes, and bad thresholds."""
+    runner = CliRunner()
+    out = tmp_path / "scan_out"
+    checkpoint = tmp_path / "proposer.pt"
+    missing = runner.invoke(
+        app,
+        ["scan", "--out", str(out), "--checkpoint", str(checkpoint), "--bbox", "0,0,1,1"],
+    )
+    assert missing.exit_code == 2
+    assert "--checkpoint file not found" in missing.output
+
+    checkpoint.write_bytes(b"checkpoint")
+    no_area = runner.invoke(
+        app,
+        ["scan", "--out", str(out), "--checkpoint", str(checkpoint)],
+    )
+    assert no_area.exit_code == 2
+    assert "--ept-project or --bbox" in no_area.output
+
+    bad_bbox = runner.invoke(
+        app,
+        ["scan", "--out", str(out), "--checkpoint", str(checkpoint), "--bbox", "1,0,0,1"],
+    )
+    assert bad_bbox.exit_code == 2
+    assert "min_lon < max_lon" in bad_bbox.output
+
+    malformed_bbox = runner.invoke(
+        app,
+        ["scan", "--out", str(out), "--checkpoint", str(checkpoint), "--bbox", "0,0,1"],
+    )
+    assert malformed_bbox.exit_code == 2
+    assert "--bbox must be" in malformed_bbox.output
+
+    bad_threshold = runner.invoke(
+        app,
+        [
+            "scan",
+            "--out",
+            str(out),
+            "--checkpoint",
+            str(checkpoint),
+            "--bbox",
+            "0,0,1,1",
+            "--coarse-threshold",
+            "1.5",
+        ],
+    )
+    assert bad_threshold.exit_code == 2
+    assert "--coarse-threshold must lie in [0, 1]" in bad_threshold.output
+
+    bad_backend = runner.invoke(
+        app,
+        [
+            "scan",
+            "--out",
+            str(out),
+            "--checkpoint",
+            str(checkpoint),
+            "--bbox",
+            "0,0,1,1",
+            "--critic-backend",
+            "bogus",
+        ],
+    )
+    assert bad_backend.exit_code == 2
+    assert "unsupported --critic-backend" in bad_backend.output
+
+
+def test_cli_ingest_sw_rejects_negative_hard_neg_cap() -> None:
+    """ingest-sw CLI rejects a negative --max-hard-neg-buildings value."""
+    runner = CliRunner()
+    result = runner.invoke(app, ["ingest-sw", "--max-hard-neg-buildings", "-1"])
+    assert result.exit_code == 2
+    assert "--max-hard-neg-buildings must be non-negative" in result.output
 
 
 def test_match_known_site_public_restricted_and_geojson_loading(tmp_path: Path) -> None:

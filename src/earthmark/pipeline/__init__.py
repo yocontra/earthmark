@@ -19,8 +19,16 @@ from earthmark.pipeline.ingest import (
     is_within_leakage_radius,
     split_leakage_polygons,
 )
+from earthmark.pipeline.scan import (
+    ScanCell,
+    ScanConfig,
+    plan_scan_grid,
+    run_arizona_scan,
+)
 
 __all__ = [
+    "ScanCell",
+    "ScanConfig",
     "SiteCluster",
     "SitePlan",
     "SiteReference",
@@ -32,6 +40,8 @@ __all__ = [
     "is_within_leakage_radius",
     "load_ssl_encoder_weights",
     "mine_hard_negatives_and_finetune",
+    "plan_scan_grid",
+    "run_arizona_scan",
     "run_site_evaluation",
     "split_leakage_polygons",
 ]
