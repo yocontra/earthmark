@@ -92,7 +92,7 @@ def _all_zero_verdict_payload() -> dict[str, object]:
 
 def _install_fake_mlx_vlm(
     monkeypatch: pytest.MonkeyPatch,
-    responses: list[str],
+    responses: list[str | Exception],
 ) -> tuple[
     list[tuple[tuple[object, ...], dict[str, object]]],
     list[tuple[tuple[object, ...], dict[str, object]]],
@@ -107,7 +107,10 @@ def _install_fake_mlx_vlm(
 
     def fake_generate(*args: object, **kwargs: object) -> SimpleNamespace:
         generate_calls.append((args, dict(kwargs)))
-        return SimpleNamespace(text=next(response_iter))
+        response = next(response_iter)
+        if isinstance(response, Exception):
+            raise response
+        return SimpleNamespace(text=response)
 
     def fake_apply_chat_template(*args: object, **kwargs: object) -> str:
         template_calls.append((args, dict(kwargs)))
@@ -276,6 +279,45 @@ def test_generate_mlx_passes_messages_and_temperature_to_chat_template(
     assert template_kwargs["num_images"] == 1
     assert generate_calls[0][1]["temperature"] == 0.2
     assert generate_calls[0][1]["max_tokens"] == 512
+
+
+def test_generate_mlx_falls_back_without_logits_processor_on_structured_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    plate = tmp_path / "plate.png"
+    plate.write_bytes(b"plate")
+    processor_sentinel = object()
+
+    def fake_build_processor(processor: object) -> object:
+        del processor
+        return processor_sentinel
+
+    monkeypatch.setattr(critic_vlm, "_build_verdict_logits_processor", fake_build_processor)
+    _, generate_calls = _install_fake_mlx_vlm(
+        monkeypatch,
+        [
+            RuntimeError("LLGuidance matcher error: failed to build matcher"),
+            json.dumps(_verdict_payload()),
+        ],
+    )
+    critic = LocalVLMCritic(backend="mlx", mlx_model="fake/model", max_tokens=768)
+
+    raw = critic._generate_mlx(plate, context="max_delta_z_m=1.0", temperature=0.3)
+
+    assert len(generate_calls) == 2
+    first_args, first_kwargs = generate_calls[0]
+    assert first_kwargs["logits_processors"] == [processor_sentinel]
+    assert first_args[3] == str(plate)
+    second_args, second_kwargs = generate_calls[1]
+    assert second_args == first_args
+    assert "logits_processors" not in second_kwargs
+    assert second_kwargs["max_tokens"] == 768
+    assert second_kwargs["temperature"] == 0.3
+    assert second_kwargs["verbose"] is False
+    verdict = parse_critic_verdict(raw, backend="mlx")
+    assert verdict.winning_hypothesis == "archaeological_earthwork"
+    assert verdict.scores["archaeological_earthwork"] == 0.8
+    assert verdict.calibrated_arch_prob == 0.72
 
 
 def test_local_vlm_critic_mlx_retries_degenerate_verdict(
