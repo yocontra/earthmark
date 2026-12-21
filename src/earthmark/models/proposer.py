@@ -25,7 +25,7 @@ CLASS_NAMES: tuple[str, ...] = (
     "linear_earthwork",
 )
 AERIAL_CHANNELS = 4
-AERIAL_DROPOUT = 0.50
+AERIAL_DROPOUT = 0.65
 DINOV3_SAT493M_BACKBONE = "vit_large_patch16_dinov3.sat493m"
 
 
@@ -79,6 +79,7 @@ class DualStreamProposer(nn.Module):
         num_classes: int = len(CLASS_NAMES),
         hidden_dim: int = 128,
         aerial_dropout: float = AERIAL_DROPOUT,
+        aerial_residual_scale: float = 0.35,
     ) -> None:
         super().__init__()
         if hidden_dim <= 0:
@@ -90,9 +91,13 @@ class DualStreamProposer(nn.Module):
         if not 0.0 <= aerial_dropout <= 1.0:
             msg = f"aerial_dropout must be in [0, 1], got {aerial_dropout}"
             raise ValueError(msg)
+        if not math.isfinite(aerial_residual_scale) or not 0.0 <= aerial_residual_scale <= 1.0:
+            msg = f"aerial_residual_scale must be in [0, 1], got {aerial_residual_scale}"
+            raise ValueError(msg)
         self.in_channels = in_channels
         self.aerial_channels = aerial_channels
         self.aerial_dropout = aerial_dropout
+        self.aerial_residual_scale = aerial_residual_scale
         self.terrain_norm = nn.BatchNorm2d(in_channels)
         self.terrain_encoder = TerrainEncoder(
             terrain_backbone,
@@ -197,8 +202,8 @@ class DualStreamProposer(nn.Module):
             gate_logits = self.fusion_gates[index](
                 torch.cat([terrain_projected, aerial_feature], dim=1)
             )
-            gate = torch.sigmoid(cast("Tensor", gate_logits))
-            fused_levels.append(gate * terrain_projected + (1.0 - gate) * aerial_feature)
+            modulation = self.aerial_residual_scale * torch.tanh(cast("Tensor", gate_logits))
+            fused_levels.append(terrain_projected + modulation * aerial_feature)
         return fused_levels
 
     def _top_down(self, fused_levels: Sequence[Tensor]) -> Tensor:
@@ -252,6 +257,7 @@ def _negative_peak_loss(
     *,
     neg_peak_weight: float,
     neg_peak_topk: int,
+    neg_tiles_only: bool = True,
 ) -> Tensor:
     if neg_peak_weight <= 0.0:
         return fg_logits.new_zeros(())
@@ -261,6 +267,8 @@ def _negative_peak_loss(
     flat_bg = bg_mask.reshape(bg_mask.shape[0], -1)
     tile_losses: list[Tensor] = []
     for b in range(fg_logits.shape[0]):
+        if neg_tiles_only and float(target[b].sum()) > 0.5:
+            continue
         bg_logits = flat_logits[b][flat_bg[b]]
         if bg_logits.numel() == 0:
             continue
@@ -277,24 +285,15 @@ def _negative_peak_loss(
     return torch.stack(tile_losses).mean()
 
 
-def proposer_loss(
-    fg_logits: Tensor,
-    class_logits: Tensor,
-    fg_mask: Tensor,
-    class_mask: Tensor,
+def _validate_loss_args(
     *,
-    pos_weight: float = 3.0,
-    dice_weight: float = 1.0,
-    ce_weight: float = 1.0,
-    neg_peak_weight: float = 0.35,
-    neg_peak_topk: int = 64,
-) -> Tensor:
-    """Weighted BCE plus soft Dice foreground loss plus multi-class cross entropy.
-
-    Both negative tiles and background pixels of positive tiles outside a 7x7
-    dilation of the foreground mask receive a top-k peak penalty that pushes down
-    their highest foreground logits, suppressing localized false-positive blobs.
-    """
+    pos_weight: float,
+    neg_peak_weight: float,
+    neg_peak_topk: int,
+    tversky_alpha: float,
+    tversky_beta: float,
+    focal_gamma: float,
+) -> None:
     if not math.isfinite(pos_weight) or pos_weight <= 0.0:
         msg = f"pos_weight must be positive and finite, got {pos_weight}"
         raise ValueError(msg)
@@ -304,6 +303,48 @@ def proposer_loss(
     if neg_peak_topk < 1:
         msg = f"neg_peak_topk must be at least 1, got {neg_peak_topk}"
         raise ValueError(msg)
+    if not math.isfinite(tversky_alpha) or tversky_alpha < 0.0:
+        msg = f"tversky_alpha must be non-negative and finite, got {tversky_alpha}"
+        raise ValueError(msg)
+    if not math.isfinite(tversky_beta) or tversky_beta < 0.0:
+        msg = f"tversky_beta must be non-negative and finite, got {tversky_beta}"
+        raise ValueError(msg)
+    if not math.isfinite(focal_gamma) or focal_gamma < 0.0:
+        msg = f"focal_gamma must be non-negative and finite, got {focal_gamma}"
+        raise ValueError(msg)
+
+
+def proposer_loss(
+    fg_logits: Tensor,
+    class_logits: Tensor,
+    fg_mask: Tensor,
+    class_mask: Tensor,
+    *,
+    pos_weight: float = 8.0,
+    dice_weight: float = 1.0,
+    ce_weight: float = 1.0,
+    neg_peak_weight: float = 0.40,
+    neg_peak_topk: int = 64,
+    tversky_alpha: float = 0.30,
+    tversky_beta: float = 0.70,
+    focal_gamma: float = 1.5,
+    neg_tiles_only: bool = True,
+) -> Tensor:
+    """Focal weighted BCE plus recall-weighted Tversky plus multi-class cross entropy.
+
+    Pure negative tiles (`neg_tiles_only=True`, default) receive a top-k peak
+    penalty that pushes down their highest foreground logits, suppressing
+    localized false-positive blobs; positive tiles are skipped so unannotated
+    ruins inside a positive tile are not penalized as background false alarms.
+    """
+    _validate_loss_args(
+        pos_weight=pos_weight,
+        neg_peak_weight=neg_peak_weight,
+        neg_peak_topk=neg_peak_topk,
+        tversky_alpha=tversky_alpha,
+        tversky_beta=tversky_beta,
+        focal_gamma=focal_gamma,
+    )
     target = fg_mask.to(dtype=fg_logits.dtype)
     if target.ndim == fg_logits.ndim - 1:
         target = target.unsqueeze(1)
@@ -318,11 +359,22 @@ def proposer_loss(
             align_corners=False,
         )
     weight = torch.tensor(pos_weight, device=fg_logits.device, dtype=fg_logits.dtype)
-    bce = functional.binary_cross_entropy_with_logits(fg_logits, target, pos_weight=weight)
+    bce_raw = functional.binary_cross_entropy_with_logits(
+        fg_logits,
+        target,
+        pos_weight=weight,
+        reduction="none",
+    )
     probabilities = torch.sigmoid(fg_logits)
-    intersection = (probabilities * target).sum(dim=(-2, -1))
-    denominator = probabilities.sum(dim=(-2, -1)) + target.sum(dim=(-2, -1))
-    dice = (1.0 - (2.0 * intersection + 1.0) / (denominator + 1.0)).mean()
+    if focal_gamma > 0.0:
+        prob_t = probabilities * target + (1.0 - probabilities) * (1.0 - target)
+        bce = (((1.0 - prob_t).clamp_min(0.0) ** focal_gamma) * bce_raw).mean()
+    else:
+        bce = bce_raw.mean()
+    tp = (probabilities * target).sum(dim=(-2, -1))
+    fp = (probabilities * (1.0 - target)).sum(dim=(-2, -1))
+    fn = ((1.0 - probabilities) * target).sum(dim=(-2, -1))
+    tversky = (1.0 - (tp + 1.0) / (tp + tversky_alpha * fp + tversky_beta * fn + 1.0)).mean()
     labels = class_mask.to(dtype=torch.long)
     if labels.ndim == class_logits.ndim:
         labels = labels.squeeze(1)
@@ -342,8 +394,9 @@ def proposer_loss(
         target,
         neg_peak_weight=neg_peak_weight,
         neg_peak_topk=neg_peak_topk,
+        neg_tiles_only=neg_tiles_only,
     )
-    return bce + dice_weight * dice + ce_weight * ce + neg_peak_weight * neg_peak_loss
+    return bce + dice_weight * tversky + ce_weight * ce + neg_peak_weight * neg_peak_loss
 
 
 def _to_numpy(value: Tensor | np.ndarray) -> np.ndarray:
@@ -457,11 +510,13 @@ def _component_box(
     else:
         center_y = (y_min + y_max - 1) / 2.0
         center_x = (x_min + x_max - 1) / 2.0
+    vals = probability[component]
+    score = 0.5 * float(vals.mean()) + 0.5 * float(np.percentile(vals, 90))
     return ProposerBox(
         bbox_yx=(float(y_min), float(x_min), float(y_max), float(x_max)),
         center_yx=(center_y, center_x),
         radius_m=math.sqrt(area_m2 / math.pi),
-        score=float(probability[component].mean()),
+        score=score,
         class_name=_component_class_name(class_map, component),
         area_m2=float(area_m2),
     )
