@@ -2262,6 +2262,27 @@ def run_eval_command(
         int,
         typer.Option("--max-critic-plates", help="Maximum surviving candidates to render."),
     ] = 8,
+    tta: Annotated[
+        bool,
+        typer.Option(
+            "--tta/--no-tta",
+            help="Average four D4 rotations at inference for rotation-stable scores.",
+        ),
+    ] = True,
+    terrain_floor_weight: Annotated[
+        float,
+        typer.Option(
+            "--terrain-floor-weight",
+            help="Minimum fraction of the terrain-only probability kept when aerial is present.",
+        ),
+    ] = 0.75,
+    critic_prob_threshold: Annotated[
+        float,
+        typer.Option(
+            "--critic-prob-threshold",
+            help="Minimum calibrated archive probability for critic acceptance.",
+        ),
+    ] = 0.55,
     out: Annotated[Path, typer.Option("--out", help="Evaluation output directory.")] = Path(
         "runs_v2/site_eval"
     ),
@@ -2273,6 +2294,12 @@ def run_eval_command(
             raise typer.BadParameter(msg)
     if not 0.0 <= score_threshold <= 1.0:
         msg = f"--score-threshold must lie in [0, 1], got {score_threshold}"
+        raise typer.BadParameter(msg)
+    if not 0.0 <= terrain_floor_weight <= 1.0:
+        msg = f"--terrain-floor-weight must lie in [0, 1], got {terrain_floor_weight}"
+        raise typer.BadParameter(msg)
+    if not 0.0 <= critic_prob_threshold <= 1.0:
+        msg = f"--critic-prob-threshold must lie in [0, 1], got {critic_prob_threshold}"
         raise typer.BadParameter(msg)
     if critic_backend not in CRITIC_BACKENDS:
         msg = f"unsupported --critic-backend {critic_backend!r}"
@@ -2290,6 +2317,9 @@ def run_eval_command(
         critic_model=critic_model,
         critic_adapter=critic_adapter,
         max_critic_plates=max_critic_plates,
+        tta=tta,
+        terrain_floor_weight=terrain_floor_weight,
+        critic_prob_threshold=critic_prob_threshold,
     )
     table = Table(title="Site evaluation", show_header=False)
     table.add_column("Item", style="bold")
