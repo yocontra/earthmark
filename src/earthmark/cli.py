@@ -45,11 +45,13 @@ from earthmark.models import (
     train_proposer,
 )
 from earthmark.pipeline import (
+    ScanConfig,
     build_proposer_detector,
     build_vlm_sft_from_train_manifest,
     ingest_southwest,
     load_ssl_encoder_weights,
     mine_hard_negatives_and_finetune,
+    run_arizona_scan,
     run_site_evaluation,
 )
 from earthmark.pipeline.infer import (
@@ -2052,6 +2054,24 @@ def ingest_sw_command(
             help="Allow slow .laz downloads when EPT streaming is unavailable.",
         ),
     ] = False,
+    include_known_sites: Annotated[
+        bool,
+        typer.Option(
+            "--include-known-sites/--no-include-known-sites",
+            help="Append expanded training sites from known_sites.json.",
+        ),
+    ] = False,
+    known_sites_path: Annotated[
+        Path | None,
+        typer.Option("--known-sites-path", help="Optional known_sites.json path override."),
+    ] = None,
+    max_hard_neg_buildings: Annotated[
+        int,
+        typer.Option(
+            "--max-hard-neg-buildings",
+            help="Maximum hard-negative buildings mined per site.",
+        ),
+    ] = 40,
 ) -> None:
     """Ingest US Southwest tiles, labels, NAIP, LiDAR/DEM, and OSM veto vectors."""
     if tile_size <= 0:
@@ -2059,6 +2079,9 @@ def ingest_sw_command(
         raise typer.BadParameter(msg)
     if not math.isfinite(resolution_m) or resolution_m <= 0.0:
         msg = f"--resolution-m must be positive and finite, got {resolution_m}"
+        raise typer.BadParameter(msg)
+    if max_hard_neg_buildings < 0:
+        msg = f"--max-hard-neg-buildings must be non-negative, got {max_hard_neg_buildings}"
         raise typer.BadParameter(msg)
     summary = asyncio.run(
         ingest_southwest(
@@ -2072,6 +2095,9 @@ def ingest_sw_command(
             skip_overpass=skip_overpass,
             skip_ql1=skip_ql1,
             allow_slow_laz=allow_slow_laz,
+            include_known_sites=include_known_sites,
+            known_sites_path=known_sites_path,
+            max_hard_neg_buildings=max_hard_neg_buildings,
         )
     )
     split_counts = summary.get("split_counts")
@@ -2398,4 +2424,258 @@ def eval_command(
     table.add_row("FP / km^2", f"{report.fp_per_km2:.4f}")
     table.add_row("Precision@10", f"{report.precision_at_10:.4f}")
     table.add_row("Output", str(destination / "site_eval.json"))
+    console.print(table)
+
+
+def _parse_bbox_wgs84(value: str) -> tuple[float, float, float, float]:
+    parts = [part.strip() for part in value.split(",")]
+    if len(parts) != 4:
+        msg = f"--bbox must be 'min_lon,min_lat,max_lon,max_lat', got {value!r}"
+        raise typer.BadParameter(msg)
+    try:
+        numbers = tuple(float(part) for part in parts)
+    except ValueError:
+        msg = f"--bbox contains non-numeric values: {value!r}"
+        raise typer.BadParameter(msg) from None
+    min_lon, min_lat, max_lon, max_lat = numbers[0], numbers[1], numbers[2], numbers[3]
+    if not all(math.isfinite(number) for number in numbers):
+        msg = f"--bbox requires finite coordinates, got {value!r}"
+        raise typer.BadParameter(msg)
+    if min_lon >= max_lon or min_lat >= max_lat:
+        msg = "--bbox requires min_lon < max_lon and min_lat < max_lat"
+        raise typer.BadParameter(msg)
+    return (min_lon, min_lat, max_lon, max_lat)
+
+
+def _validate_scan_inputs(
+    checkpoint: Path,
+    ept_project: str | None,
+    bbox: str | None,
+) -> tuple[float, float, float, float] | None:
+    if not checkpoint.is_file():
+        msg = f"--checkpoint file not found: {checkpoint}"
+        raise typer.BadParameter(msg)
+    if ept_project is None and bbox is None:
+        msg = "at least one of --ept-project or --bbox is required"
+        raise typer.BadParameter(msg)
+    if ept_project is not None and not ept_project.strip():
+        msg = "--ept-project must be non-empty when provided"
+        raise typer.BadParameter(msg)
+    return _parse_bbox_wgs84(bbox) if bbox is not None else None
+
+
+def _validate_scan_intervals(
+    *,
+    coarse_threshold: float,
+    fine_threshold: float,
+    critic_min_prob: float,
+    terrain_floor_weight: float,
+) -> None:
+    for label, value in (
+        ("--coarse-threshold", coarse_threshold),
+        ("--fine-threshold", fine_threshold),
+        ("--critic-min-prob", critic_min_prob),
+        ("--terrain-floor-weight", terrain_floor_weight),
+    ):
+        if not 0.0 <= value <= 1.0:
+            msg = f"{label} must lie in [0, 1], got {value}"
+            raise typer.BadParameter(msg)
+
+
+def _validate_scan_numeric(
+    *,
+    tile_size: int,
+    stride_px: int,
+    hidden_dim: int,
+    resolution_m: float,
+    max_tiles: int | None,
+    max_critic_plates: int,
+    known_match_radius_m: float,
+    critic_backend: str,
+) -> None:
+    if tile_size <= 0:
+        msg = f"--tile-size must be positive, got {tile_size}"
+        raise typer.BadParameter(msg)
+    if stride_px <= 0:
+        msg = f"--stride-px must be positive, got {stride_px}"
+        raise typer.BadParameter(msg)
+    if hidden_dim <= 0:
+        msg = f"--hidden-dim must be positive, got {hidden_dim}"
+        raise typer.BadParameter(msg)
+    if not math.isfinite(resolution_m) or resolution_m <= 0.0:
+        msg = f"--resolution-m must be positive and finite, got {resolution_m}"
+        raise typer.BadParameter(msg)
+    if max_tiles is not None and max_tiles < 0:
+        msg = f"--max-tiles must be non-negative, got {max_tiles}"
+        raise typer.BadParameter(msg)
+    if max_critic_plates < 0:
+        msg = f"--max-critic-plates must be non-negative, got {max_critic_plates}"
+        raise typer.BadParameter(msg)
+    if not math.isfinite(known_match_radius_m) or known_match_radius_m < 0.0:
+        msg = f"--known-match-radius-m must be non-negative and finite, got {known_match_radius_m}"
+        raise typer.BadParameter(msg)
+    if critic_backend not in CRITIC_BACKENDS:
+        msg = f"unsupported --critic-backend {critic_backend!r}"
+        raise typer.BadParameter(msg)
+
+
+@app.command("scan")
+def scan_command(
+    *,
+    out: Annotated[
+        Path,
+        typer.Option("--out", help="Output directory for scan state, discoveries, and report."),
+    ],
+    checkpoint: Annotated[
+        Path,
+        typer.Option("--checkpoint", help="Trained proposer checkpoint path."),
+    ],
+    ept_project: Annotated[
+        str | None,
+        typer.Option("--ept-project", help="Optional 3DEP EPT project filter."),
+    ] = None,
+    bbox: Annotated[
+        str | None,
+        typer.Option("--bbox", help="Bounding box as min_lon,min_lat,max_lon,max_lat."),
+    ] = None,
+    backbone: Annotated[
+        str,
+        typer.Option("--backbone", help="Terrain backbone matching the checkpoint."),
+    ] = "convnext_small",
+    aerial_backbone: Annotated[
+        str,
+        typer.Option("--aerial-backbone", help="Aerial backbone matching the checkpoint."),
+    ] = "resnet18",
+    hidden_dim: Annotated[
+        int,
+        typer.Option("--hidden-dim", help="FPN hidden dimension matching the checkpoint."),
+    ] = 128,
+    tile_size: Annotated[int, typer.Option("--tile-size", help="Tile side in pixels.")] = 512,
+    stride_px: Annotated[int, typer.Option("--stride-px", help="Grid stride in pixels.")] = 448,
+    resolution_m: Annotated[
+        float,
+        typer.Option("--resolution-m", help="Pixel size in metres."),
+    ] = 0.5,
+    coarse_threshold: Annotated[
+        float,
+        typer.Option("--coarse-threshold", help="Coarse proposal probability threshold."),
+    ] = 0.25,
+    fine_threshold: Annotated[
+        float,
+        typer.Option("--fine-threshold", help="Fine proposal probability threshold."),
+    ] = 0.25,
+    critic_backend: Annotated[
+        str,
+        typer.Option("--critic-backend", help="Critic backend: none, auto, mlx, or ollama."),
+    ] = "mlx",
+    critic_model: Annotated[
+        str | None,
+        typer.Option("--critic-model", help="Optional critic model override."),
+    ] = None,
+    critic_adapter: Annotated[
+        Path | None,
+        typer.Option("--critic-adapter", help="Optional LoRA adapter path."),
+    ] = None,
+    critic_min_prob: Annotated[
+        float,
+        typer.Option("--critic-min-prob", help="Minimum critic probability for acceptance."),
+    ] = 0.65,
+    max_tiles: Annotated[
+        int | None,
+        typer.Option("--max-tiles", help="Optional cap on scanned tiles per run."),
+    ] = None,
+    max_critic_plates: Annotated[
+        int,
+        typer.Option("--max-critic-plates", help="Maximum coarse hits sent to fine/critic stage."),
+    ] = 100,
+    known_sites_path: Annotated[
+        Path | None,
+        typer.Option("--known-sites-path", help="Optional known_sites.json path override."),
+    ] = None,
+    known_match_radius_m: Annotated[
+        float,
+        typer.Option("--known-match-radius-m", help="Known-site match radius in metres."),
+    ] = 150.0,
+    ept_cache_path: Annotated[
+        Path | None,
+        typer.Option("--ept-cache-path", help="Optional cached EPT resources GeoJSON path."),
+    ] = None,
+    device: Annotated[str, typer.Option("--device", help="Device preference.")] = "auto",
+    tta: Annotated[
+        bool,
+        typer.Option(
+            "--tta/--no-tta",
+            help="Average four D4 rotations at inference for rotation-stable scores.",
+        ),
+    ] = True,
+    terrain_floor_weight: Annotated[
+        float,
+        typer.Option(
+            "--terrain-floor-weight",
+            help="Minimum fraction of the terrain-only probability kept when aerial is present.",
+        ),
+    ] = 0.75,
+) -> None:
+    """Run the resumable coarse-to-fine Arizona 3DEP EPT discovery scan."""
+    bbox_wgs84 = _validate_scan_inputs(checkpoint, ept_project, bbox)
+    _validate_scan_intervals(
+        coarse_threshold=coarse_threshold,
+        fine_threshold=fine_threshold,
+        critic_min_prob=critic_min_prob,
+        terrain_floor_weight=terrain_floor_weight,
+    )
+    _validate_scan_numeric(
+        tile_size=tile_size,
+        stride_px=stride_px,
+        hidden_dim=hidden_dim,
+        resolution_m=resolution_m,
+        max_tiles=max_tiles,
+        max_critic_plates=max_critic_plates,
+        known_match_radius_m=known_match_radius_m,
+        critic_backend=critic_backend,
+    )
+    config = ScanConfig(
+        out_dir=out,
+        proposer_checkpoint=checkpoint,
+        bbox_wgs84=bbox_wgs84,
+        ept_project=ept_project,
+        backbone=backbone,
+        aerial_backbone=aerial_backbone,
+        hidden_dim=hidden_dim,
+        tile_size=tile_size,
+        stride_px=stride_px,
+        resolution_m=resolution_m,
+        coarse_threshold=coarse_threshold,
+        fine_threshold=fine_threshold,
+        critic_backend=critic_backend,
+        critic_model=critic_model,
+        critic_adapter=critic_adapter,
+        critic_min_prob=critic_min_prob,
+        max_tiles=max_tiles,
+        max_critic_plates=max_critic_plates,
+        known_sites_path=known_sites_path,
+        known_match_radius_m=known_match_radius_m,
+        ept_cache_path=ept_cache_path,
+        device=device,
+        tta=tta,
+        terrain_floor_weight=terrain_floor_weight,
+    )
+    payload = asyncio.run(run_arizona_scan(config))
+    summary_raw = payload.get("summary")
+    summary: Mapping[str, object] = (
+        cast("Mapping[str, object]", summary_raw) if isinstance(summary_raw, dict) else {}
+    )
+    redacted = payload.get("redacted_restricted_matches")
+    table = Table(title="Arizona scan", show_header=False)
+    table.add_column("Item", style="bold")
+    table.add_column("Value")
+    table.add_row("Cells planned", str(summary.get("n_cells_planned")))
+    table.add_row("Cells scanned", str(summary.get("n_cells_in_state")))
+    table.add_row("Coarse hits", str(summary.get("n_coarse_hits")))
+    table.add_row("Novel discoveries", str(summary.get("n_novel_candidates")))
+    table.add_row("Known confirmations", str(summary.get("n_known_confirmations")))
+    table.add_row("Redacted restricted matches", str(redacted))
+    table.add_row("Discoveries JSON", str(out / "discoveries.json"))
+    table.add_row("Discoveries GeoJSON", str(out / "discoveries.geojson"))
+    table.add_row("Report", str(out / "report.html"))
     console.print(table)
