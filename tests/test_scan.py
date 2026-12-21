@@ -1,0 +1,839 @@
+"""Offline tests for the resumable Arizona 3DEP EPT scan scanner."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
+
+import anyio.lowlevel
+import numpy as np
+import pytest
+import torch
+from pyproj import Transformer
+
+from earthmark.critic import HYPOTHESIS_NAMES, CriticVerdict
+from earthmark.evidence import EvidenceLedger
+from earthmark.jsonio import read_json, write_json
+from earthmark.models.proposer import ProposerBox
+from earthmark.pipeline import ingest as ingest_module
+from earthmark.pipeline import scan as scan_module
+from earthmark.pipeline.ingest import load_ept_index
+from earthmark.pipeline.scan import (
+    ScanConfig,
+    append_scan_state,
+    load_known_sites,
+    load_scan_state,
+    match_known_site,
+    plan_scan_grid,
+    run_arizona_scan,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from numpy.typing import NDArray
+
+RESOLUTION_M = 0.5
+TILE_PX = 64
+STRIDE_PX = 56
+
+
+def _polygon_geometry(
+    min_lon: float,
+    min_lat: float,
+    max_lon: float,
+    max_lat: float,
+) -> dict[str, object]:
+    return {
+        "type": "Polygon",
+        "coordinates": [
+            [
+                [min_lon, min_lat],
+                [max_lon, min_lat],
+                [max_lon, max_lat],
+                [min_lon, max_lat],
+                [min_lon, min_lat],
+            ]
+        ],
+    }
+
+
+def _ept_feature(
+    name: str,
+    min_lon: float,
+    min_lat: float,
+    max_lon: float,
+    max_lat: float,
+) -> dict[str, object]:
+    return {
+        "type": "Feature",
+        "properties": {"name": name},
+        "geometry": _polygon_geometry(min_lon, min_lat, max_lon, max_lat),
+    }
+
+
+def _build_ept_index(
+    tmp_path: Path,
+    filename: str,
+    features: Sequence[dict[str, object]],
+) -> Any:
+    cache_path = tmp_path / filename
+    write_json(
+        cache_path,
+        {"type": "FeatureCollection", "features": list(features)},
+    )
+    return load_ept_index(cache_path)
+
+
+def _test_index(tmp_path: Path) -> Any:
+    return _build_ept_index(
+        tmp_path,
+        "_ept_test.geojson",
+        [
+            _ept_feature("AZ_Test", -111.01, 32.19, -110.80, 32.21),
+            _ept_feature("NM_Far", -106.0, 35.0, -105.0, 36.0),
+        ],
+    )
+
+
+TEST_BBOX = (-110.9005, 32.2, -110.8995, 32.2002)
+
+
+def _config(
+    tmp_path: Path,
+    *,
+    critic_backend: str = "mlx",
+    known_sites_path: Path | None = None,
+    known_match_radius_m: float = 150.0,
+    max_tiles: int | None = None,
+    max_critic_plates: int = 10,
+) -> ScanConfig:
+    return ScanConfig(
+        out_dir=tmp_path / "scan_out",
+        proposer_checkpoint=tmp_path / "proposer.pt",
+        bbox_wgs84=TEST_BBOX,
+        ept_project="AZ_Test",
+        tile_size=TILE_PX,
+        stride_px=STRIDE_PX,
+        resolution_m=RESOLUTION_M,
+        critic_backend=critic_backend,
+        critic_min_prob=0.65,
+        max_tiles=max_tiles,
+        max_critic_plates=max_critic_plates,
+        known_sites_path=known_sites_path,
+        known_match_radius_m=known_match_radius_m,
+        min_support_pts_m2=1.0,
+        max_missing_fraction=0.5,
+        tta=True,
+        terrain_floor_weight=0.75,
+        seed=7,
+    )
+
+
+def _ring_dem(size: int = TILE_PX, resolution_m: float = RESOLUTION_M) -> NDArray[np.float64]:
+    yy, xx = np.mgrid[0:size, 0:size]
+    center = (size - 1) / 2.0
+    radius = np.hypot(yy - center, xx - center) * resolution_m
+    return 1000.0 + 0.6 * np.exp(-(((radius - 5.0) / 0.8) ** 2))
+
+
+def _rust_rasters(dem: NDArray[np.float64], support: NDArray[np.float32]) -> Any:
+    return ingest_module._TileRasters(dem=dem, support=support, source_mode="ql1_ept_dfm")
+
+
+class _FakeProposer:
+    def __init__(self) -> None:
+        self.calls = 0
+        self.last: tuple[bool, bool, float] | None = None
+
+    def predict_boxes(
+        self,
+        terrain: np.ndarray,
+        aerial: np.ndarray | None,
+        *,
+        resolution_m: float,
+        threshold: float,
+        tta: bool,
+        terrain_floor_weight: float,
+    ) -> list[ProposerBox]:
+        del terrain_floor_weight
+        self.calls += 1
+        self.last = (aerial is not None, tta, threshold)
+        terrain_array = np.asarray(terrain)
+        if float(np.ptp(terrain_array[0])) <= 0.02:
+            return []
+        size = int(terrain_array.shape[-1])
+        center = (size - 1) / 2.0
+        return [
+            ProposerBox(
+                bbox_yx=(16.0, 16.0, 48.0, 48.0),
+                center_yx=(center, center),
+                radius_m=5.0,
+                score=0.9,
+                class_name="enclosure",
+                area_m2=math.pi * 25.0,
+            )
+        ]
+
+
+class _NoopProposer:
+    def predict_boxes(
+        self,
+        terrain: np.ndarray,
+        aerial: np.ndarray | None,
+        *,
+        resolution_m: float,
+        threshold: float,
+        tta: bool,
+        terrain_floor_weight: float,
+    ) -> list[ProposerBox]:
+        del terrain, aerial, resolution_m, threshold, tta, terrain_floor_weight
+        _ = self
+        msg = "proposer must not run when every tile is no_data"
+        raise AssertionError(msg)
+
+
+def _critic_verdict(prob: float = 0.9) -> CriticVerdict:
+    scores = dict.fromkeys(HYPOTHESIS_NAMES, 0.02)
+    scores["archaeological_earthwork"] = prob
+    return CriticVerdict(
+        scores=scores,
+        winning_hypothesis="archaeological_earthwork",
+        calibrated_arch_prob=prob,
+        evidence_observations=[
+            "closed circular rim in LRM panel",
+            "uniform ground support across the enclosure",
+        ],
+        falsifying_check="field survey finds no wall or compaction anomaly",
+        backend="fake",
+    )
+
+
+class _FakeCritic:
+    def __init__(self) -> None:
+        self.plates: list[tuple[Path, str]] = []
+
+    def judge_plate(self, plate_path: Path, *, context: str = "") -> CriticVerdict:
+        self.plates.append((Path(plate_path), context))
+        return _critic_verdict()
+
+
+def test_plan_scan_grid_filters_ept_and_project(tmp_path: Path) -> None:
+    index = _build_ept_index(
+        tmp_path,
+        "_ept_grid.geojson",
+        [
+            _ept_feature("AZ_Alpha", -111.004, 32.196, -110.998, 32.202),
+            _ept_feature("AZ_Beta", -111.001, 32.199, -110.995, 32.205),
+            _ept_feature("NM_Far", -106.0, 35.0, -105.0, 36.0),
+        ],
+    )
+    bbox = (-111.003, 32.197, -110.999, 32.201)
+    cells = plan_scan_grid(
+        bbox_wgs84=bbox,
+        ept_index=index,
+        tile_size=TILE_PX,
+        stride_px=STRIDE_PX,
+        resolution_m=RESOLUTION_M,
+    )
+    assert cells
+    step_m = STRIDE_PX * RESOLUTION_M
+    tile_m = TILE_PX * RESOLUTION_M
+    seen: set[str] = set()
+    for cell in cells:
+        assert cell.cell_id not in seen
+        seen.add(cell.cell_id)
+        min_x, min_y, max_x, max_y = cell.bounds_32612
+        assert max_x - min_x == pytest.approx(tile_m)
+        assert max_y - min_y == pytest.approx(tile_m)
+        assert min_x == pytest.approx(cell.col * step_m)
+        assert min_y == pytest.approx(cell.row * step_m)
+        assert cell.ept_urls == tuple(sorted(cell.ept_urls))
+        assert cell.ept_urls
+        assert all("NM_Far" not in url for url in cell.ept_urls)
+        lon_min, lat_min, lon_max, lat_max = cell.bounds_wgs84
+        assert lon_min < lon_max
+        assert lat_min < lat_max
+    assert any(len(cell.ept_urls) == 2 for cell in cells)
+
+    alpha_cells = plan_scan_grid(
+        bbox_wgs84=bbox,
+        ept_index=index,
+        ept_project="AZ_Alpha",
+        tile_size=TILE_PX,
+        stride_px=STRIDE_PX,
+        resolution_m=RESOLUTION_M,
+    )
+    assert alpha_cells
+    assert all(len(cell.ept_urls) == 1 for cell in alpha_cells)
+    assert all("AZ_Alpha" in cell.ept_urls[0] for cell in alpha_cells)
+
+    beta_cells = plan_scan_grid(
+        bbox_wgs84=None,
+        ept_index=index,
+        ept_project="AZ_Beta",
+        tile_size=TILE_PX,
+        stride_px=STRIDE_PX,
+        resolution_m=RESOLUTION_M,
+    )
+    assert beta_cells
+    assert all(len(cell.ept_urls) == 1 for cell in beta_cells)
+    assert all("AZ_Beta" in cell.ept_urls[0] for cell in beta_cells)
+    beta_min_lon = min(cell.bounds_wgs84[0] for cell in beta_cells)
+    assert beta_min_lon == pytest.approx(-111.001, abs=0.002)
+
+    assert (
+        plan_scan_grid(
+            bbox_wgs84=bbox,
+            ept_index=index,
+            ept_project="NO_SUCH_PROJECT",
+            tile_size=TILE_PX,
+            stride_px=STRIDE_PX,
+            resolution_m=RESOLUTION_M,
+        )
+        == []
+    )
+
+
+def test_state_helpers_roundtrip_and_validate(tmp_path: Path) -> None:
+    state_path = tmp_path / "scan_state.jsonl"
+    assert load_scan_state(state_path) == {}
+    append_scan_state(state_path, {"cell_id": "r000001_c000001", "status": "empty"})
+    append_scan_state(
+        state_path,
+        {"cell_id": "r000001_c000002", "status": "coarse_hit", "coarse_max_prob": 0.8},
+    )
+    state = load_scan_state(state_path)
+    assert set(state) == {"r000001_c000001", "r000001_c000002"}
+    assert state["r000001_c000002"]["status"] == "coarse_hit"
+    assert state["r000001_c000002"]["coarse_max_prob"] == 0.8
+    with pytest.raises(ValueError, match="status must be one of"):
+        append_scan_state(state_path, {"cell_id": "x", "status": "bogus"})
+
+
+async def test_resume_skips_recorded_cells_and_processes_new_cells(tmp_path: Path) -> None:
+    index = _test_index(tmp_path)
+    config = _config(tmp_path, critic_backend="none", max_tiles=1)
+    calls: list[tuple[float, float, float, float]] = []
+
+    async def fake_fetch(ept_urls: Sequence[str], **kwargs: Any) -> Any:
+        await anyio.lowlevel.checkpoint()
+        del ept_urls
+        bounds = cast("tuple[float, float, float, float]", kwargs["bounds"])
+        calls.append(bounds)
+        zeros = np.zeros((TILE_PX, TILE_PX), dtype=np.float64)
+        support = np.zeros((TILE_PX, TILE_PX), dtype=np.float32)
+        return _rust_rasters(zeros, support)
+
+    def fake_proposer_factory(*, with_aerial: bool) -> _NoopProposer:
+        del with_aerial
+        return _NoopProposer()
+
+    planned = plan_scan_grid(
+        bbox_wgs84=config.bbox_wgs84,
+        ept_index=index,
+        ept_project=config.ept_project,
+        tile_size=config.tile_size,
+        stride_px=config.stride_px,
+        resolution_m=config.resolution_m,
+    )
+    assert len(planned) >= 3
+
+    await run_arizona_scan(
+        config,
+        fetch_tile_fn=fake_fetch,
+        proposer_factory=fake_proposer_factory,
+        ept_index=index,
+    )
+    state_path = config.out_dir / "scan_state.jsonl"
+    state_after_first = load_scan_state(state_path)
+    assert len(calls) == 1
+    assert len(state_after_first) == 1
+    first_entry = next(iter(state_after_first.values()))
+    assert first_entry["status"] == "no_data"
+
+    await run_arizona_scan(
+        config,
+        fetch_tile_fn=fake_fetch,
+        proposer_factory=fake_proposer_factory,
+        ept_index=index,
+    )
+    state_after_second = load_scan_state(state_path)
+    assert len(calls) == 2
+    assert calls[1] != calls[0]
+    assert len(state_after_second) == 2
+    assert set(state_after_second) > set(state_after_first)
+    assert all(entry["status"] == "no_data" for entry in state_after_second.values())
+
+
+async def test_full_coarse_to_fine_pipeline_outputs(tmp_path: Path) -> None:
+    index = _test_index(tmp_path)
+    config = _config(tmp_path, critic_backend="mlx")
+    calls = 0
+    naip_calls: list[tuple[tuple[float, float, float, float], int, int]] = []
+    vector_calls: list[tuple[tuple[float, float, float, float], Path, str]] = []
+    created_proposers: list[tuple[bool, _FakeProposer]] = []
+    critic_factory_calls = 0
+    fake_critic = _FakeCritic()
+
+    async def fake_fetch(ept_urls: Sequence[str], **kwargs: Any) -> Any:
+        nonlocal calls
+        await anyio.lowlevel.checkpoint()
+        del ept_urls, kwargs
+        calls += 1
+        support = np.full((TILE_PX, TILE_PX), 5.0, dtype=np.float32)
+        if calls == 1:
+            return _rust_rasters(_ring_dem(), support)
+        return _rust_rasters(np.full((TILE_PX, TILE_PX), 1000.0, dtype=np.float64), support)
+
+    def fake_proposer_factory(*, with_aerial: bool) -> _FakeProposer:
+        proposer = _FakeProposer()
+        created_proposers.append((with_aerial, proposer))
+        return proposer
+
+    async def fake_naip(bounds: tuple[float, float, float, float], **kwargs: Any) -> np.ndarray:
+        await anyio.lowlevel.checkpoint()
+        width = int(cast("int", kwargs["width"]))
+        height = int(cast("int", kwargs["height"]))
+        naip_calls.append((bounds, width, height))
+        return np.full((4, height, width), 0.5, dtype=np.float32)
+
+    async def fake_vectors(
+        bbox: tuple[float, float, float, float],
+        vectors_dir: Path,
+        *,
+        site_id: str,
+    ) -> bool:
+        await anyio.lowlevel.checkpoint()
+        vector_calls.append((bbox, vectors_dir, site_id))
+        return True
+
+    def fake_critic_factory() -> _FakeCritic:
+        nonlocal critic_factory_calls
+        critic_factory_calls += 1
+        return fake_critic
+
+    payload = await run_arizona_scan(
+        config,
+        fetch_tile_fn=fake_fetch,
+        fetch_naip_fn=fake_naip,
+        fetch_vectors_fn=fake_vectors,
+        critic_factory=fake_critic_factory,
+        proposer_factory=fake_proposer_factory,
+        ept_index=index,
+    )
+
+    planned = plan_scan_grid(
+        bbox_wgs84=config.bbox_wgs84,
+        ept_index=index,
+        ept_project=config.ept_project,
+        tile_size=config.tile_size,
+        stride_px=config.stride_px,
+        resolution_m=config.resolution_m,
+    )
+    assert len(planned) >= 2
+    assert calls == len(planned)
+
+    out_dir = config.out_dir
+    state = load_scan_state(out_dir / "scan_state.jsonl")
+    assert len(state) == len(planned)
+    hit_cells = [cell_id for cell_id, entry in state.items() if entry["status"] == "coarse_hit"]
+    empty_cells = [cell_id for cell_id, entry in state.items() if entry["status"] == "empty"]
+    assert len(hit_cells) == 1
+    assert len(empty_cells) == len(planned) - 1
+
+    hits_root = out_dir / "hits"
+    hit_dirs = [path for path in hits_root.iterdir() if path.is_dir()]
+    assert [path.name for path in hit_dirs] == hit_cells
+    hit_dir = hits_root / hit_cells[0]
+    for name in ("dem.npy", "support.npy", "terrain.npy", "meta.json"):
+        assert (hit_dir / name).is_file()
+    meta = cast("dict[str, Any]", read_json(hit_dir / "meta.json"))
+    assert meta["cell_id"] == hit_cells[0]
+    assert len(meta["ept_urls"]) == 1
+    for empty_cell in empty_cells:
+        assert not (hits_root / empty_cell).exists()
+
+    assert len(created_proposers) == 2
+    coarse_with_aerial, coarse_proposer = created_proposers[0]
+    fine_with_aerial, fine_proposer = created_proposers[1]
+    assert coarse_with_aerial is False
+    assert fine_with_aerial is True
+    assert coarse_proposer.last == (False, False, 0.25)
+    assert fine_proposer.last == (True, True, 0.25)
+    assert len(naip_calls) == 1
+    assert naip_calls[0][1:] == (TILE_PX, TILE_PX)
+    assert len(vector_calls) == 1
+    assert vector_calls[0][2] == hit_cells[0]
+    assert critic_factory_calls == 1
+    assert len(fake_critic.plates) == 1
+    assert "class=enclosure" in fake_critic.plates[0][1]
+
+    summary = cast("dict[str, Any]", payload["summary"])
+    assert summary["n_coarse_hits"] == 1
+    assert summary["n_veto_passed"] == 1
+    assert summary["n_critic_judged"] == 1
+    assert summary["n_critic_failures"] == 0
+    assert summary["n_novel_candidates"] == 1
+    assert summary["n_known_confirmations"] == 0
+    assert summary["redacted_restricted_matches"] == 0
+    assert summary["n_evidence_records"] == 1
+    assert summary["status_counts"]["coarse_hit"] == 1
+    assert summary["status_counts"]["empty"] == len(planned) - 1
+
+    novel_rows = cast("list[dict[str, Any]]", payload["novel_candidates"])
+    assert len(novel_rows) == 1
+    row = novel_rows[0]
+    assert row["combined_score"] == pytest.approx(0.9 * 0.9)
+    assert row["proposer_score"] == pytest.approx(0.9)
+    assert row["critic_arch_prob"] == pytest.approx(0.9)
+    assert row["winning_hypothesis"] == "archaeological_earthwork"
+    assert row["evidence"] == [
+        "closed circular rim in LRM panel",
+        "uniform ground support across the enclosure",
+    ]
+    candidate_id = str(row["candidate_id"])
+    assert row["plate"] == f"plates/{candidate_id}.png"
+    assert (out_dir / "plates" / f"{candidate_id}.png").is_file()
+
+    ledger = EvidenceLedger(out_dir / "evidence.jsonl")
+    records = ledger.read_all(verify=True)
+    assert len(records) == 1
+    assert records[0].candidate_id == candidate_id
+    assert records[0].sensitivity == "public"
+    assert records[0].proposer_score == pytest.approx(0.9)
+    assert records[0].critic_verdict is not None
+    assert set(records[0].input_hashes) == {"dem", "terrain", "support", "aerial"}
+
+    discoveries = cast("dict[str, Any]", read_json(out_dir / "discoveries.json"))
+    assert discoveries["schema"] == "earthmark.arizona_scan.v1"
+    assert discoveries["redacted_restricted_matches"] == 0
+    assert len(discoveries["novel_candidates"]) == 1
+    assert discoveries["known_confirmations"] == []
+
+    geojson = cast("dict[str, Any]", read_json(out_dir / "discoveries.geojson"))
+    assert geojson["type"] == "FeatureCollection"
+    features = cast("list[dict[str, Any]]", geojson["features"])
+    assert len(features) == 1
+    coords = cast("list[float]", features[0]["geometry"]["coordinates"])
+    assert coords == [row["lon"], row["lat"]]
+    assert features[0]["properties"]["combined_score"] == pytest.approx(0.81)
+
+    report = (out_dir / "report.html").read_text(encoding="utf-8")
+    assert candidate_id in report
+    assert f"plates/{candidate_id}.png" in report
+    assert "OpenStreetMap" in report
+    assert "0.810" in report
+    assert "closed circular rim in LRM panel" in report
+    assert "field survey finds no wall" in report
+
+
+async def test_restricted_known_site_matches_redacted_from_all_outputs(tmp_path: Path) -> None:
+    index = _test_index(tmp_path)
+    planned = plan_scan_grid(
+        bbox_wgs84=TEST_BBOX,
+        ept_index=index,
+        ept_project="AZ_Test",
+        tile_size=TILE_PX,
+        stride_px=STRIDE_PX,
+        resolution_m=RESOLUTION_M,
+    )
+    first_cell = planned[0]
+    min_x, _min_y, _max_x, max_y = first_cell.bounds_32612
+    to_wgs84 = Transformer.from_crs("EPSG:32612", "EPSG:4326", always_xy=True)
+    candidate_lon, candidate_lat = to_wgs84.transform(
+        min_x + 0.5 * (TILE_PX - 1) * RESOLUTION_M,
+        max_y - 0.5 * (TILE_PX - 1) * RESOLUTION_M,
+    )
+    restricted_name = "SECRET_RESTRICTED_SITE_ALPHA"
+    known_sites_path = tmp_path / "known_sites.json"
+    write_json(
+        known_sites_path,
+        [
+            {
+                "name": restricted_name,
+                "lat": float(candidate_lat),
+                "lon": float(candidate_lon),
+                "sensitivity": "restricted",
+            }
+        ],
+    )
+    config = _config(
+        tmp_path,
+        critic_backend="mlx",
+        known_sites_path=known_sites_path,
+        known_match_radius_m=150.0,
+    )
+    calls = 0
+
+    async def fake_fetch(ept_urls: Sequence[str], **kwargs: Any) -> Any:
+        nonlocal calls
+        await anyio.lowlevel.checkpoint()
+        del ept_urls, kwargs
+        calls += 1
+        support = np.full((TILE_PX, TILE_PX), 5.0, dtype=np.float32)
+        if calls == 1:
+            return _rust_rasters(_ring_dem(), support)
+        return _rust_rasters(np.full((TILE_PX, TILE_PX), 1000.0, dtype=np.float64), support)
+
+    def fake_proposer_factory(*, with_aerial: bool) -> _FakeProposer:
+        del with_aerial
+        return _FakeProposer()
+
+    async def fake_naip(bounds: tuple[float, float, float, float], **kwargs: Any) -> np.ndarray:
+        await anyio.lowlevel.checkpoint()
+        del bounds
+        width = int(cast("int", kwargs["width"]))
+        height = int(cast("int", kwargs["height"]))
+        return np.full((4, height, width), 0.5, dtype=np.float32)
+
+    async def fake_vectors(
+        bbox: tuple[float, float, float, float],
+        vectors_dir: Path,
+        *,
+        site_id: str,
+    ) -> bool:
+        await anyio.lowlevel.checkpoint()
+        del bbox, vectors_dir, site_id
+        return True
+
+    payload = await run_arizona_scan(
+        config,
+        fetch_tile_fn=fake_fetch,
+        fetch_naip_fn=fake_naip,
+        fetch_vectors_fn=fake_vectors,
+        critic_factory=_FakeCritic,
+        proposer_factory=fake_proposer_factory,
+        ept_index=index,
+    )
+    assert payload["redacted_restricted_matches"] == 1
+    assert payload["novel_candidates"] == []
+    assert payload["known_confirmations"] == []
+    summary = cast("dict[str, Any]", payload["summary"])
+    assert summary["n_veto_passed"] == 1
+    assert summary["n_novel_candidates"] == 0
+    assert summary["redacted_restricted_matches"] == 1
+    assert summary["n_evidence_records"] == 0
+
+    match = match_known_site(
+        float(candidate_lat),
+        float(candidate_lon),
+        load_known_sites(known_sites_path),
+        150.0,
+    )
+    assert match.is_known_site is True
+    assert match.matched_known_name == "restricted_site"
+    assert match.matched_sensitivity == "restricted"
+
+    out_dir = config.out_dir
+    geojson = cast("dict[str, Any]", read_json(out_dir / "discoveries.geojson"))
+    assert geojson["features"] == []
+    leaked_coord_strings = {
+        f"{candidate_lat:.6f}",
+        f"{candidate_lon:.6f}",
+        str(round(float(candidate_lat), 6)),
+        str(round(float(candidate_lon), 6)),
+    }
+    output_files = [
+        out_dir / "discoveries.json",
+        out_dir / "discoveries.geojson",
+        out_dir / "report.html",
+    ]
+    evidence_path = out_dir / "evidence.jsonl"
+    if evidence_path.is_file():
+        output_files.append(evidence_path)
+    for path in output_files:
+        text = path.read_text(encoding="utf-8")
+        assert restricted_name not in text
+        assert 'restricted_site"' not in text
+        for coord_text in leaked_coord_strings:
+            assert coord_text not in text, f"{coord_text} leaked into {path.name}"
+    assert "1 restricted known-site matches were redacted" in (out_dir / "report.html").read_text(
+        encoding="utf-8"
+    )
+
+
+async def test_low_support_and_nan_tiles_logged_no_data(tmp_path: Path) -> None:
+    index = _test_index(tmp_path)
+    config = _config(tmp_path, critic_backend="none", max_tiles=4)
+    calls = 0
+
+    async def fake_fetch(ept_urls: Sequence[str], **kwargs: Any) -> Any:
+        nonlocal calls
+        await anyio.lowlevel.checkpoint()
+        del ept_urls, kwargs
+        calls += 1
+        shape = (TILE_PX, TILE_PX)
+        if calls == 1:
+            return _rust_rasters(
+                np.full(shape, 1000.0, dtype=np.float64),
+                np.zeros(shape, dtype=np.float32),
+            )
+        if calls == 2:
+            return _rust_rasters(
+                np.full(shape, np.nan, dtype=np.float64),
+                np.full(shape, 5.0, dtype=np.float32),
+            )
+        if calls == 3:
+            dem = np.full(shape, 1000.0, dtype=np.float64)
+            dem[: int(TILE_PX * 0.8), :] = np.nan
+            return _rust_rasters(dem, np.full(shape, 5.0, dtype=np.float32))
+        return _rust_rasters(
+            np.full(shape, 1000.0, dtype=np.float64),
+            np.full(shape, np.nan, dtype=np.float32),
+        )
+
+    def fake_proposer_factory(*, with_aerial: bool) -> _NoopProposer:
+        del with_aerial
+        return _NoopProposer()
+
+    payload = await run_arizona_scan(
+        config,
+        fetch_tile_fn=fake_fetch,
+        proposer_factory=fake_proposer_factory,
+        ept_index=index,
+    )
+    state = load_scan_state(config.out_dir / "scan_state.jsonl")
+    assert len(state) == 4
+    assert all(entry["status"] == "no_data" for entry in state.values())
+    reasons = {entry.get("reason") for entry in state.values()}
+    assert reasons == {"low_support", "missing_fraction"}
+    hits_root = config.out_dir / "hits"
+    assert not hits_root.exists() or not list(hits_root.iterdir())
+    summary = cast("dict[str, Any]", payload["summary"])
+    assert summary["status_counts"]["no_data"] == 4
+    assert summary["n_coarse_hits"] == 0
+    assert summary["n_novel_candidates"] == 0
+    assert (config.out_dir / "discoveries.json").is_file()
+    assert (config.out_dir / "report.html").is_file()
+
+
+def test_match_known_site_public_restricted_and_geojson_loading(tmp_path: Path) -> None:
+    sites_path = tmp_path / "known_sites.json"
+    write_json(
+        sites_path,
+        [
+            {"name": "Public Site", "lat": 32.0, "lon": -111.0, "sensitivity": "public"},
+            {"name": "Secret Site", "lat": 32.1, "lon": -111.1, "sensitivity": "restricted"},
+            {"name": "Default Site", "lat": 32.2, "lon": -111.2},
+        ],
+    )
+    sites = load_known_sites(sites_path)
+    assert len(sites) == 3
+    assert [site.sensitivity for site in sites] == ["public", "restricted", "restricted"]
+
+    public_match = match_known_site(32.0005, -111.0005, sites, 150.0)
+    assert public_match.is_known_site is True
+    assert public_match.matched_known_name == "Public Site"
+    assert public_match.matched_sensitivity == "public"
+
+    restricted_match = match_known_site(32.1005, -111.1005, sites, 150.0)
+    assert restricted_match.is_known_site is True
+    assert restricted_match.matched_known_name == "restricted_site"
+    assert restricted_match.matched_sensitivity == "restricted"
+    assert "Secret Site" not in repr(restricted_match)
+
+    default_match = match_known_site(32.2005, -111.2005, sites, 150.0)
+    assert default_match.matched_known_name == "restricted_site"
+
+    miss = match_known_site(33.0, -112.0, sites, 150.0)
+    assert miss.is_known_site is False
+    assert miss.matched_known_name is None
+    assert miss.matched_sensitivity is None
+
+    geojson_path = tmp_path / "known_sites.geojson"
+    write_json(
+        geojson_path,
+        {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"name": "Geo Site", "sensitivity": "public"},
+                    "geometry": {"type": "Point", "coordinates": [-110.5, 31.5]},
+                }
+            ],
+        },
+    )
+    geo_sites = load_known_sites(geojson_path)
+    assert len(geo_sites) == 1
+    assert geo_sites[0].name == "Geo Site"
+    assert geo_sites[0].lat == pytest.approx(31.5)
+    assert geo_sites[0].lon == pytest.approx(-110.5)
+
+
+class _FakeTorchModel:
+    def __init__(self) -> None:
+        self.to_calls = 0
+        self.eval_calls = 0
+
+    def to(self, device: torch.device) -> _FakeTorchModel:
+        del device
+        self.to_calls += 1
+        return self
+
+    def eval(self) -> _FakeTorchModel:
+        self.eval_calls += 1
+        return self
+
+    def __call__(
+        self,
+        terrain: torch.Tensor,
+        aerial: torch.Tensor | None = None,
+    ) -> SimpleNamespace:
+        height, width = int(terrain.shape[-2]), int(terrain.shape[-1])
+        fg_value = 10.0 if aerial is None else -10.0
+        fg_logits = torch.full((1, 1, height, width), fg_value)
+        class_logits = torch.zeros((1, 5, height, width))
+        class_logits[:, 1, :, :] = 10.0
+        return SimpleNamespace(fg_logits=fg_logits, class_logits=class_logits)
+
+
+def test_predict_boxes_with_tta_applies_terrain_floor() -> None:
+    model = _FakeTorchModel()
+    terrain = torch.zeros((8, 32, 32))
+    aerial = torch.zeros((4, 32, 32))
+    output = scan_module._predict_boxes_with_tta(
+        cast("Any", model),
+        terrain,
+        aerial,
+        resolution_m=0.5,
+        threshold=0.25,
+        device=torch.device("cpu"),
+        tta=True,
+        terrain_floor_weight=0.75,
+    )
+    assert model.to_calls >= 1
+    assert model.eval_calls >= 1
+    assert len(output) == 1
+    box = output[0]
+    assert box.bbox_yx == (0.0, 0.0, 32.0, 32.0)
+    assert 0.70 < box.score < 0.80
+    assert box.class_name == "enclosure"
+
+    no_floor = scan_module._predict_boxes_with_tta(
+        cast("Any", model),
+        terrain,
+        aerial,
+        resolution_m=0.5,
+        threshold=0.25,
+        device=torch.device("cpu"),
+        tta=False,
+        terrain_floor_weight=0.0,
+    )
+    assert no_floor == []
+
+    terrain_only = scan_module._predict_boxes_with_tta(
+        cast("Any", model),
+        terrain,
+        None,
+        resolution_m=0.5,
+        threshold=0.25,
+        device=torch.device("cpu"),
+        tta=True,
+        terrain_floor_weight=0.75,
+    )
+    assert len(terrain_only) == 1
+    assert terrain_only[0].score > 0.95
