@@ -50,9 +50,41 @@ earthmark ingest-sw --out <dir>
 earthmark refresh-vectors --test-manifest <path>
 earthmark run-eval --checkpoint <path> --test-manifest <path> --out <dir>
 earthmark eval --pred <path> --ref <path> --out <path>
+earthmark export-release --proposer-checkpoint <path> --out <dir> --repo-id <id> --version <version>
 ```
 
 `planted-bench` is the calibration gate that must pass before field or human review. See [`docs/TRAINING.md`](docs/TRAINING.md) for the local training playbook and budget.
+
+## Verified Benchmarks (`v1` vs `v2.0.0`, `sw_v2_run8`)
+
+Metrics below are copied from the bundled `eval_report.json` for release `earthmark-v2-sw-d1`; none are rounded beyond the reported precision.
+
+| Evaluation | Scope | Verified result |
+| --- | --- | --- |
+| Frozen held-out `sw_test_v2` | `22` public SW ruins + `14` negative controls, `@0.115`, `Qwen2.5-VL-3B-Instruct-4bit` LoRA | Recall `0.455` (95% CI `[0.273, 0.636]`, `24.6x` vs `v1` `0.0185`); precision `0.588` (95% CI `[0.416, 0.833]`, `490x` vs `v1` `0.0012`); `P@10 = 0.700`; `8.72 FP/km²` (`12/14` negative controls rejected); `19/19` valid critic verdicts (`0/19` inconsistent) |
+| Secondary held-out `sw_real` | `4` ruins + `6` negative controls, `@0.115` | Recall `0.500`; precision `1.000` (`P@10 = 1.000`); `4/4` valid critic verdicts (`0/4` inconsistent) |
+| Stage 1B proposer | `VAL` (`n=40`, NAIP-matched) and `sw_test_v2`; shift equivariance; `planted-bench` | `VAL` `dual_auc = 0.785` / `terrain_auc = 0.782`; `sw_test_v2` `dual_auc = 0.799` / `terrain_auc = 0.789` (`8.7x` median separation `0.244` vs `0.028`); shift equivariance (`+48, +48` px) `0.748–0.944` across `6` public ruins; `planted-bench` (`size=512`) `0/18` (`0.0%`) decoys, `5/8` (`62.5%`) in `>=5` medium density (`stone_ring`, `rectangular_compound`, `mound` at `100%` precision; negative-relief `linear_canal` conservatively suppressed) |
+| Stage 3 critic | `Qwen2.5-VL-3B-Instruct-4bit` language LoRA; Eval C | `val_loss = 0.0713`; `val_token_accuracy = 97.48%`; `peak_memory = 6.11 GB` (runs on 16 GB Apple Silicon Macs); Eval C (`36` held-out plates, zero `score=` leak) `auroc_arch_score = 0.900`, `auroc_prob = 0.858`, `0/35` inconsistent (`35/36` valid JSON; 1 synthetic-peak fallback failure on `neg_urban_phx`, while end-to-end `eval_v2` achieved `19/19` valid including `neg_urban_phx`) |
+
+## Release Bundle & HuggingFace Upload
+
+`release/earthmark-v2-sw-d1/` (`487 MB`, `13` files) is the publication bundle for `earthmark/earthmark-v2-sw-d1` (`v2.0.0`): `safetensors` weights (`proposer.safetensors`, `ssl_encoder.safetensors`), `proposer_config.json`, `ssl_config.json`, `critic_lora/` adapter files, `eval_report.json`, the HuggingFace model card (`README.md`), `5` public 6-panel showcase plates in `assets/`, and `SHA256SUMS.txt` covering every bundled file.
+
+```python
+from earthmark import load_proposer_from_release, verify_release_checksums
+
+model, config, device = load_proposer_from_release("release/earthmark-v2-sw-d1")
+assert verify_release_checksums("release/earthmark-v2-sw-d1")
+```
+
+- `load_proposer_from_release(release_dir: Path | str, *, device: str | torch.device | None = "auto") -> tuple[DualStreamProposer, dict[str, object], torch.device]` rebuilds `DualStreamProposer` from `proposer_config.json`, loads `proposer.safetensors` with `strict=True`, and resolves `device="auto"` to CUDA → MPS → CPU.
+- `verify_release_checksums(release_dir: Path | str) -> bool` re-hashes every entry in `SHA256SUMS.txt`; shell equivalent is `sha256sum -c SHA256SUMS.txt`.
+
+One-command upload:
+
+```bash
+hf upload earthmark/earthmark-v2-sw-d1 release/earthmark-v2-sw-d1
+```
 
 ## Configuration
 
@@ -61,7 +93,7 @@ Region metadata and role-labelled AOIs live in [`configs/regions/us_southwest.ya
 ## Documentation
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — five-stage pipeline, exact modules, bands, vetoes, and evaluation contracts.
-- [`docs/TRAINING.md`](docs/TRAINING.md) — M2 Max training playbook, cache budget, splits, VLM LoRA fine-tuning, and Phase 2 transfer sources.
+- [`docs/TRAINING.md`](docs/TRAINING.md) — M2 Max training playbook, cache budget, splits, VLM LoRA fine-tuning, verified `sw_v2_run8` recipe, and Phase 2 transfer sources.
 
 ## License
 
