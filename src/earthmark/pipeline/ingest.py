@@ -69,6 +69,23 @@ LOCALIZED_CLUSTER_MAX_AREA_M2: Final = 7500.0
 DEFAULT_TILE_SIZE: Final = 256
 DEFAULT_RESOLUTION_M: Final = 0.5
 FALLBACK_DISK_RADIUS_M: Final = 15.0
+KNOWN_SITE_POSITIVE_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        "archaeological_site",
+        "pueblo_room_block",
+        "hilltop_fort_or_wall",
+        "settlement",
+        "ruins",
+        "fortification",
+        "site",
+        "district",
+        "label_cluster",
+    }
+)
+KNOWN_SITE_HARD_NEG_TYPES: Final[frozenset[str]] = frozenset({"building"})
+KNOWN_SITE_DISK_RADIUS_M: Final = 20.0
+KNOWN_SITE_DEDUP_RADIUS_M: Final = 250.0
+KNOWN_SITE_HARD_NEG_MIN_SEPARATION_M: Final = 1_000.0
 BACKGROUND_OFFSET_M: Final = 800.0
 OVERPASS_URLS: Final = (
     "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
@@ -127,6 +144,7 @@ class SitePlan:
     sensitivity: str
     named_aoi: bool
     source_polygons: tuple[BaseGeometry, ...] | None = None
+    fallback_radius_m: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -548,7 +566,10 @@ def _site_masks_and_references(
         if not site.named_aoi:
             return zeros_fg, zeros_class, []
         center_x, center_y = site.center_32612
-        disk = Point(center_x, center_y).buffer(FALLBACK_DISK_RADIUS_M)
+        fallback_radius_m = (
+            site.fallback_radius_m if site.fallback_radius_m is not None else FALLBACK_DISK_RADIUS_M
+        )
+        disk = Point(center_x, center_y).buffer(fallback_radius_m)
         fg_mask, class_mask = _rasterize_masks(
             [disk],
             bounds,
@@ -559,7 +580,7 @@ def _site_masks_and_references(
             site_id=site.site_id,
             lat=site.lat,
             lon=site.lon,
-            radius_m=FALLBACK_DISK_RADIUS_M,
+            radius_m=fallback_radius_m,
             bbox_px=_geometry_bbox_px(
                 disk,
                 bounds,
@@ -859,6 +880,161 @@ def find_matching_ept_urls(
         ranked.append((overlap, index, url))
     ranked.sort(key=lambda item: (-item[0], item[1]))
     return [url for _overlap, _index, url in ranked]
+
+
+def _known_site_lat_lon(entry: object) -> tuple[float, float] | None:
+    if not isinstance(entry, dict):
+        return None
+    record = cast("dict[str, object]", entry)
+    raw_lat = record.get("lat")
+    raw_lon = record.get("lon")
+    if isinstance(raw_lat, bool) or isinstance(raw_lon, bool):
+        return None
+    if not isinstance(raw_lat, (int, float)) or not isinstance(raw_lon, (int, float)):
+        return None
+    lat = float(raw_lat)
+    lon = float(raw_lon)
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        return None
+    return lat, lon
+
+
+type _KnownSiteCandidate = tuple[dict[str, object], str, float, float, float, float, Point]
+
+
+def _known_site_candidates(
+    payload: Sequence[object],
+    *,
+    region: RegionConfig,
+    ept_index: _EptIndex,
+    excluded_geometries: Sequence[BaseGeometry],
+    min_separation_m: float,
+    to_metric: Transformer,
+) -> list[_KnownSiteCandidate]:
+    lon_min, lat_min, lon_max, lat_max = region.bounds
+    candidates: list[_KnownSiteCandidate] = []
+    for raw_entry in payload:
+        lat_lon = _known_site_lat_lon(raw_entry)
+        if lat_lon is None:
+            continue
+        lat, lon = lat_lon
+        if not (lon_min <= lon <= lon_max and lat_min <= lat <= lat_max):
+            continue
+        entry = cast("dict[str, object]", raw_entry)
+        x, y = to_metric.transform(lon, lat)
+        center_x = float(x)
+        center_y = float(y)
+        point = Point(center_x, center_y)
+        if any(point.distance(geometry) < min_separation_m for geometry in excluded_geometries):
+            continue
+        coverage_bbox = (lon - 0.002, lat - 0.002, lon + 0.002, lat + 0.002)
+        if not find_matching_ept_urls(ept_index, coverage_bbox):
+            continue
+        site_type = str(entry.get("type", "")).strip().lower()
+        candidates.append((entry, site_type, lat, lon, center_x, center_y, point))
+    return candidates
+
+
+def _known_site_positives(
+    candidates: Sequence[_KnownSiteCandidate],
+    *,
+    max_positives: int,
+) -> tuple[list[SitePlan], list[Point]]:
+    positives: list[SitePlan] = []
+    positive_points: list[Point] = []
+    for entry, site_type, lat, lon, center_x, center_y, point in candidates:
+        if site_type not in KNOWN_SITE_POSITIVE_TYPES:
+            continue
+        if len(positives) >= max(0, max_positives):
+            continue
+        if any(point.distance(other) < KNOWN_SITE_DEDUP_RADIUS_M for other in positive_points):
+            continue
+        sensitivity = "public" if entry.get("sensitivity") == "public" else "restricted"
+        positives.append(
+            SitePlan(
+                site_id=f"ks_pos_{len(positives) + 1:04d}",
+                role="train",
+                lat=lat,
+                lon=lon,
+                center_32612=(center_x, center_y),
+                is_positive=True,
+                sensitivity=sensitivity,
+                named_aoi=True,
+                source_polygons=None,
+                fallback_radius_m=KNOWN_SITE_DISK_RADIUS_M,
+            )
+        )
+        positive_points.append(point)
+    return positives, positive_points
+
+
+def _known_site_hard_negatives(
+    candidates: Sequence[_KnownSiteCandidate],
+    *,
+    positive_points: Sequence[Point],
+    max_hard_neg_buildings: int,
+) -> list[SitePlan]:
+    hard_negatives: list[SitePlan] = []
+    hard_negative_points: list[Point] = []
+    for _entry, site_type, lat, lon, center_x, center_y, point in candidates:
+        if site_type not in KNOWN_SITE_HARD_NEG_TYPES:
+            continue
+        if len(hard_negatives) >= max(0, max_hard_neg_buildings):
+            continue
+        if any(
+            point.distance(other) < KNOWN_SITE_HARD_NEG_MIN_SEPARATION_M
+            for other in positive_points
+        ):
+            continue
+        if any(point.distance(other) < KNOWN_SITE_DEDUP_RADIUS_M for other in hard_negative_points):
+            continue
+        hard_negatives.append(
+            SitePlan(
+                site_id=f"ks_hneg_bldg_{len(hard_negatives) + 1:04d}",
+                role="train",
+                lat=lat,
+                lon=lon,
+                center_32612=(center_x, center_y),
+                is_positive=False,
+                sensitivity="public",
+                named_aoi=False,
+                source_polygons=(),
+            )
+        )
+        hard_negative_points.append(point)
+    return hard_negatives
+
+
+def load_known_sites_for_training(
+    known_sites_path: Path,
+    *,
+    region: RegionConfig,
+    ept_index: _EptIndex,
+    excluded_geometries: Sequence[BaseGeometry],
+    min_separation_m: float = 5_000.0,
+    max_positives: int = 300,
+    max_hard_neg_buildings: int = 40,
+    to_metric: Transformer,
+) -> tuple[list[SitePlan], list[SitePlan]]:
+    """Build anonymized training plans from known sites, skipping held-out leakage zones."""
+    payload = read_json(Path(known_sites_path))
+    if not isinstance(payload, list):
+        return [], []
+    candidates = _known_site_candidates(
+        payload,
+        region=region,
+        ept_index=ept_index,
+        excluded_geometries=excluded_geometries,
+        min_separation_m=min_separation_m,
+        to_metric=to_metric,
+    )
+    positives, positive_points = _known_site_positives(candidates, max_positives=max_positives)
+    hard_negatives = _known_site_hard_negatives(
+        candidates,
+        positive_points=positive_points,
+        max_hard_neg_buildings=max_hard_neg_buildings,
+    )
+    return positives, hard_negatives
 
 
 def build_ept_dfm_pipeline(
@@ -2026,6 +2202,11 @@ def _prepare_ingest(
     tile_size: int,
     resolution_m: float,
     skip_ql1: bool = False,
+    include_known_sites: bool = False,
+    known_sites_path: Path | None = None,
+    max_hard_neg_buildings: int = 40,
+    ept_cache_path: Path | None = None,
+    ept_index: _EptIndex | None = None,
 ) -> _IngestPreparation:
     region = load_region_config(region_name)
     resolved_labels = labels_path if labels_path is not None else _default_labels_path()
@@ -2036,6 +2217,11 @@ def _prepare_ingest(
     exclusion_geometries = [
         _aoi_metric_geometry(region.aoi(name), to_metric)
         for role in leakage_roles
+        for name in region.role_names(role)
+    ]
+    held_out_geometries = [
+        _aoi_metric_geometry(region.aoi(name), to_metric)
+        for role in ("test", "negative_control")
         for name in region.role_names(role)
     ]
     clusters, excluded_polygon_count = cluster_label_polygons(
@@ -2062,8 +2248,45 @@ def _prepare_ingest(
         max_neg_sites=max_neg_sites,
         to_metric=to_metric,
     )
+    if include_known_sites:
+        resolved_known_sites = (
+            known_sites_path
+            if known_sites_path is not None
+            else Path("data_v2/preserved_v1_labels/known_sites.json")
+        )
+        if ept_index is not None:
+            resolved_ept_index = ept_index
+        elif ept_cache_path is not None:
+            resolved_ept_index = load_ept_index(ept_cache_path)
+        else:
+            resolved_ept_index = _empty_ept_index()
+        known_positives, known_hard_negatives = load_known_sites_for_training(
+            resolved_known_sites,
+            region=region,
+            ept_index=resolved_ept_index,
+            excluded_geometries=held_out_geometries,
+            max_hard_neg_buildings=max_hard_neg_buildings,
+            to_metric=to_metric,
+        )
+        existing_positive_points = [
+            Point(plan.center_32612) for plan in (*train_plans, *val_plans) if plan.is_positive
+        ]
+        positive_slots = max(0, max_train_sites - len(train_plans))
+        for candidate in known_positives:
+            if positive_slots <= 0:
+                break
+            candidate_point = Point(candidate.center_32612)
+            if any(
+                candidate_point.distance(existing) < KNOWN_SITE_DEDUP_RADIUS_M
+                for existing in existing_positive_points
+            ):
+                continue
+            train_plans.append(candidate)
+            existing_positive_points.append(candidate_point)
+            positive_slots -= 1
+        train_plans.extend(known_hard_negatives)
     backgrounds = _background_plans(
-        train_plans,
+        [plan for plan in train_plans if plan.is_positive],
         role="train",
         region=region,
         tile_size=tile_size,
@@ -2072,11 +2295,7 @@ def _prepare_ingest(
         exclusion_geometries=exclusion_geometries,
         to_wgs84=to_wgs84,
     )
-    val_exclusion_geometries: list[BaseGeometry] = [
-        _aoi_metric_geometry(region.aoi(name), to_metric)
-        for role in ("test", "negative_control")
-        for name in region.role_names(role)
-    ]
+    val_exclusion_geometries: list[BaseGeometry] = [*held_out_geometries]
     train_site_geometries = [
         box(*_tile_bounds(plan.center_32612, tile_size=tile_size, resolution_m=resolution_m))
         for plan in (*train_plans, *backgrounds)
@@ -2333,6 +2552,9 @@ async def ingest_southwest(
     skip_naip: bool = False,
     skip_ql1: bool = False,
     allow_slow_laz: bool = False,
+    include_known_sites: bool = False,
+    known_sites_path: Path | None = None,
+    max_hard_neg_buildings: int = 40,
 ) -> dict[str, object]:
     """Ingest US Southwest training/validation/test tiles and write manifests."""
     if tile_size <= 0:
@@ -2344,6 +2566,9 @@ async def ingest_southwest(
     if max_train_sites < 0 or max_val_sites < 0 or max_neg_sites < 0 or max_ql1_sites < 0:
         msg = "site caps must be non-negative"
         raise ValueError(msg)
+    if max_hard_neg_buildings < 0:
+        msg = "max_hard_neg_buildings must be non-negative"
+        raise ValueError(msg)
     prep = _prepare_ingest(
         region_name=region_name,
         labels_path=labels_path,
@@ -2354,6 +2579,10 @@ async def ingest_southwest(
         tile_size=tile_size,
         resolution_m=resolution_m,
         skip_ql1=skip_ql1,
+        include_known_sites=include_known_sites,
+        known_sites_path=known_sites_path,
+        max_hard_neg_buildings=max_hard_neg_buildings,
+        ept_cache_path=out_dir / "_ept_resources.geojson",
     )
     await anyio.to_thread.run_sync(_ensure_dir, out_dir)
     state = _IngestState()
