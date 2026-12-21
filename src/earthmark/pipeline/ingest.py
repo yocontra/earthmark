@@ -1066,7 +1066,12 @@ def build_ept_dfm_pipeline(
     bounds_text = f"([{xmin},{xmax}],[{ymin},{ymax}])"
     return {
         "pipeline": [
-            {"type": "readers.ept", "filename": ept_url, "bounds": bounds_text},
+            {
+                "type": "readers.ept",
+                "filename": ept_url,
+                "bounds": bounds_text,
+                "ignore_unreadable": True,
+            },
             {"type": "filters.reprojection", "out_srs": metric_crs},
             {"type": "filters.range", "limits": "Classification[2:2]"},
             {
