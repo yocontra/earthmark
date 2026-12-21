@@ -586,8 +586,8 @@ def _evaluate_loss(
     device: torch.device,
     *,
     batch_size: int,
-    pos_weight: float = 8.0,
-    neg_peak_weight: float = 0.40,
+    pos_weight: float = 3.5,
+    neg_peak_weight: float = 0.45,
 ) -> float:
     model.eval()
     total = 0.0
@@ -658,8 +658,8 @@ def _train_one_epoch(
     rng: np.random.Generator,
     max_steps: int | None,
     global_steps: int,
-    pos_weight: float = 8.0,
-    neg_peak_weight: float = 0.40,
+    pos_weight: float = 3.5,
+    neg_peak_weight: float = 0.45,
     augment: bool = True,
 ) -> tuple[float, int, bool]:
     model.train()
@@ -719,8 +719,8 @@ def train_proposer(
     device: str | torch.device | None = None,
     seed: int = 0,
     max_steps: int | None = None,
-    pos_weight: float = 8.0,
-    neg_peak_weight: float = 0.40,
+    pos_weight: float = 3.5,
+    neg_peak_weight: float = 0.45,
     save_path: str | Path | None = None,
     augment: bool = True,
 ) -> dict[str, float]:

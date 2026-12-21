@@ -257,11 +257,11 @@ def _negative_peak_loss(
     *,
     neg_peak_weight: float,
     neg_peak_topk: int,
-    neg_tiles_only: bool = True,
+    neg_tiles_only: bool = False,
 ) -> Tensor:
     if neg_peak_weight <= 0.0:
         return fg_logits.new_zeros(())
-    dilated_fg = functional.max_pool2d(target, kernel_size=7, stride=1, padding=3)
+    dilated_fg = functional.max_pool2d(target, kernel_size=25, stride=1, padding=12)
     bg_mask = dilated_fg < 0.5
     flat_logits = fg_logits.reshape(fg_logits.shape[0], -1)
     flat_bg = bg_mask.reshape(bg_mask.shape[0], -1)
@@ -320,22 +320,23 @@ def proposer_loss(
     fg_mask: Tensor,
     class_mask: Tensor,
     *,
-    pos_weight: float = 8.0,
+    pos_weight: float = 3.5,
     dice_weight: float = 1.0,
     ce_weight: float = 1.0,
-    neg_peak_weight: float = 0.40,
+    neg_peak_weight: float = 0.45,
     neg_peak_topk: int = 64,
-    tversky_alpha: float = 0.30,
-    tversky_beta: float = 0.70,
+    tversky_alpha: float = 0.45,
+    tversky_beta: float = 0.55,
     focal_gamma: float = 1.5,
-    neg_tiles_only: bool = True,
+    neg_tiles_only: bool = False,
 ) -> Tensor:
     """Focal weighted BCE plus recall-weighted Tversky plus multi-class cross entropy.
 
-    Pure negative tiles (`neg_tiles_only=True`, default) receive a top-k peak
-    penalty that pushes down their highest foreground logits, suppressing
-    localized false-positive blobs; positive tiles are skipped so unannotated
-    ruins inside a positive tile are not penalized as background false alarms.
+    Every tile (`neg_tiles_only=False`, default) receives a top-k peak penalty
+    over background outside a 25x25 dilated foreground mask, suppressing
+    localized false-positive blobs on both positive and negative tiles while
+    leaving adjacent ruin walls inside the buffer unpenalized. Set
+    `neg_tiles_only=True` to restrict the penalty to pure negative tiles.
     """
     _validate_loss_args(
         pos_weight=pos_weight,
@@ -447,6 +448,7 @@ def _validate_decode_args(
     threshold: float,
     min_area_m2: float,
     max_area_m2: float,
+    refine_blob_area_m2: float,
 ) -> None:
     if resolution_m <= 0.0:
         msg = f"resolution_m must be positive, got {resolution_m}"
@@ -456,6 +458,9 @@ def _validate_decode_args(
         raise ValueError(msg)
     if min_area_m2 < 0.0 or max_area_m2 < min_area_m2:
         msg = f"invalid area bounds: [{min_area_m2}, {max_area_m2}]"
+        raise ValueError(msg)
+    if not math.isfinite(refine_blob_area_m2) or refine_blob_area_m2 <= 0.0:
+        msg = f"refine_blob_area_m2 must be positive and finite, got {refine_blob_area_m2}"
         raise ValueError(msg)
 
 
@@ -480,17 +485,15 @@ def _component_class_name(class_map: np.ndarray | None, component: np.ndarray) -
 
 def _component_box(
     probability: np.ndarray,
-    labels: np.ndarray,
+    component: np.ndarray,
     rows: np.ndarray,
     columns: np.ndarray,
     class_map: np.ndarray | None,
-    label_index: int,
     *,
     resolution_m: float,
     min_area_m2: float,
     max_area_m2: float,
 ) -> ProposerBox | None:
-    component = labels == label_index
     pixel_count = int(component.sum())
     if pixel_count == 0:
         return None
@@ -530,6 +533,7 @@ def decode_enclosures(
     threshold: float = 0.45,
     min_area_m2: float = 30.0,
     max_area_m2: float = 20_000.0,
+    refine_blob_area_m2: float = 4_000.0,
 ) -> list[ProposerBox]:
     """Decode connected foreground components into scored ProposerBox candidates."""
     _validate_decode_args(
@@ -537,6 +541,7 @@ def decode_enclosures(
         threshold=threshold,
         min_area_m2=min_area_m2,
         max_area_m2=max_area_m2,
+        refine_blob_area_m2=refine_blob_area_m2,
     )
     probability = _squeeze_probability_map(fg_prob)
     class_map = _prepare_class_map(class_logits, (probability.shape[0], probability.shape[1]))
@@ -550,14 +555,55 @@ def decode_enclosures(
     rows = np.arange(height, dtype=np.float64)[:, None]
     columns = np.arange(width, dtype=np.float64)[None, :]
     boxes: list[ProposerBox] = []
+    pixel_area_m2 = resolution_m * resolution_m
     for label_index in range(1, int(component_count) + 1):
+        component = labels == label_index
+        pixel_count = int(component.sum())
+        if pixel_count == 0:
+            continue
+        area_m2 = pixel_count * pixel_area_m2
+        if area_m2 > refine_blob_area_m2:
+            sub_threshold = max(threshold, 0.55 * float(probability[component].max()))
+            sub_binary = component & (probability >= sub_threshold)
+            sub_labels, sub_count = cast(
+                "tuple[np.ndarray, int]",
+                ndimage.label(sub_binary, structure=structure),
+            )
+            emitted = 0
+            for sub_index in range(1, int(sub_count) + 1):
+                sub_box = _component_box(
+                    probability,
+                    sub_labels == sub_index,
+                    rows,
+                    columns,
+                    class_map,
+                    resolution_m=resolution_m,
+                    min_area_m2=min_area_m2,
+                    max_area_m2=max_area_m2,
+                )
+                if sub_box is not None:
+                    boxes.append(sub_box)
+                    emitted += 1
+            if emitted == 0 and area_m2 <= max_area_m2:
+                fallback = _component_box(
+                    probability,
+                    component,
+                    rows,
+                    columns,
+                    class_map,
+                    resolution_m=resolution_m,
+                    min_area_m2=min_area_m2,
+                    max_area_m2=max_area_m2,
+                )
+                if fallback is not None:
+                    boxes.append(fallback)
+            continue
         box = _component_box(
             probability,
-            labels,
+            component,
             rows,
             columns,
             class_map,
-            label_index,
             resolution_m=resolution_m,
             min_area_m2=min_area_m2,
             max_area_m2=max_area_m2,

@@ -56,12 +56,13 @@ from earthmark.pipeline import (
 )
 from earthmark.pipeline.infer import (
     CRITIC_BACKENDS,
+    _load_checkpoint_tensors,
+    _load_matching_tensors,
     build_planted_aug_samples,
     clamped_window,
     filter_oversized_positive_samples,
     render_plate,
     safe_name,
-    train_proposer_from_manifest,
 )
 from earthmark.pipeline.ingest import refresh_overpass_vectors
 from earthmark.release import ReleaseSpec, export_hf_release_bundle
@@ -1488,7 +1489,8 @@ def _build_training_model(
     hidden_dim: int,
     has_aerial: bool,
     ssl_checkpoint: Path | None,
-) -> tuple[DualStreamProposer, int]:
+    init_checkpoint: Path | None,
+) -> tuple[DualStreamProposer, int, int]:
     model = DualStreamProposer(
         terrain_backbone=backbone,
         aerial_backbone=aerial_backbone if has_aerial else None,
@@ -1496,7 +1498,15 @@ def _build_training_model(
         hidden_dim=hidden_dim,
     )
     ssl_matched = 0 if ssl_checkpoint is None else load_ssl_encoder_weights(model, ssl_checkpoint)
-    return model, ssl_matched
+    init_matched = 0
+    if init_checkpoint is not None:
+        init_matched = _load_matching_tensors(
+            model,
+            _load_checkpoint_tensors(init_checkpoint),
+            label="warm-start",
+            checkpoint_path=init_checkpoint,
+        )
+    return model, ssl_matched, init_matched
 
 
 def _train_from_samples(
@@ -1549,6 +1559,7 @@ def _validate_train_command(
     planted_aug: int,
     max_pos_fg_fraction: float,
     ssl_checkpoint: Path | None,
+    init_checkpoint: Path | None,
 ) -> None:
     if (manifest is None) == (not synthetic):
         msg = "provide exactly one of --manifest or --synthetic"
@@ -1575,6 +1586,9 @@ def _validate_train_command(
     if ssl_checkpoint is not None and not ssl_checkpoint.is_file():
         msg = f"--ssl-checkpoint file not found: {ssl_checkpoint}"
         raise typer.BadParameter(msg)
+    if init_checkpoint is not None and not init_checkpoint.is_file():
+        msg = f"--init-checkpoint file not found: {init_checkpoint}"
+        raise typer.BadParameter(msg)
 
 
 def _run_synthetic_training(
@@ -1591,6 +1605,7 @@ def _run_synthetic_training(
     device: str,
     pretrained: bool,
     ssl_checkpoint: Path | None,
+    init_checkpoint: Path | None,
     hard_neg_rounds: int,
     planted_aug: int,
     max_pos_fg_fraction: float,
@@ -1619,13 +1634,14 @@ def _run_synthetic_training(
     )
     has_aerial = any(sample.aerial is not None for sample in [*train_samples, *val_samples])
     torch.manual_seed(seed)
-    model, ssl_matched = _build_training_model(
+    model, ssl_matched, init_matched = _build_training_model(
         backbone=backbone,
         aerial_backbone=aerial_backbone,
         pretrained=pretrained,
         hidden_dim=hidden_dim,
         has_aerial=has_aerial,
         ssl_checkpoint=ssl_checkpoint,
+        init_checkpoint=init_checkpoint,
     )
     destination.mkdir(parents=True, exist_ok=True)
     metrics = _train_from_samples(
@@ -1651,6 +1667,95 @@ def _run_synthetic_training(
         "pretrained": pretrained,
         "ssl_checkpoint": None if ssl_checkpoint is None else str(ssl_checkpoint),
         "ssl_matched_tensors": ssl_matched,
+        "init_checkpoint": None if init_checkpoint is None else str(init_checkpoint),
+        "init_matched_tensors": init_matched,
+        "hard_neg_rounds": hard_neg_rounds,
+        "planted_aug": planted_aug,
+        "excluded_oversized_positives": excluded_oversized,
+    }
+    write_json(destination / "history.json", summary)
+    return summary
+
+
+def _run_manifest_training(
+    *,
+    manifest: Path,
+    size: int,
+    resolution_m: float,
+    epochs: int,
+    batch_size: int,
+    backbone: str,
+    aerial_backbone: str,
+    hidden_dim: int,
+    lr: float,
+    seed: int,
+    device: str,
+    pretrained: bool,
+    ssl_checkpoint: Path | None,
+    init_checkpoint: Path | None,
+    hard_neg_rounds: int,
+    planted_aug: int,
+    max_pos_fg_fraction: float,
+    destination: Path,
+) -> dict[str, object]:
+    train_samples, val_samples = _load_training_samples(
+        manifest=manifest,
+        synthetic=False,
+        size=size,
+        resolution_m=resolution_m,
+        seed=seed,
+    )
+    train_samples, excluded_oversized = filter_oversized_positive_samples(
+        train_samples,
+        max_pos_fg_fraction=max_pos_fg_fraction,
+    )
+    train_samples = _apply_topography_sampler(train_samples, seed=seed)
+    train_samples = _apply_planted_augmentation(
+        train_samples,
+        val_samples,
+        planted_aug=planted_aug,
+        size=size,
+        resolution_m=resolution_m,
+        seed=seed,
+        synthetic=False,
+    )
+    has_aerial = any(sample.aerial is not None for sample in [*train_samples, *val_samples])
+    torch.manual_seed(seed)
+    model, ssl_matched, init_matched = _build_training_model(
+        backbone=backbone,
+        aerial_backbone=aerial_backbone,
+        pretrained=pretrained,
+        hidden_dim=hidden_dim,
+        has_aerial=has_aerial,
+        ssl_checkpoint=ssl_checkpoint,
+        init_checkpoint=init_checkpoint,
+    )
+    destination.mkdir(parents=True, exist_ok=True)
+    metrics = _train_from_samples(
+        model=model,
+        train_samples=train_samples,
+        val_samples=val_samples,
+        epochs=epochs,
+        batch_size=batch_size,
+        lr=lr,
+        device=device,
+        seed=seed,
+        hard_neg_rounds=hard_neg_rounds,
+        save_path=destination / "proposer.pt",
+    )
+    summary: dict[str, object] = {
+        "metrics": metrics,
+        "epochs": epochs,
+        "train_samples": len(train_samples),
+        "val_samples": len(val_samples),
+        "backbone": backbone,
+        "aerial": has_aerial,
+        "aerial_backbone": aerial_backbone if has_aerial else None,
+        "pretrained": pretrained,
+        "ssl_checkpoint": None if ssl_checkpoint is None else str(ssl_checkpoint),
+        "ssl_matched_tensors": ssl_matched,
+        "init_checkpoint": None if init_checkpoint is None else str(init_checkpoint),
+        "init_matched_tensors": init_matched,
         "hard_neg_rounds": hard_neg_rounds,
         "planted_aug": planted_aug,
         "excluded_oversized_positives": excluded_oversized,
@@ -1664,6 +1769,7 @@ def _print_training_summary(
     *,
     destination: Path,
     ssl_checkpoint: Path | None,
+    init_checkpoint: Path | None,
     hard_neg_rounds: int,
     planted_aug: int,
 ) -> None:
@@ -1671,6 +1777,7 @@ def _print_training_summary(
     train_count = int(cast("int", summary["train_samples"]))
     val_count = int(cast("int", summary["val_samples"]))
     ssl_matched_count = int(cast("int", summary["ssl_matched_tensors"]))
+    init_matched_count = int(cast("int", summary["init_matched_tensors"]))
     excluded_count = int(cast("int", summary["excluded_oversized_positives"]))
     table = Table(title="Proposer training", show_header=False)
     table.add_column("Item", style="bold")
@@ -1682,6 +1789,8 @@ def _print_training_summary(
     table.add_row("Best val loss", f"{metrics['best_val_loss']:.4f}")
     if ssl_checkpoint is not None:
         table.add_row("SSL matched tensors", str(ssl_matched_count))
+    if init_checkpoint is not None:
+        table.add_row("Init matched tensors", str(init_matched_count))
     if hard_neg_rounds > 0:
         table.add_row("Hard-negative rounds", str(hard_neg_rounds))
     if planted_aug > 0:
@@ -1718,6 +1827,13 @@ def train_command(
     ssl_checkpoint: Annotated[
         Path | None,
         typer.Option("--ssl-checkpoint", help="DINO-CV encoder checkpoint for terrain init."),
+    ] = None,
+    init_checkpoint: Annotated[
+        Path | None,
+        typer.Option(
+            "--init-checkpoint",
+            help="Optional trained DualStreamProposer checkpoint (.pt) to warm-start from.",
+        ),
     ] = None,
     pretrained: Annotated[
         bool,
@@ -1761,6 +1877,7 @@ def train_command(
         planted_aug=planted_aug,
         max_pos_fg_fraction=max_pos_fg_fraction,
         ssl_checkpoint=ssl_checkpoint,
+        init_checkpoint=init_checkpoint,
     )
     destination = out if out is not None else Path("runs_v2/train")
     if synthetic:
@@ -1777,6 +1894,7 @@ def train_command(
             device=device,
             pretrained=pretrained,
             ssl_checkpoint=ssl_checkpoint,
+            init_checkpoint=init_checkpoint,
             hard_neg_rounds=hard_neg_rounds,
             planted_aug=planted_aug,
             max_pos_fg_fraction=max_pos_fg_fraction,
@@ -1787,9 +1905,10 @@ def train_command(
         if not manifest.is_file():
             msg = f"--manifest file not found: {manifest}"
             raise typer.BadParameter(msg)
-        summary = train_proposer_from_manifest(
-            manifest,
-            destination,
+        summary = _run_manifest_training(
+            manifest=manifest,
+            size=size,
+            resolution_m=resolution_m,
             epochs=epochs,
             batch_size=batch_size,
             backbone=backbone,
@@ -1800,16 +1919,17 @@ def train_command(
             device=device,
             pretrained=pretrained,
             ssl_checkpoint=ssl_checkpoint,
+            init_checkpoint=init_checkpoint,
             hard_neg_rounds=hard_neg_rounds,
             planted_aug=planted_aug,
-            size=size,
-            resolution_m=resolution_m,
             max_pos_fg_fraction=max_pos_fg_fraction,
+            destination=destination,
         )
     _print_training_summary(
         summary,
         destination=destination,
         ssl_checkpoint=ssl_checkpoint,
+        init_checkpoint=init_checkpoint,
         hard_neg_rounds=hard_neg_rounds,
         planted_aug=planted_aug,
     )
