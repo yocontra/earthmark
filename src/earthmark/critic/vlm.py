@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import importlib.util
 import json
+import logging
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
@@ -22,6 +23,8 @@ from earthmark.hashing import sha256_bytes, sha256_file
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
+
+logger = logging.getLogger(__name__)
 
 type CriticBackend = Literal["auto", "mlx", "ollama"]
 
@@ -210,13 +213,35 @@ class LocalVLMCritic:
             if logits_processor is not None:
                 generate_kwargs["logits_processors"] = [logits_processor]
             mlx_generate = cast("Callable[..., object]", mlx_vlm.generate)
-            output = mlx_generate(
-                model,
-                processor,
-                formatted_prompt,
-                str(plate_path),
-                **generate_kwargs,
-            )
+            if logits_processor is not None:
+                try:
+                    output = mlx_generate(
+                        model,
+                        processor,
+                        formatted_prompt,
+                        str(plate_path),
+                        **generate_kwargs,
+                    )
+                except (RuntimeError, ValueError) as exc:
+                    logger.warning(
+                        "Structured logits processor failed (%s); retrying unconstrained", exc
+                    )
+                    generate_kwargs.pop("logits_processors", None)
+                    output = mlx_generate(
+                        model,
+                        processor,
+                        formatted_prompt,
+                        str(plate_path),
+                        **generate_kwargs,
+                    )
+            else:
+                output = mlx_generate(
+                    model,
+                    processor,
+                    formatted_prompt,
+                    str(plate_path),
+                    **generate_kwargs,
+                )
             if isinstance(output, str):
                 return output
             text = getattr(output, "text", None)
