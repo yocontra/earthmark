@@ -437,3 +437,14 @@ def test_prepare_ingest_defaults_skip_known_sites(
     assert prep.excluded_polygon_count == 1
     assert [plan.site_id for plan in prep.train_sites if plan.is_positive] == ["train_site_alpha"]
     assert not any(plan.site_id.startswith("ks_") for plan in prep.train_sites)
+
+
+def test_build_ept_dfm_pipeline_ignores_unreadable_nodes(tmp_path: Path) -> None:
+    pipeline = ingest_module.build_ept_dfm_pipeline(
+        "https://example.com/ept.json",
+        (0.0, 0.0, 10.0, 10.0),
+        out_tif=tmp_path / "dem.tif",
+    )
+    ept_stage = pipeline["pipeline"][0]
+    assert ept_stage["type"] == "readers.ept"
+    assert ept_stage["ignore_unreadable"] is True
