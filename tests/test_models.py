@@ -228,7 +228,7 @@ def test_dual_stream_proposer_forward_dual_and_terrain_only() -> None:
 
 def test_dual_stream_proposer_terrain_norm_handles_small_amplitude_b1() -> None:
     """Terrain BatchNorm yields varying terrain-only logits for B=1 in train and eval."""
-    assert math.isclose(AERIAL_DROPOUT, 0.50)
+    assert math.isclose(AERIAL_DROPOUT, 0.65)
     torch.manual_seed(0)
     model = _tiny_proposer(aerial_backbone=None)
     assert isinstance(model.terrain_norm, torch.nn.BatchNorm2d)
@@ -863,7 +863,7 @@ def test_proposer_loss_negative_topk_suppression() -> None:
         class_logits,
         fg_mask,
         class_mask,
-        pos_weight=3.0,
+        pos_weight=8.0,
     )
     assert torch.isfinite(suppressed)
     assert float((suppressed - baseline).detach()) > 0.5
@@ -924,7 +924,7 @@ def test_proposer_loss_negative_topk_suppression() -> None:
 
 
 def test_proposer_loss_defaults_use_rebalanced_weights() -> None:
-    """Default pos_weight is 3.0 and default neg_peak_weight is 0.35."""
+    """Default pos_weight is 8.0 and default neg_peak_weight is 0.40."""
     fg_logits = torch.full((1, 1, 16, 16), -2.0, dtype=torch.float32)
     with torch.no_grad():
         fg_logits[0, 0, 4:8, 4:8] = 3.0
@@ -938,14 +938,17 @@ def test_proposer_loss_defaults_use_rebalanced_weights() -> None:
         class_logits,
         positive_mask,
         class_mask,
-        pos_weight=3.0,
+        pos_weight=8.0,
+        tversky_alpha=0.30,
+        tversky_beta=0.70,
+        focal_gamma=1.5,
     )
     positive_old = proposer_loss(
         fg_logits,
         class_logits,
         positive_mask,
         class_mask,
-        pos_weight=1.5,
+        pos_weight=3.0,
     )
     assert torch.allclose(positive_default, positive_new)
     assert not torch.allclose(positive_default, positive_old)
@@ -956,14 +959,14 @@ def test_proposer_loss_defaults_use_rebalanced_weights() -> None:
         class_logits,
         negative_mask,
         class_mask,
-        neg_peak_weight=0.35,
+        neg_peak_weight=0.40,
     )
     negative_old = proposer_loss(
         fg_logits,
         class_logits,
         negative_mask,
         class_mask,
-        neg_peak_weight=0.5,
+        neg_peak_weight=0.35,
     )
     assert torch.allclose(negative_default, negative_new)
     assert not torch.allclose(negative_default, negative_old)
@@ -981,12 +984,14 @@ def test_negative_peak_loss_penalizes_positive_tile_background_decoy() -> None:
         target,
         neg_peak_weight=0.35,
         neg_peak_topk=64,
+        neg_tiles_only=False,
     )
     decoy = proposer_module._negative_peak_loss(
         decoy_logits,
         target,
         neg_peak_weight=0.35,
         neg_peak_topk=64,
+        neg_tiles_only=False,
     )
     assert float(decoy) > 0.0
     assert float(decoy - quiet) > 3.5
@@ -1004,12 +1009,14 @@ def test_negative_peak_loss_ignores_logits_inside_target_and_halo() -> None:
         target,
         neg_peak_weight=0.35,
         neg_peak_topk=64,
+        neg_tiles_only=False,
     )
     halo = proposer_module._negative_peak_loss(
         halo_logits,
         target,
         neg_peak_weight=0.35,
         neg_peak_topk=64,
+        neg_tiles_only=False,
     )
     assert torch.allclose(halo, quiet)
     no_fg = proposer_module._negative_peak_loss(
@@ -1061,3 +1068,229 @@ def test_negative_peak_loss_pure_negative_tile_matches_topk_bce() -> None:
         neg_peak_topk=10,
     )
     assert float(weighted_zero) == 0.0
+
+
+def test_dual_stream_proposer_fusion_is_terrain_primary_residual() -> None:
+    """Fusion stays terrain-primary when aerial is zeroed or adversarially negated."""
+    torch.manual_seed(0)
+    model = DualStreamProposer(
+        terrain_backbone="resnet18",
+        aerial_backbone="resnet18",
+        pretrained=False,
+        hidden_dim=8,
+        aerial_residual_scale=0.35,
+    )
+    model.eval()
+    assert model.aerial_residual_scale == pytest.approx(0.35)
+    terrain_features = [
+        torch.randn(1, channels, 16 >> index, 16 >> index)
+        for index, channels in enumerate(model.terrain_channels)
+    ]
+    with torch.no_grad():
+        terrain_projected = [
+            model.terrain_lateral[index](feature) for index, feature in enumerate(terrain_features)
+        ]
+        zeroed = model._fuse_levels(
+            terrain_features,
+            [torch.zeros_like(projected) for projected in terrain_projected],
+        )
+        adversarial = model._fuse_levels(
+            terrain_features,
+            [-projected for projected in terrain_projected],
+        )
+        terrain_only = model._fuse_levels(terrain_features, None)
+    for projected, zero_level, adversarial_level, only_level in zip(
+        terrain_projected,
+        zeroed,
+        adversarial,
+        terrain_only,
+        strict=True,
+    ):
+        assert torch.allclose(zero_level, projected, atol=1e-6)
+        assert torch.allclose(only_level, projected, atol=1e-6)
+        assert torch.all(adversarial_level * projected >= 0.0)
+        assert torch.all(adversarial_level.abs() >= 0.65 * projected.abs() - 1e-6)
+        assert torch.all(adversarial_level.abs() <= 1.35 * projected.abs() + 1e-6)
+    with pytest.raises(ValueError, match="aerial_residual_scale"):
+        DualStreamProposer(
+            terrain_backbone="resnet18",
+            aerial_backbone="resnet18",
+            pretrained=False,
+            hidden_dim=8,
+            aerial_residual_scale=1.5,
+        )
+
+
+def test_negative_peak_loss_neg_tiles_only_skips_positive_tiles() -> None:
+    """neg_tiles_only skips positive tiles while still suppressing pure negative tiles."""
+    target = torch.zeros(2, 1, 16, 16, dtype=torch.float32)
+    target[0, 0, 6:10, 6:10] = 1.0
+    logits = torch.full((2, 1, 16, 16), -4.0, dtype=torch.float32)
+    with torch.no_grad():
+        logits[0, 0, 1:4, 1:4] = 4.0
+        logits[1, 0, 2:5, 2:5] = 4.0
+    skipped = proposer_module._negative_peak_loss(
+        logits,
+        target,
+        neg_peak_weight=0.40,
+        neg_peak_topk=16,
+        neg_tiles_only=True,
+    )
+    single_negative = proposer_module._negative_peak_loss(
+        logits[1:2],
+        target[1:2],
+        neg_peak_weight=0.40,
+        neg_peak_topk=16,
+        neg_tiles_only=True,
+    )
+    assert float(single_negative) > 0.0
+    assert torch.allclose(skipped, single_negative)
+    positive_only = proposer_module._negative_peak_loss(
+        logits[:1],
+        target[:1],
+        neg_peak_weight=0.40,
+        neg_peak_topk=16,
+        neg_tiles_only=True,
+    )
+    assert float(positive_only) == 0.0
+    unfiltered = proposer_module._negative_peak_loss(
+        logits,
+        target,
+        neg_peak_weight=0.40,
+        neg_peak_topk=16,
+        neg_tiles_only=False,
+    )
+    assert float(unfiltered) > 0.0
+
+
+def test_proposer_loss_tversky_penalizes_false_negatives_more_than_false_positives() -> None:
+    """Beta > alpha weights missed foreground more heavily than false alarms."""
+    class_logits = torch.zeros(1, len(CLASS_NAMES), 16, 16, dtype=torch.float32)
+    class_mask = torch.zeros(1, 16, 16, dtype=torch.long)
+    fn_target = torch.zeros(1, 1, 16, 16, dtype=torch.float32)
+    fn_target[0, 0, 4:12, 4:12] = 1.0
+    fn_logits = torch.full((1, 1, 16, 16), -6.0, dtype=torch.float32)
+    fn_default = proposer_loss(
+        fn_logits,
+        class_logits,
+        fn_target,
+        class_mask,
+        neg_peak_weight=0.0,
+    )
+    fn_swapped = proposer_loss(
+        fn_logits,
+        class_logits,
+        fn_target,
+        class_mask,
+        neg_peak_weight=0.0,
+        tversky_alpha=0.70,
+        tversky_beta=0.30,
+    )
+    assert float(fn_default) > float(fn_swapped)
+    fp_target = torch.zeros(1, 1, 16, 16, dtype=torch.float32)
+    fp_logits = torch.full((1, 1, 16, 16), -6.0, dtype=torch.float32)
+    with torch.no_grad():
+        fp_logits[0, 0, 4:12, 4:12] = 6.0
+    fp_default = proposer_loss(
+        fp_logits,
+        class_logits,
+        fp_target,
+        class_mask,
+        neg_peak_weight=0.0,
+    )
+    fp_swapped = proposer_loss(
+        fp_logits,
+        class_logits,
+        fp_target,
+        class_mask,
+        neg_peak_weight=0.0,
+        tversky_alpha=0.70,
+        tversky_beta=0.30,
+    )
+    assert float(fp_default) < float(fp_swapped)
+    for alpha in (-0.1, math.nan):
+        with pytest.raises(ValueError, match="tversky_alpha"):
+            proposer_loss(
+                fn_logits,
+                class_logits,
+                fn_target,
+                class_mask,
+                tversky_alpha=alpha,
+            )
+    for beta in (-0.1, math.nan):
+        with pytest.raises(ValueError, match="tversky_beta"):
+            proposer_loss(
+                fn_logits,
+                class_logits,
+                fn_target,
+                class_mask,
+                tversky_beta=beta,
+            )
+
+
+def test_proposer_loss_focal_downweights_easy_examples() -> None:
+    """Focal BCE lowers loss on easy pixels and keeps hard-pixel penalties intact."""
+    class_logits = torch.zeros(1, len(CLASS_NAMES), 8, 8, dtype=torch.float32)
+    class_mask = torch.zeros(1, 8, 8, dtype=torch.long)
+    fg_mask = torch.zeros(1, 1, 8, 8, dtype=torch.float32)
+    easy_logits = torch.full((1, 1, 8, 8), -9.0, dtype=torch.float32)
+    easy_plain = proposer_loss(
+        easy_logits,
+        class_logits,
+        fg_mask,
+        class_mask,
+        neg_peak_weight=0.0,
+        focal_gamma=0.0,
+    )
+    easy_focal = proposer_loss(
+        easy_logits,
+        class_logits,
+        fg_mask,
+        class_mask,
+        neg_peak_weight=0.0,
+        focal_gamma=1.5,
+    )
+    assert float(easy_focal) < float(easy_plain)
+    hard_logits = torch.full((1, 1, 8, 8), 9.0, dtype=torch.float32)
+    hard_plain = proposer_loss(
+        hard_logits,
+        class_logits,
+        fg_mask,
+        class_mask,
+        neg_peak_weight=0.0,
+        focal_gamma=0.0,
+    )
+    hard_focal = proposer_loss(
+        hard_logits,
+        class_logits,
+        fg_mask,
+        class_mask,
+        neg_peak_weight=0.0,
+        focal_gamma=1.5,
+    )
+    assert float(hard_focal) == pytest.approx(float(hard_plain), rel=0.01)
+    for gamma in (-0.1, math.nan):
+        with pytest.raises(ValueError, match="focal_gamma"):
+            proposer_loss(
+                easy_logits,
+                class_logits,
+                fg_mask,
+                class_mask,
+                focal_gamma=gamma,
+            )
+
+
+def test_decode_enclosures_peak_preserving_score() -> None:
+    """Box score blends mean and 90th percentile so a bright peak beats the mean."""
+    probability = np.full((32, 32), 0.1, dtype=np.float32)
+    probability[8:20, 8:20] = 0.5
+    probability[9:13, 9:13] = 0.99
+    boxes = decode_enclosures(probability, resolution_m=1.0, min_area_m2=30.0)
+    assert len(boxes) == 1
+    box = boxes[0]
+    vals = probability[8:20, 8:20]
+    mean = float(vals.mean())
+    p90 = float(np.percentile(vals, 90))
+    assert p90 > mean
+    assert box.score > mean
+    assert box.score == pytest.approx(0.5 * mean + 0.5 * p90)
