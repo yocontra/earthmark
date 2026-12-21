@@ -1,0 +1,111 @@
+amends "hk:/Config.pkl"
+import "hk:/Builtins.pkl"
+import "hk:/Config.pkl"
+
+// Git hooks run by hk (https://hk.jdx.dev). Tools come from mise.toml.
+//
+// Install the commit and push hooks once:
+//   hk install --mise
+// Run every check manually (what CI runs):
+//   hk check --all
+// Apply every fix:
+//   hk fix --all
+
+// Report every failing step instead of stopping at the first.
+fail_fast = false
+
+// A pre-commit-hooks 6.0.0 entry point whose args hk's builtins cannot reproduce.
+// A fixer entry point rewrites files even when hk only checks, as it did under
+// prek, so it is declared as a write: hk then keeps other steps off those files.
+local function preCommitHooks(entry: String, args: String, fixes: Boolean): Step = new {
+  types = List("text")
+  check = new Config.CommandSpec {
+    command = "uvx --from pre-commit-hooks==6.0.0 \(entry)\(args) {{files}}"
+    effect = if (fixes) "write" else "read"
+  }
+  fix = if (fixes) check else null
+}
+
+// ruff, ty and pytest run from the locked dev group so their versions and
+// rule sets match uv.lock. --frozen keeps the hooks from rewriting uv.lock;
+// the uv-lock step checks it instead.
+local ruffGlob = List("**/*.py", "**/*.pyi", "**/*.ipynb")
+
+local linters = new Mapping<String, Step> {
+  // pre-commit-hooks set
+  ["check-added-large-files"] = (Builtins.check_added_large_files) {
+    check = "hk util check-added-large-files --maxkb 1024 {{files}}"
+  }
+  ["check-case-conflict"] = Builtins.check_case_conflict
+  ["check-json"] = (preCommitHooks("check-json", "", false)) { glob = "**/*.json" }
+  ["check-merge-conflict"] = Builtins.check_merge_conflict
+  // identify, which picked files for prek, also types uv.lock as TOML
+  ["check-toml"] = (preCommitHooks("check-toml", "", false)) {
+    glob = List("**/*.toml", "**/uv.lock")
+  }
+  ["check-yaml"] = (preCommitHooks("check-yaml", " --allow-multiple-documents", false)) {
+    glob = List("**/*.yaml", "**/*.yml")
+  }
+  ["debug-statements"] = Builtins.python_debug_statements
+  // The builtin selects types = text, and hk does not type a PEM key file as
+  // text, so the builtin skips the very files it should catch. Match every
+  // non-binary file instead.
+  ["detect-private-key"] = (Builtins.detect_private_key) {
+    types = null
+    glob = "**/*"
+  }
+  ["end-of-file-fixer"] = Builtins.newlines
+  ["mixed-line-ending"] = preCommitHooks("mixed-line-ending", " --fix=lf", true)
+  ["trailing-whitespace"] =
+    preCommitHooks("trailing-whitespace-fixer", " --markdown-linebreak-ext=md", true)
+
+  // uv.lock matches pyproject.toml
+  ["uv-lock"] = Builtins.uv_lock
+
+  // ruff (config in pyproject.toml)
+  ["ruff-check"] {
+    glob = ruffGlob
+    check = "uv run --frozen ruff check --force-exclude {{files}}"
+    fix = "uv run --frozen ruff check --force-exclude --fix {{files}}"
+  }
+  ["ruff-format"] {
+    glob = ruffGlob
+    check = "uv run --frozen ruff format --force-exclude --check {{files}}"
+    fix = "uv run --frozen ruff format --force-exclude {{files}}"
+  }
+
+  // ty checks the whole project, not single files
+  ["ty"] {
+    glob = List("**/*.py", "**/*.pyi")
+    check = "uv run --frozen ty check"
+  }
+
+  // Python 3.15 lazy imports are banned
+  ["no-lazy-imports"] {
+    glob = "**/*.py"
+    check = #"! grep -rnE '^[[:space:]]*lazy[[:space:]]+(import|from)[[:space:]]' --include='*.py' src tests"#
+  }
+}
+
+hooks {
+  ["pre-commit"] {
+    fix = true
+    stash = "git"
+    steps = linters
+  }
+  ["pre-push"] {
+    steps {
+      ...linters
+      ["pytest"] {
+        check = "PYTHONPATH=src uv run --frozen pytest -q"
+      }
+    }
+  }
+  ["check"] {
+    steps = linters
+  }
+  ["fix"] {
+    fix = true
+    steps = linters
+  }
+}
