@@ -349,6 +349,32 @@ def test_decode_enclosures_accepts_tensor_and_default_class() -> None:
     assert boxes[0].area_m2 == pytest.approx(100.0)
 
 
+def test_decode_enclosures_splits_giant_plateau_into_crisp_peaks() -> None:
+    """A >4,000 m² plateau with two peaks decodes as two separate boxes, not one blob."""
+    probability = np.zeros((128, 128), dtype=np.float32)
+    probability[8:108, 8:108] = 0.50
+    probability[10:30, 10:30] = 0.99
+    probability[70:90, 70:90] = 0.99
+    boxes = decode_enclosures(
+        probability,
+        resolution_m=1.0,
+        threshold=0.45,
+        min_area_m2=30.0,
+        max_area_m2=6_000.0,
+    )
+    assert len(boxes) == 2
+    assert sorted(box.bbox_yx for box in boxes) == [
+        (10.0, 10.0, 30.0, 30.0),
+        (70.0, 70.0, 90.0, 90.0),
+    ]
+    for box in boxes:
+        assert box.area_m2 == pytest.approx(400.0)
+        assert box.score == pytest.approx(0.99)
+    for bad_area in (0.0, -10.0, math.nan):
+        with pytest.raises(ValueError, match="refine_blob_area_m2"):
+            decode_enclosures(probability, resolution_m=1.0, refine_blob_area_m2=bad_area)
+
+
 def test_assert_site_disjoint_rejects_overlap() -> None:
     """Site leakage across train/val/test raises ValueError."""
     train = [
@@ -863,7 +889,7 @@ def test_proposer_loss_negative_topk_suppression() -> None:
         class_logits,
         fg_mask,
         class_mask,
-        pos_weight=8.0,
+        pos_weight=3.5,
     )
     assert torch.isfinite(suppressed)
     assert float((suppressed - baseline).detach()) > 0.5
@@ -924,7 +950,7 @@ def test_proposer_loss_negative_topk_suppression() -> None:
 
 
 def test_proposer_loss_defaults_use_rebalanced_weights() -> None:
-    """Default pos_weight is 8.0 and default neg_peak_weight is 0.40."""
+    """Defaults use pos_weight 3.5, Tversky 0.45/0.55, and neg_peak_weight 0.45."""
     fg_logits = torch.full((1, 1, 16, 16), -2.0, dtype=torch.float32)
     with torch.no_grad():
         fg_logits[0, 0, 4:8, 4:8] = 3.0
@@ -938,17 +964,18 @@ def test_proposer_loss_defaults_use_rebalanced_weights() -> None:
         class_logits,
         positive_mask,
         class_mask,
-        pos_weight=8.0,
-        tversky_alpha=0.30,
-        tversky_beta=0.70,
+        pos_weight=3.5,
+        tversky_alpha=0.45,
+        tversky_beta=0.55,
         focal_gamma=1.5,
+        neg_tiles_only=False,
     )
     positive_old = proposer_loss(
         fg_logits,
         class_logits,
         positive_mask,
         class_mask,
-        pos_weight=3.0,
+        pos_weight=8.0,
     )
     assert torch.allclose(positive_default, positive_new)
     assert not torch.allclose(positive_default, positive_old)
@@ -959,14 +986,16 @@ def test_proposer_loss_defaults_use_rebalanced_weights() -> None:
         class_logits,
         negative_mask,
         class_mask,
-        neg_peak_weight=0.40,
+        neg_peak_weight=0.45,
+        neg_tiles_only=False,
     )
     negative_old = proposer_loss(
         fg_logits,
         class_logits,
         negative_mask,
         class_mask,
-        neg_peak_weight=0.35,
+        neg_peak_weight=0.40,
+        neg_tiles_only=False,
     )
     assert torch.allclose(negative_default, negative_new)
     assert not torch.allclose(negative_default, negative_old)
@@ -974,11 +1003,11 @@ def test_proposer_loss_defaults_use_rebalanced_weights() -> None:
 
 def test_negative_peak_loss_penalizes_positive_tile_background_decoy() -> None:
     """High-logit decoy in positive-tile background outside the halo is sharply penalized."""
-    target = torch.zeros(1, 1, 32, 32, dtype=torch.float32)
-    target[0, 0, 15:18, 15:18] = 1.0
-    quiet_logits = torch.full((1, 1, 32, 32), -5.0, dtype=torch.float32)
+    target = torch.zeros(1, 1, 64, 64, dtype=torch.float32)
+    target[0, 0, 30:34, 30:34] = 1.0
+    quiet_logits = torch.full((1, 1, 64, 64), -5.0, dtype=torch.float32)
     decoy_logits = quiet_logits.clone()
-    decoy_logits[0, 0, 2:10, 2:10] = 4.0
+    decoy_logits[0, 0, 4:12, 4:12] = 4.0
     quiet = proposer_module._negative_peak_loss(
         quiet_logits,
         target,
@@ -998,7 +1027,7 @@ def test_negative_peak_loss_penalizes_positive_tile_background_decoy() -> None:
 
 
 def test_negative_peak_loss_ignores_logits_inside_target_and_halo() -> None:
-    """High logits inside target or its 3-pixel halo are never treated as background."""
+    """High logits inside target or its 12-pixel halo are never treated as background."""
     target = torch.zeros(1, 1, 32, 32, dtype=torch.float32)
     target[0, 0, 15:18, 15:18] = 1.0
     quiet_logits = torch.full((1, 1, 32, 32), -5.0, dtype=torch.float32)
@@ -1028,8 +1057,39 @@ def test_negative_peak_loss_ignores_logits_inside_target_and_halo() -> None:
     assert float(no_fg) > 3.5
 
 
+def test_negative_peak_loss_25x25_dilation_protects_adjacent_walls() -> None:
+    """25x25 dilation protects pixels next to positives while penalizing far background."""
+    target = torch.zeros(1, 1, 64, 64, dtype=torch.float32)
+    target[0, 0, 30:34, 30:34] = 1.0
+    quiet_logits = torch.full((1, 1, 64, 64), -5.0, dtype=torch.float32)
+    adjacent_logits = quiet_logits.clone()
+    adjacent_logits[0, 0, 24:28, 30:34] = 4.0
+    far_logits = quiet_logits.clone()
+    far_logits[0, 0, 4:12, 4:12] = 4.0
+    quiet = proposer_module._negative_peak_loss(
+        quiet_logits,
+        target,
+        neg_peak_weight=0.45,
+        neg_peak_topk=64,
+    )
+    adjacent = proposer_module._negative_peak_loss(
+        adjacent_logits,
+        target,
+        neg_peak_weight=0.45,
+        neg_peak_topk=64,
+    )
+    far = proposer_module._negative_peak_loss(
+        far_logits,
+        target,
+        neg_peak_weight=0.45,
+        neg_peak_topk=64,
+    )
+    assert torch.allclose(adjacent, quiet)
+    assert float(far - quiet) > 3.5
+
+
 def test_negative_peak_loss_all_foreground_tile_returns_zero() -> None:
-    """A tile with no background pixels after 7x7 dilation contributes finite zero loss."""
+    """A tile with no background pixels after 25x25 dilation contributes finite zero loss."""
     target = torch.ones(1, 1, 32, 32, dtype=torch.float32)
     fg_logits = torch.full((1, 1, 32, 32), 4.0, dtype=torch.float32)
     loss = proposer_module._negative_peak_loss(
