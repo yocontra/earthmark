@@ -950,7 +950,7 @@ def test_proposer_loss_negative_topk_suppression() -> None:
 
 
 def test_proposer_loss_defaults_use_rebalanced_weights() -> None:
-    """Defaults use pos_weight 3.5, Tversky 0.45/0.55, and neg_peak_weight 0.45."""
+    """Defaults use pos_weight 3.5, Tversky 0.45/0.55, neg_peak_weight 0.45, focal_gamma 0.0."""
     fg_logits = torch.full((1, 1, 16, 16), -2.0, dtype=torch.float32)
     with torch.no_grad():
         fg_logits[0, 0, 4:8, 4:8] = 3.0
@@ -967,7 +967,7 @@ def test_proposer_loss_defaults_use_rebalanced_weights() -> None:
         pos_weight=3.5,
         tversky_alpha=0.45,
         tversky_beta=0.55,
-        focal_gamma=1.5,
+        focal_gamma=0.0,
         neg_tiles_only=False,
     )
     positive_old = proposer_loss(
