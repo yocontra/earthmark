@@ -66,6 +66,42 @@ earthmark planted-bench --tiles 6 --size 512 --resolution-m 0.5 --seed 42 --out 
 
 For real sites, evaluate detections against site-disjoint references with `evaluate_site_detections` (`eval/metrics.py`) and seal accepted candidates into `EvidenceLedger` (`evidence/graph.py`). Use `export_public_catalog` only for records with `sensitivity == "public"`; non-public records are withheld and public coordinates are rounded.
 
+## Verified `sw_v2_run8` recipe and release packaging
+
+The released `earthmark-v2-sw-d1` bundle (`v2.0.0`) comes from run `sw_v2_run8`:
+
+- **Dataset** `data_v2/sw_real_v5/`: `151` positive + `151` negative train tiles, `20` positive + `20` negative NAIP-matched validation tiles, `302` SSL stacks, with `0` site-ID overlap and `5,001.7 m` minimum separation from `data_v2/sw_test_v2/`.
+- **Stage 1A SSL**: `convnext_small`, `15` epochs, loss `5.54 -> 4.86`.
+- **Stage 1B proposer**: `298` train and `40` val tiles, `best_val_loss = 1.0950`, `hard_negatives = 8`, `planted_aug = 48`, `_negative_peak_loss`, calibrated threshold `thr_val = 0.115`.
+- **Stage 3 critic**: `240` balanced (`120:120`) SFT plates, `Qwen2.5-VL-3B-Instruct-4bit` language LoRA with `train_on_completions=True`, `grad_accum=4`, `cosine_decay`, `grad_clip=1.0`, trained as two watchdog-safe resumed `48`-iteration segments via `--resume-adapter-file`, `6.11 GB` peak RAM.
+
+Package the release bundle with `earthmark export-release` (`--showcase-plate` is repeatable):
+
+```bash
+earthmark export-release \
+  --proposer-checkpoint <proposer.pt> \
+  --out release/earthmark-v2-sw-d1 \
+  --repo-id earthmark/earthmark-v2-sw-d1 \
+  --version v2.0.0 \
+  --backbone convnext_small \
+  --aerial-backbone resnet18 \
+  --hidden-dim 128 \
+  --score-threshold 0.115 \
+  --ssl-checkpoint <ssl_encoder.pt> \
+  --critic-lora-dir <critic_lora_dir> \
+  --critic-base-model mlx-community/Qwen2.5-VL-3B-Instruct-4bit \
+  --eval-report <eval_report.json> \
+  --showcase-plate <plate.png>
+```
+
+Verify the bundle checksums with `verify_release_checksums` (`src/earthmark/release.py`) or `sha256sum -c SHA256SUMS.txt`:
+
+```python
+from earthmark import verify_release_checksums
+
+assert verify_release_checksums("release/earthmark-v2-sw-d1")
+```
+
 ## Phase 2 — Global transfer sources
 
 `sources/transfer.py` defines `TRANSFER_SOURCES`, the open multi-region catalog for Global transfer:
