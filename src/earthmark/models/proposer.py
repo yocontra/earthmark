@@ -327,7 +327,7 @@ def proposer_loss(
     neg_peak_topk: int = 64,
     tversky_alpha: float = 0.45,
     tversky_beta: float = 0.55,
-    focal_gamma: float = 1.5,
+    focal_gamma: float = 0.0,
     neg_tiles_only: bool = False,
 ) -> Tensor:
     """Focal weighted BCE plus recall-weighted Tversky plus multi-class cross entropy.
