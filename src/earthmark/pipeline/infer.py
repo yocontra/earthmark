@@ -71,6 +71,9 @@ type HypothesisScores = dict[str, float]
 STACK_BAND_COUNT: Final = 8
 PREVIEW_PLATE_LRM_BAND: Final = 1
 ENCLOSURE_CLASS_NAMES: frozenset[str] = frozenset({"stone_ring", "rectangular_compound"})
+DEFAULT_TTA: Final = True
+DEFAULT_TERRAIN_FLOOR_WEIGHT: Final = 0.75
+DEFAULT_CRITIC_PROB_THRESHOLD: Final = 0.55
 
 _PREFIXES: Final = ("model.", "module.", "student.", "terrain_encoder.")
 CRITIC_BACKENDS: Final = frozenset({"none", "auto", "mlx", "ollama"})
@@ -247,6 +250,47 @@ def _stack_to_tensor(stack: Sequence[np.ndarray] | np.ndarray) -> Tensor:
     return torch.from_numpy(np.ascontiguousarray(array))
 
 
+def _average_d4_predictions(
+    model: DualStreamProposer,
+    terrain_batch: Tensor,
+    aerial_batch: Tensor | None,
+    *,
+    tta: bool,
+) -> tuple[Tensor, Tensor]:
+    """Run one or four D4-rotated passes and average probabilities in tile orientation."""
+    rotations = 4 if tta else 1
+    fg_sum: Tensor | None = None
+    class_sum: Tensor | None = None
+    with torch.no_grad():
+        for k in range(rotations):
+            if k == 0:
+                terrain_in = terrain_batch
+                aerial_in = aerial_batch
+            else:
+                terrain_in = torch.rot90(terrain_batch, k, dims=(-2, -1)).contiguous()
+                aerial_in = (
+                    None
+                    if aerial_batch is None
+                    else torch.rot90(aerial_batch, k, dims=(-2, -1)).contiguous()
+                )
+            output = model(terrain_in, aerial_in)
+            fg_probability: Tensor = torch.sigmoid(output.fg_logits)[:, 0].detach().cpu()
+            class_logits: Tensor = cast(
+                "Tensor",
+                output.class_logits.detach().cpu(),
+            )
+            del output
+            if k != 0:
+                fg_probability = torch.rot90(fg_probability, -k, dims=(-2, -1))
+                class_logits = torch.rot90(class_logits, -k, dims=(-2, -1))
+            fg_sum = fg_probability if fg_sum is None else fg_sum + fg_probability
+            class_sum = class_logits if class_sum is None else class_sum + class_logits
+            del terrain_in, aerial_in, fg_probability, class_logits
+    assert fg_sum is not None
+    assert class_sum is not None
+    return fg_sum / rotations, class_sum / rotations
+
+
 def _predict_tile_boxes(
     model: DualStreamProposer,
     terrain: Tensor,
@@ -255,7 +299,12 @@ def _predict_tile_boxes(
     resolution_m: float,
     score_threshold: float,
     device: torch.device,
+    tta: bool = DEFAULT_TTA,
+    terrain_floor_weight: float = DEFAULT_TERRAIN_FLOOR_WEIGHT,
 ) -> list[ProposerBox]:
+    if not 0.0 <= terrain_floor_weight <= 1.0:
+        msg = f"terrain_floor_weight must lie in [0, 1], got {terrain_floor_weight}"
+        raise ValueError(msg)
     model.to(device)
     model.eval()
     terrain_batch = terrain.to(device=device, dtype=torch.float32)
@@ -266,13 +315,23 @@ def _predict_tile_boxes(
         aerial_batch = aerial.to(device=device, dtype=torch.float32)
         if aerial_batch.ndim == 3:
             aerial_batch = aerial_batch.unsqueeze(0)
-    with torch.no_grad():
-        output = model(terrain_batch, aerial_batch)
-        fg_probability = torch.sigmoid(output.fg_logits)[0, 0].detach().cpu()
-        class_logits = output.class_logits[0].detach().cpu()
+    fg_batch, class_batch = _average_d4_predictions(
+        model,
+        terrain_batch,
+        aerial_batch,
+        tta=tta,
+    )
+    if aerial_batch is not None and terrain_floor_weight > 0.0:
+        terrain_fg_batch, _ = _average_d4_predictions(
+            model,
+            terrain_batch,
+            None,
+            tta=tta,
+        )
+        fg_batch = torch.maximum(fg_batch, terrain_floor_weight * terrain_fg_batch)
     return decode_enclosures(
-        fg_probability,
-        class_logits,
+        fg_batch[0],
+        class_batch[0],
         resolution_m=resolution_m,
         threshold=score_threshold,
     )
@@ -2488,6 +2547,8 @@ def _decode_filter_tiles(
     *,
     device: torch.device,
     score_threshold: float,
+    tta: bool = DEFAULT_TTA,
+    terrain_floor_weight: float = DEFAULT_TERRAIN_FLOOR_WEIGHT,
 ) -> tuple[dict[str, int], dict[str, float], list[_Candidate], list[_Candidate]]:
     to_wgs84 = Transformer.from_crs("EPSG:32612", "EPSG:4326", always_xy=True)
     decoded_by_site: dict[str, int] = {}
@@ -2501,14 +2562,26 @@ def _decode_filter_tiles(
             if tile.aerial is None
             else torch.as_tensor(np.ascontiguousarray(tile.aerial, dtype=np.float32))
         )
-        boxes = _predict_tile_boxes(
-            model,
-            terrain_tensor,
-            aerial_tensor,
-            resolution_m=tile.resolution_m,
-            score_threshold=score_threshold,
-            device=device,
-        )
+        if tta and terrain_floor_weight == DEFAULT_TERRAIN_FLOOR_WEIGHT:
+            boxes = _predict_tile_boxes(
+                model,
+                terrain_tensor,
+                aerial_tensor,
+                resolution_m=tile.resolution_m,
+                score_threshold=score_threshold,
+                device=device,
+            )
+        else:
+            boxes = _predict_tile_boxes(
+                model,
+                terrain_tensor,
+                aerial_tensor,
+                resolution_m=tile.resolution_m,
+                score_threshold=score_threshold,
+                device=device,
+                tta=tta,
+                terrain_floor_weight=terrain_floor_weight,
+            )
         decoded_by_site[tile.site_id] = decoded_by_site.get(tile.site_id, 0) + len(boxes)
         if boxes:
             best_score = max(float(box.score) for box in boxes)
@@ -2688,7 +2761,11 @@ def _site_metrics(
     }
 
 
-def _critic_accepted(candidate: _Candidate) -> bool:
+def _critic_accepted(
+    candidate: _Candidate,
+    *,
+    min_prob: float = DEFAULT_CRITIC_PROB_THRESHOLD,
+) -> bool:
     verdict = candidate.critic_verdict
     if not isinstance(verdict, dict):
         return False
@@ -2698,7 +2775,7 @@ def _critic_accepted(candidate: _Candidate) -> bool:
     return (
         isinstance(probability, (int, float))
         and not isinstance(probability, bool)
-        and float(probability) >= 0.5
+        and float(probability) >= min_prob
     )
 
 
@@ -2807,10 +2884,19 @@ def run_site_evaluation(
     critic_model: str | None = None,
     critic_adapter: Path | None = None,
     max_critic_plates: int = 8,
+    tta: bool = DEFAULT_TTA,
+    terrain_floor_weight: float = DEFAULT_TERRAIN_FLOOR_WEIGHT,
+    critic_prob_threshold: float = DEFAULT_CRITIC_PROB_THRESHOLD,
 ) -> dict[str, object]:
     """Run proposer, vetoes, critic plates, sealed evidence, and site metrics on test sites."""
     if not 0.0 <= score_threshold <= 1.0:
         msg = f"score_threshold must lie in [0, 1], got {score_threshold}"
+        raise ValueError(msg)
+    if not 0.0 <= terrain_floor_weight <= 1.0:
+        msg = f"terrain_floor_weight must lie in [0, 1], got {terrain_floor_weight}"
+        raise ValueError(msg)
+    if not 0.0 <= critic_prob_threshold <= 1.0:
+        msg = f"critic_prob_threshold must lie in [0, 1], got {critic_prob_threshold}"
         raise ValueError(msg)
     if max_critic_plates < 0:
         msg = f"max_critic_plates must be non-negative, got {max_critic_plates}"
@@ -2841,6 +2927,8 @@ def run_site_evaluation(
         tiles,
         device=resolved_device,
         score_threshold=score_threshold,
+        tta=tta,
+        terrain_floor_weight=terrain_floor_weight,
     )
     out_dir.mkdir(parents=True, exist_ok=True)
     survivors, plates_written, critic_verdicts_by_site, critic_failures_by_site = (
@@ -2861,6 +2949,9 @@ def run_site_evaluation(
         "aerial_backbone": effective_aerial,
         "hidden_dim": hidden_dim,
         "score_threshold": score_threshold,
+        "tta": tta,
+        "terrain_floor_weight": terrain_floor_weight,
+        "critic_prob_threshold": critic_prob_threshold,
         "n_tiles": len(tiles),
         "n_decoded_candidates": sum(decoded_by_site.values()),
         "n_veto_passed": len(survivors),
@@ -2885,7 +2976,11 @@ def run_site_evaluation(
         "n_decoded_negative_control": proposer_stage["n_negative_control"],
         "negative_control_fp_per_km2": proposer_stage["negative_control_fp_per_km2"],
     }
-    critic_survivors = [candidate for candidate in survivors if _critic_accepted(candidate)]
+    critic_survivors = [
+        candidate
+        for candidate in survivors
+        if _critic_accepted(candidate, min_prob=critic_prob_threshold)
+    ]
     post_critic_stage = _stage_detection_metrics(tiles, critic_survivors)
     summary["post_critic_metrics"] = {
         "recall": post_critic_stage["recall"],

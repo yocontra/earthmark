@@ -98,6 +98,84 @@ def _inclusive_integers(rng: np.random.Generator, low: int, high: int) -> int:
     return int(rng.integers(low, high + 1))
 
 
+def _fit_spatial(
+    array: np.ndarray,
+    height: int,
+    width: int,
+    *,
+    pad_mode: str,
+) -> np.ndarray:
+    """Center-crop or pad the trailing two axes back to ``(height, width)``."""
+    current_height = int(array.shape[-2])
+    current_width = int(array.shape[-1])
+    if current_height > height:
+        start = (current_height - height) // 2
+        array = array[..., start : start + height, :]
+        current_height = height
+    if current_width > width:
+        start = (current_width - width) // 2
+        array = array[..., :, start : start + width]
+        current_width = width
+    pad_bottom = max(0, height - current_height)
+    pad_right = max(0, width - current_width)
+    if pad_bottom > 0 or pad_right > 0:
+        pad_top = pad_bottom // 2
+        pad_left = pad_right // 2
+        pad_width = [(0, 0)] * (array.ndim - 2) + [
+            (pad_top, pad_bottom - pad_top),
+            (pad_left, pad_right - pad_left),
+        ]
+        if pad_mode == "reflect":
+            array = np.pad(array, pad_width, mode="reflect")
+        else:
+            array = np.pad(array, pad_width, mode="constant", constant_values=0)
+    return np.ascontiguousarray(array)
+
+
+def _scale_spatial(
+    array: np.ndarray,
+    *,
+    scale: float,
+    order: int,
+    pad_mode: str,
+) -> np.ndarray:
+    """Resize the trailing two axes by ``scale`` and restore the original shape."""
+    height = int(array.shape[-2])
+    width = int(array.shape[-1])
+    target_height = max(1, round(height * scale))
+    target_width = max(1, round(width * scale))
+    zoom_factors = (1.0,) * (array.ndim - 2) + (
+        target_height / height,
+        target_width / width,
+    )
+    resized = cast(
+        "np.ndarray",
+        ndimage.zoom(
+            array,
+            zoom_factors,
+            order=order,
+            mode="nearest",
+            prefilter=False,
+        ),
+    )
+    return _fit_spatial(resized, height, width, pad_mode=pad_mode)
+
+
+def _perturb_aerial(aerial: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """Apply NAIP brightness/contrast scale and Gaussian noise to the RGB channels."""
+    channels = min(3, int(aerial.shape[0]))
+    if channels <= 0:
+        return aerial
+    scale = float(rng.uniform(0.80, 1.20))
+    noise = rng.normal(
+        0.0,
+        0.03,
+        size=(channels, int(aerial.shape[-2]), int(aerial.shape[-1])),
+    ).astype(np.float32)
+    aerial[:channels] = np.clip(aerial[:channels] * scale + noise, 0.0, 1.0).astype(np.float32)
+    return aerial
+
+
 def _perturb_terrain(terrain: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     """Apply band-wise jitter, support-band randomization, and optional smoothing."""
     band_count = min(int(terrain.shape[0]), 7)
@@ -139,6 +217,13 @@ def augment_training_sample(sample: SiteTileSample, rng: np.random.Generator) ->
     class_mask = _d4_transform(class_mask, rotations=rotations, flip=flip)
     if aerial is not None:
         aerial = _d4_transform(aerial, rotations=rotations, flip=flip)
+    if rng.random() < 0.5:
+        scale = float(rng.uniform(0.75, 1.35))
+        terrain = _scale_spatial(terrain, scale=scale, order=1, pad_mode="reflect")
+        fg_mask = _scale_spatial(fg_mask, scale=scale, order=0, pad_mode="zero")
+        class_mask = _scale_spatial(class_mask, scale=scale, order=0, pad_mode="zero")
+        if aerial is not None:
+            aerial = _scale_spatial(aerial, scale=scale, order=1, pad_mode="reflect")
     fg_map = fg_mask[0] if fg_mask.ndim == 3 else fg_mask
     rows, columns = np.nonzero(fg_map > 0.5)
     if rows.size > 0:
@@ -175,6 +260,8 @@ def augment_training_sample(sample: SiteTileSample, rng: np.random.Generator) ->
     class_mask = np.ascontiguousarray(class_mask, dtype=np.int64)
     restored_aerial: np.ndarray | Tensor | None = None
     if aerial is not None and sample.aerial is not None:
+        if rng.random() < 0.5:
+            aerial = _perturb_aerial(aerial, rng)
         aerial = np.ascontiguousarray(aerial, dtype=np.float32)
         restored_aerial = _restore_array(aerial, sample.aerial)
     return SiteTileSample(
@@ -499,8 +586,8 @@ def _evaluate_loss(
     device: torch.device,
     *,
     batch_size: int,
-    pos_weight: float = 3.0,
-    neg_peak_weight: float = 0.35,
+    pos_weight: float = 8.0,
+    neg_peak_weight: float = 0.40,
 ) -> float:
     model.eval()
     total = 0.0
@@ -571,8 +658,8 @@ def _train_one_epoch(
     rng: np.random.Generator,
     max_steps: int | None,
     global_steps: int,
-    pos_weight: float,
-    neg_peak_weight: float,
+    pos_weight: float = 8.0,
+    neg_peak_weight: float = 0.40,
     augment: bool = True,
 ) -> tuple[float, int, bool]:
     model.train()
@@ -632,8 +719,8 @@ def train_proposer(
     device: str | torch.device | None = None,
     seed: int = 0,
     max_steps: int | None = None,
-    pos_weight: float = 3.0,
-    neg_peak_weight: float = 0.35,
+    pos_weight: float = 8.0,
+    neg_peak_weight: float = 0.40,
     save_path: str | Path | None = None,
     augment: bool = True,
 ) -> dict[str, float]:
