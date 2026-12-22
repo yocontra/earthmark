@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 from dataclasses import dataclass
@@ -30,6 +31,7 @@ from earthmark.evidence import EvidenceLedger, EvidenceRecord, export_public_cat
 from earthmark.hashing import sha256_bytes
 from earthmark.jsonio import read_json
 from earthmark.models import DinoCVModel, DinoCVTrainer, DualStreamProposer
+from earthmark.pipeline.scan import ARIZONA_PRIORITY_CORRIDORS, ScanConfig
 from earthmark.terrain import (
     METRIC_BAND_NAMES,
     FixedMetricConfig,
@@ -44,6 +46,8 @@ from earthmark.terrain import (
 from earthmark.vetoes import VetoStack
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from numpy.typing import NDArray
 
 
@@ -948,3 +952,179 @@ def test_cli_build_report_writes_explorer_bundle(tmp_path: Path) -> None:
     assert geojson["type"] == "FeatureCollection"
     features = cast("list[object]", geojson["features"])
     assert len(features) == 1
+
+
+def test_arizona_priority_corridors_are_valid_public_az_bboxes() -> None:
+    """ARIZONA_PRIORITY_CORRIDORS lists 8 public Arizona corridors with valid bounds."""
+    corridors = ARIZONA_PRIORITY_CORRIDORS
+    assert len(corridors) == 8
+    slugs = [corridor.slug for corridor in corridors]
+    assert len(set(slugs)) == 8
+    assert {
+        "pueblo_la_plata",
+        "agua_fria",
+        "wupatki",
+        "verde_valley",
+        "homolovi",
+    } <= set(slugs)
+    for corridor in corridors:
+        assert corridor.slug.strip()
+        assert corridor.label.strip()
+        assert corridor.notes.strip()
+        assert corridor.default_max_tiles > 0
+        west, south, east, north = corridor.bbox
+        assert len(corridor.bbox) == 4
+        assert all(math.isfinite(value) for value in corridor.bbox)
+        assert west < east
+        assert south < north
+        assert -114.9 <= west < east <= -109.0
+        assert 31.2 <= south < north <= 37.1
+        public_text = f"{corridor.slug} {corridor.label} {corridor.notes}".lower()
+        assert "restricted" not in public_text
+        assert "secret" not in public_text
+
+
+def test_cli_scan_az_runs_corridors_sequentially_and_rebuilds_explorer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """scan-az scans each corridor in order and rebuilds the explorer after each run."""
+    checkpoint = tmp_path / "proposer.pt"
+    checkpoint.write_bytes(b"checkpoint")
+    out_dir = tmp_path / "az_statewide"
+    events: list[tuple[str, object]] = []
+    configs: list[ScanConfig] = []
+    explorer_calls: list[tuple[list[Path], Path]] = []
+
+    async def fake_run_arizona_scan(config: ScanConfig) -> dict[str, object]:
+        await asyncio.sleep(0)
+        configs.append(config)
+        events.append(("scan", config.out_dir.name))
+        return {
+            "summary": {
+                "n_cells_in_state": 3,
+                "n_novel_candidates": 1,
+                "n_known_confirmations": 0,
+            }
+        }
+
+    def fake_build_discovery_explorer(
+        scan_dirs: Sequence[Path],
+        explorer_out: Path,
+    ) -> Path:
+        explorer_calls.append((list(scan_dirs), Path(explorer_out)))
+        events.append(("explorer", len(scan_dirs)))
+        return Path(explorer_out) / "index.html"
+
+    monkeypatch.setattr("earthmark.cli.run_arizona_scan", fake_run_arizona_scan)
+    monkeypatch.setattr(
+        "earthmark.cli.build_discovery_explorer",
+        fake_build_discovery_explorer,
+    )
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "scan-az",
+            "--out-dir",
+            str(out_dir),
+            "--proposer-checkpoint",
+            str(checkpoint),
+            "--tiles-per-corridor",
+            "12",
+            "--concurrency",
+            "2",
+            "--coarse-threshold",
+            "0.3",
+            "--fine-threshold",
+            "0.2",
+            "--terrain-floor-weight",
+            "0.6",
+            "--no-tta",
+            "--critic-backend",
+            "none",
+            "--critic-min-prob",
+            "0.7",
+        ],
+        env={"COLUMNS": "300"},
+    )
+    assert result.exit_code == 0, result.output
+    corridors = list(ARIZONA_PRIORITY_CORRIDORS)
+    assert len(configs) == len(corridors)
+    assert len(explorer_calls) == len(corridors)
+    assert events == [
+        event
+        for index in range(len(corridors))
+        for event in (("scan", corridors[index].slug), ("explorer", index + 1))
+    ]
+    expected_explorer_dir = out_dir / "explorer"
+    for index, (corridor, config) in enumerate(zip(corridors, configs, strict=True)):
+        assert config.out_dir == out_dir / corridor.slug
+        assert config.bbox_wgs84 == corridor.bbox
+        assert config.max_tiles == 12
+        assert config.coarse_concurrency == 2
+        assert config.critic_backend == "none"
+        assert config.critic_min_prob == 0.7
+        assert config.coarse_threshold == 0.3
+        assert config.fine_threshold == 0.2
+        assert config.terrain_floor_weight == 0.6
+        assert config.tta is False
+        scan_dirs, explorer_out = explorer_calls[index]
+        assert explorer_out == expected_explorer_dir
+        assert scan_dirs == [out_dir / item.slug for item in corridors[: index + 1]]
+
+
+def test_cli_scan_az_filters_corridors_and_uses_custom_explorer_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """scan-az accepts repeatable/comma-separated slugs and a custom explorer directory."""
+    checkpoint = tmp_path / "proposer.pt"
+    checkpoint.write_bytes(b"checkpoint")
+    out_dir = tmp_path / "az_statewide"
+    explorer_dir = tmp_path / "custom_explorer"
+    scanned: list[Path] = []
+    explorer_dirs: list[Path] = []
+
+    async def fake_run_arizona_scan(config: ScanConfig) -> dict[str, object]:
+        await asyncio.sleep(0)
+        scanned.append(config.out_dir)
+        return {}
+
+    def fake_build_discovery_explorer(
+        scan_dirs: Sequence[Path],
+        explorer_out: Path,
+    ) -> Path:
+        explorer_dirs.append(Path(explorer_out))
+        return Path(explorer_out) / "index.html"
+
+    monkeypatch.setattr("earthmark.cli.run_arizona_scan", fake_run_arizona_scan)
+    monkeypatch.setattr(
+        "earthmark.cli.build_discovery_explorer",
+        fake_build_discovery_explorer,
+    )
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "scan-az",
+            "--out-dir",
+            str(out_dir),
+            "--explorer-dir",
+            str(explorer_dir),
+            "--proposer-checkpoint",
+            str(checkpoint),
+            "--corridors",
+            "wupatki,pueblo_la_plata",
+            "--corridors",
+            "agua_fria",
+        ],
+        env={"COLUMNS": "300"},
+    )
+    assert result.exit_code == 0, result.output
+    assert scanned == [
+        out_dir / "pueblo_la_plata",
+        out_dir / "agua_fria",
+        out_dir / "wupatki",
+    ]
+    assert explorer_dirs == [explorer_dir, explorer_dir, explorer_dir]

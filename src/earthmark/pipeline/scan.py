@@ -134,6 +134,77 @@ class ScanConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class PriorityCorridor:
+    """One curated public Arizona archaeological LiDAR corridor."""
+
+    slug: str
+    label: str
+    bbox: tuple[float, float, float, float]
+    default_max_tiles: int
+    notes: str
+
+
+ARIZONA_PRIORITY_CORRIDORS: tuple[PriorityCorridor, ...] = (
+    PriorityCorridor(
+        slug="pueblo_la_plata",
+        label="Pueblo La Plata",
+        bbox=(-112.043, 34.244, -112.023, 34.260),
+        default_max_tiles=250,
+        notes="Public 3DEP LiDAR coverage around the Pueblo La Plata area.",
+    ),
+    PriorityCorridor(
+        slug="agua_fria",
+        label="Agua Fria National Monument",
+        bbox=(-112.11, 34.18, -112.05, 34.24),
+        default_max_tiles=250,
+        notes="Public 3DEP LiDAR corridor across the Agua Fria mesa complexes.",
+    ),
+    PriorityCorridor(
+        slug="wupatki",
+        label="Wupatki National Monument",
+        bbox=(-111.40, 35.50, -111.31, 35.56),
+        default_max_tiles=250,
+        notes="Public 3DEP LiDAR coverage around Wupatki and nearby box canyons.",
+    ),
+    PriorityCorridor(
+        slug="verde_valley",
+        label="Verde Valley",
+        bbox=(-112.04, 34.62, -111.82, 34.78),
+        default_max_tiles=250,
+        notes="Upper Verde Valley public LiDAR corridor across river terraces and benches.",
+    ),
+    PriorityCorridor(
+        slug="homolovi",
+        label="Homolovi",
+        bbox=(-110.72, 35.02, -110.58, 35.12),
+        default_max_tiles=250,
+        notes="Public LiDAR corridor along the Little Colorado River near Homolovi.",
+    ),
+    PriorityCorridor(
+        slug="walnut_canyon",
+        label="Walnut Canyon",
+        bbox=(-111.62, 35.12, -111.42, 35.22),
+        default_max_tiles=250,
+        notes="Public LiDAR corridor along the Walnut Canyon rim and benches east of Flagstaff.",
+    ),
+    PriorityCorridor(
+        slug="montezuma_castle",
+        label="Montezuma Castle",
+        bbox=(-111.90, 34.56, -111.77, 34.66),
+        default_max_tiles=250,
+        notes="Public LiDAR coverage along the Verde Valley escarpment near Montezuma Castle.",
+    ),
+    PriorityCorridor(
+        slug="casa_grande",
+        label="Casa Grande",
+        bbox=(-111.60, 32.93, -111.46, 33.05),
+        default_max_tiles=250,
+        notes="Public LiDAR corridor across the Casa Grande basin and Gila River terraces.",
+    ),
+)
+
+
+@dataclass(frozen=True, slots=True)
 class KnownSite:
     """One known site entry loaded from ``known_sites.json``."""
 
