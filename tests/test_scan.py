@@ -31,7 +31,8 @@ from earthmark.pipeline.scan import (
     plan_scan_grid,
     run_arizona_scan,
 )
-from earthmark.terrain import derive_fixed_metric_stack
+from earthmark.terrain import derive_fixed_metric_stack, measure_candidate_sections
+from earthmark.vetoes import VetoDecision
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -250,6 +251,44 @@ class _FakeCritic:
     def judge_plate(self, plate_path: Path, *, context: str = "") -> CriticVerdict:
         self.plates.append((Path(plate_path), context))
         return _critic_verdict()
+
+
+def test_critic_context_is_score_and_class_free(tmp_path: Path) -> None:
+    plate_path = tmp_path / "plate.png"
+    plate_path.write_bytes(b"plate")
+    section = measure_candidate_sections(
+        _ring_dem(),
+        (31.5, 31.5),
+        5.0,
+        RESOLUTION_M,
+    )
+    candidate = scan_module._ScanCandidate(
+        candidate_id="candidate_scorefree",
+        cell_id="cell_scorefree",
+        lat=32.0,
+        lon=-111.0,
+        box=_centered_box(),
+        decision=VetoDecision(passed=True, reasons=[], metrics={}),
+        section=section,
+        plate_path=plate_path,
+        input_hashes={},
+        support_pts_m2=5.0,
+        lrm_max_residual_m=0.1,
+        mean_elevation_m=1000.0,
+        curvature_std=0.01,
+    )
+    critic = _FakeCritic()
+    scored, outcome = scan_module._score_candidate_with_critic(
+        critic,
+        candidate,
+        min_prob=0.5,
+    )
+    assert outcome == "accepted"
+    assert scored is not None
+    context = critic.plates[0][1]
+    assert "max_delta_z_m=" in context
+    assert "score=" not in context
+    assert "class=" not in context
 
 
 def test_plan_scan_grid_filters_ept_and_project(tmp_path: Path) -> None:
@@ -501,7 +540,10 @@ async def test_full_coarse_to_fine_pipeline_outputs(tmp_path: Path) -> None:
     assert vector_calls[0][2] == hit_cells[0]
     assert critic_factory_calls == 1
     assert len(fake_critic.plates) == 1
-    assert "class=enclosure" in fake_critic.plates[0][1]
+    critic_context = fake_critic.plates[0][1]
+    assert "max_delta_z_m=" in critic_context
+    assert "score=" not in critic_context
+    assert "class=" not in critic_context
 
     summary = cast("dict[str, Any]", payload["summary"])
     assert summary["n_coarse_hits"] == 1
