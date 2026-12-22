@@ -1933,54 +1933,58 @@ async def test_overpass_mirror_fallback_advances_past_failures(
     body: bytes,
 ) -> None:
     """406/429/5xx, timeouts, and HTML bodies advance to the next working mirror."""
-    attempts: list[str] = []
+    ingest_module.reset_overpass_circuit_breaker()
+    try:
+        attempts: list[str] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        url = str(request.url)
-        attempts.append(url)
-        assert request.headers.get("user-agent") == "earthmark/0.2 (research)"
-        if url == ingest_module.OVERPASS_URLS[0]:
-            if failure_mode == "timeout":
-                timeout_msg = "mirror timed out"
-                raise httpx.ReadTimeout(timeout_msg, request=request)
-            return httpx.Response(status, content=body, headers={"content-type": "text/html"})
-        if url == ingest_module.OVERPASS_URLS[1]:
-            return httpx.Response(
-                200,
-                json={
-                    "elements": [
-                        {
-                            "type": "way",
-                            "tags": {"highway": "residential"},
-                            "geometry": [
-                                {"lat": 35.0, "lon": -111.0},
-                                {"lat": 35.001, "lon": -111.001},
-                            ],
-                        },
-                        {
-                            "type": "node",
-                            "tags": {"building": "yes"},
-                            "lat": 35.0,
-                            "lon": -111.0,
-                        },
-                    ],
-                },
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            attempts.append(url)
+            assert request.headers.get("user-agent") == "earthmark/0.2 (research)"
+            if url == ingest_module.OVERPASS_URLS[0]:
+                if failure_mode == "timeout":
+                    timeout_msg = "mirror timed out"
+                    raise httpx.ReadTimeout(timeout_msg, request=request)
+                return httpx.Response(status, content=body, headers={"content-type": "text/html"})
+            if url == ingest_module.OVERPASS_URLS[1]:
+                return httpx.Response(
+                    200,
+                    json={
+                        "elements": [
+                            {
+                                "type": "way",
+                                "tags": {"highway": "residential"},
+                                "geometry": [
+                                    {"lat": 35.0, "lon": -111.0},
+                                    {"lat": 35.001, "lon": -111.001},
+                                ],
+                            },
+                            {
+                                "type": "node",
+                                "tags": {"building": "yes"},
+                                "lat": 35.0,
+                                "lon": -111.0,
+                            },
+                        ],
+                    },
+                )
+            msg = f"unexpected mirror attempt: {url}"
+            raise AssertionError(msg)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            hit, features_by_layer = await ingest_module._fetch_overpass_layers(
+                (-111.0, 35.0, -110.9, 35.1),
+                site_id="site_mirror",
+                client=client,
+                timeout_s=5.0,
             )
-        msg = f"unexpected mirror attempt: {url}"
-        raise AssertionError(msg)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        hit, features_by_layer = await ingest_module._fetch_overpass_layers(
-            (-111.0, 35.0, -110.9, 35.1),
-            site_id="site_mirror",
-            client=client,
-            timeout_s=5.0,
-        )
-    assert hit is True
-    assert attempts == [ingest_module.OVERPASS_URLS[0], ingest_module.OVERPASS_URLS[1]]
-    assert len(features_by_layer["roads"]) == 1
-    assert len(features_by_layer["buildings"]) == 1
-    assert features_by_layer["water"] == []
+        assert hit is True
+        assert attempts == [ingest_module.OVERPASS_URLS[0], ingest_module.OVERPASS_URLS[1]]
+        assert len(features_by_layer["roads"]) == 1
+        assert len(features_by_layer["buildings"]) == 1
+        assert features_by_layer["water"] == []
+    finally:
+        ingest_module.reset_overpass_circuit_breaker()
 
 
 def test_refresh_overpass_vectors_writes_geojson_for_all_sites(
