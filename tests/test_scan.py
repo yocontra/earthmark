@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -113,6 +114,7 @@ def _config(
     known_match_radius_m: float = 150.0,
     max_tiles: int | None = None,
     max_critic_plates: int = 10,
+    coarse_concurrency: int = 4,
 ) -> ScanConfig:
     return ScanConfig(
         out_dir=tmp_path / "scan_out",
@@ -133,6 +135,7 @@ def _config(
         tta=True,
         terrain_floor_weight=0.75,
         seed=7,
+        coarse_concurrency=coarse_concurrency,
     )
 
 
@@ -437,6 +440,129 @@ async def test_resume_skips_recorded_cells_and_processes_new_cells(tmp_path: Pat
     assert len(state_after_second) == 2
     assert set(state_after_second) > set(state_after_first)
     assert all(entry["status"] == "no_data" for entry in state_after_second.values())
+
+
+def test_scan_config_rejects_bad_coarse_concurrency(tmp_path: Path) -> None:
+    config = _config(tmp_path, coarse_concurrency=0)
+    with pytest.raises(ValueError, match="coarse_concurrency must be at least 1"):
+        scan_module._validate_config(config)
+    assert scan_module.SCAN_NAIP_TIMEOUT_S == 20.0
+
+
+async def test_coarse_concurrency_prefetch_isolates_dirs_and_orders_state(
+    tmp_path: Path,
+) -> None:
+    index = _test_index(tmp_path)
+    base_config = _config(
+        tmp_path,
+        critic_backend="none",
+        max_tiles=6,
+        coarse_concurrency=2,
+    )
+    config = replace(
+        base_config,
+        bbox_wgs84=(-110.902, 32.198, -110.890, 32.202),
+    )
+    planned = plan_scan_grid(
+        bbox_wgs84=config.bbox_wgs84,
+        ept_index=index,
+        ept_project=config.ept_project,
+        tile_size=config.tile_size,
+        stride_px=config.stride_px,
+        resolution_m=config.resolution_m,
+    )
+    assert len(planned) >= 6
+    expected = planned[:6]
+    active_names: set[str] = set()
+    work_dirs: list[Path] = []
+    max_active = 0
+    call_count = 0
+
+    async def fake_fetch(ept_urls: Sequence[str], **kwargs: Any) -> Any:
+        nonlocal call_count, max_active
+        del ept_urls
+        cell_dir = cast("Path", kwargs["work_dir"])
+        work_dirs.append(cell_dir)
+        assert cell_dir.parent == config.out_dir / "_raw_cache"
+        marker = cell_dir / "ept_0_dfm.tif"
+        cell_dir.mkdir(parents=True, exist_ok=True)
+        assert not marker.exists()
+        marker.write_text(cell_dir.name, encoding="utf-8")
+        active_names.add(cell_dir.name)
+        max_active = max(max_active, len(active_names))
+        call_count += 1
+        await anyio.sleep(0.08 if call_count == 1 else 0.01)
+        assert marker.read_text(encoding="utf-8") == cell_dir.name
+        active_names.discard(cell_dir.name)
+        zeros = np.zeros((TILE_PX, TILE_PX), dtype=np.float64)
+        support = np.zeros((TILE_PX, TILE_PX), dtype=np.float32)
+        return _rust_rasters(zeros, support)
+
+    def fake_proposer_factory(*, with_aerial: bool) -> _NoopProposer:
+        del with_aerial
+        return _NoopProposer()
+
+    payload = await run_arizona_scan(
+        config,
+        fetch_tile_fn=fake_fetch,
+        proposer_factory=fake_proposer_factory,
+        ept_index=index,
+    )
+    assert max_active == 2
+    assert call_count == 6
+    assert len(work_dirs) == 6
+    assert len({path.name for path in work_dirs}) == 6
+    assert {path.name for path in work_dirs} == {cell.cell_id for cell in expected}
+    for cell in expected:
+        assert not (config.out_dir / "_raw_cache" / cell.cell_id).exists()
+    raw_cache = config.out_dir / "_raw_cache"
+    assert not raw_cache.exists() or not list(raw_cache.iterdir())
+
+    state_path = config.out_dir / "scan_state.jsonl"
+    state = load_scan_state(state_path)
+    assert list(state) == [cell.cell_id for cell in expected]
+    assert all(entry["status"] == "no_data" for entry in state.values())
+    summary = cast("dict[str, Any]", payload["summary"])
+    assert summary["status_counts"]["no_data"] == 6
+
+
+async def test_coarse_temp_dir_cleaned_on_fetch_error(tmp_path: Path) -> None:
+    index = _test_index(tmp_path)
+    config = _config(
+        tmp_path,
+        critic_backend="none",
+        max_tiles=1,
+        coarse_concurrency=2,
+    )
+
+    async def failing_fetch(ept_urls: Sequence[str], **kwargs: Any) -> Any:
+        del ept_urls
+        cell_dir = cast("Path", kwargs["work_dir"])
+        cell_dir.mkdir(parents=True, exist_ok=True)
+        (cell_dir / "partial.tif").write_text("partial", encoding="utf-8")
+        await anyio.lowlevel.checkpoint()
+        msg = "simulated EPT failure"
+        raise RuntimeError(msg)
+
+    def fake_proposer_factory(*, with_aerial: bool) -> _NoopProposer:
+        del with_aerial
+        return _NoopProposer()
+
+    payload = await run_arizona_scan(
+        config,
+        fetch_tile_fn=failing_fetch,
+        proposer_factory=fake_proposer_factory,
+        ept_index=index,
+    )
+    state = load_scan_state(config.out_dir / "scan_state.jsonl")
+    assert len(state) == 1
+    entry = next(iter(state.values()))
+    assert entry["status"] == "error"
+    assert "simulated EPT failure" in str(entry["error"])
+    raw_cache = config.out_dir / "_raw_cache"
+    assert not raw_cache.exists() or not list(raw_cache.iterdir())
+    summary = cast("dict[str, Any]", payload["summary"])
+    assert summary["status_counts"]["error"] == 1
 
 
 async def test_full_coarse_to_fine_pipeline_outputs(tmp_path: Path) -> None:
