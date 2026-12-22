@@ -31,6 +31,7 @@ from earthmark.pipeline.scan import (
     plan_scan_grid,
     run_arizona_scan,
 )
+from earthmark.terrain import derive_fixed_metric_stack
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -195,6 +196,35 @@ class _NoopProposer:
         _ = self
         msg = "proposer must not run when every tile is no_data"
         raise AssertionError(msg)
+
+
+class _FixedBoxProposer:
+    def __init__(self, boxes: list[ProposerBox]) -> None:
+        self._boxes = boxes
+
+    def predict_boxes(
+        self,
+        terrain: np.ndarray,
+        aerial: np.ndarray | None,
+        *,
+        resolution_m: float,
+        threshold: float,
+        tta: bool,
+        terrain_floor_weight: float,
+    ) -> list[ProposerBox]:
+        del terrain, aerial, resolution_m, threshold, tta, terrain_floor_weight
+        return list(self._boxes)
+
+
+def _centered_box() -> ProposerBox:
+    return ProposerBox(
+        bbox_yx=(16.0, 16.0, 48.0, 48.0),
+        center_yx=(31.5, 31.5),
+        radius_m=5.0,
+        score=0.9,
+        class_name="enclosure",
+        area_m2=math.pi * 25.0,
+    )
 
 
 def _critic_verdict(prob: float = 0.9) -> CriticVerdict:
@@ -530,6 +560,74 @@ async def test_full_coarse_to_fine_pipeline_outputs(tmp_path: Path) -> None:
     assert "0.810" in report
     assert "closed circular rim in LRM panel" in report
     assert "field survey finds no wall" in report
+
+
+@pytest.mark.parametrize(
+    ("half_void", "expected_vector_calls", "expected_candidates"),
+    [(True, 0, 0), (False, 1, 1)],
+)
+async def test_fine_stage_support_void_skips_overpass(
+    tmp_path: Path,
+    half_void: bool,
+    expected_vector_calls: int,
+    expected_candidates: int,
+) -> None:
+    config = _config(tmp_path, critic_backend="none")
+    out_dir = config.out_dir
+    cell = scan_module.ScanCell(
+        cell_id="cell_support_void",
+        row=0,
+        col=0,
+        bounds_32612=(0.0, 0.0, TILE_PX * RESOLUTION_M, TILE_PX * RESOLUTION_M),
+        bounds_wgs84=(-111.0, 32.0, -110.99, 32.01),
+        ept_urls=("https://example.test/ept",),
+    )
+    dem = _ring_dem()
+    support = np.full((TILE_PX, TILE_PX), 5.0, dtype=np.float64)
+    if half_void:
+        support[:, : TILE_PX // 2] = 0.0
+    terrain = derive_fixed_metric_stack(dem, RESOLUTION_M, support_pts_m2=support)
+    hit_dir = out_dir / "hits" / cell.cell_id
+    hit_dir.mkdir(parents=True, exist_ok=True)
+    np.save(hit_dir / "dem.npy", dem.astype(np.float32))
+    np.save(hit_dir / "support.npy", support.astype(np.float32))
+    np.save(hit_dir / "terrain.npy", terrain)
+    vector_calls = 0
+
+    async def fake_naip(bounds: tuple[float, float, float, float], **kwargs: Any) -> np.ndarray:
+        await anyio.lowlevel.checkpoint()
+        del bounds
+        width = int(cast("int", kwargs["width"]))
+        height = int(cast("int", kwargs["height"]))
+        return np.full((4, height, width), 0.5, dtype=np.float32)
+
+    async def fake_vectors(
+        bbox: tuple[float, float, float, float],
+        vectors_dir: Path,
+        *,
+        site_id: str,
+    ) -> bool:
+        nonlocal vector_calls
+        await anyio.lowlevel.checkpoint()
+        del bbox, site_id
+        vector_calls += 1
+        for name in ingest_module.VETO_LAYER_NAMES:
+            write_json(
+                vectors_dir / f"{name}.geojson",
+                {"type": "FeatureCollection", "features": []},
+            )
+        return True
+
+    candidates = await scan_module._scan_fine_cell(
+        config=config,
+        cell=cell,
+        out_dir=out_dir,
+        proposer=_FixedBoxProposer([_centered_box()]),
+        fetch_naip_fn=fake_naip,
+        fetch_vectors_fn=fake_vectors,
+    )
+    assert vector_calls == expected_vector_calls
+    assert len(candidates) == expected_candidates
 
 
 async def test_restricted_known_site_matches_redacted_from_all_outputs(tmp_path: Path) -> None:

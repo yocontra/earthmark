@@ -1189,6 +1189,32 @@ def _scan_candidate_from_box(
     )
 
 
+def _pre_vector_veto_indices(
+    tile: _EvalTile,
+    boxes: Sequence[ProposerBox],
+    *,
+    cell_id: str,
+    fine_threshold: float,
+) -> list[int]:
+    surviving: list[int] = []
+    for box_index, box in enumerate(boxes):
+        if float(box.score) < fine_threshold:
+            continue
+        try:
+            decision, _section = _evaluate_box(tile, box, vectors=None)
+        except (ValueError, RuntimeError) as exc:
+            logger.warning(
+                "Veto evaluation failed for scan cell %s box %d: %s",
+                cell_id,
+                box_index,
+                exc,
+            )
+            continue
+        if decision.passed:
+            surviving.append(box_index)
+    return surviving
+
+
 async def _scan_fine_cell(
     *,
     config: ScanConfig,
@@ -1205,12 +1231,6 @@ async def _scan_fine_cell(
         cell=cell,
         dem_shape=shape_yx,
         fetch_naip_fn=fetch_naip_fn,
-    )
-    vectors_dir, vectors = await _fetch_scan_vectors(
-        config=config,
-        cell=cell,
-        out_dir=out_dir,
-        fetch_vectors_fn=fetch_vectors_fn,
     )
     boxes = proposer.predict_boxes(
         terrain,
@@ -1239,17 +1259,33 @@ async def _scan_fine_cell(
         terrain=terrain,
         support=support,
         aerial=aerial,
-        vectors_dir=vectors_dir if vectors is not None else None,
+        vectors_dir=None,
         sensitivity="public",
         references=(),
     )
+    surviving_indices = _pre_vector_veto_indices(
+        tile,
+        boxes,
+        cell_id=cell.cell_id,
+        fine_threshold=config.fine_threshold,
+    )
+    if not surviving_indices:
+        return []
+    vectors_dir, vectors = await _fetch_scan_vectors(
+        config=config,
+        cell=cell,
+        out_dir=out_dir,
+        fetch_vectors_fn=fetch_vectors_fn,
+    )
+    if vectors is None:
+        return []
+    tile = replace(tile, vectors_dir=vectors_dir)
     input_hashes = _hash_scan_inputs(dem, terrain, support, aerial)
     lrm_max_residual_m = _lrm_max_residual_m(terrain)
     mean_elevation_m, curvature_std = _terrain_summary_stats(dem, config.resolution_m)
     candidates: list[_ScanCandidate] = []
-    for box_index, box in enumerate(boxes):
-        if float(box.score) < config.fine_threshold:
-            continue
+    for box_index in surviving_indices:
+        box = boxes[box_index]
         try:
             decision, section = _evaluate_box(tile, box, vectors=vectors)
         except (ValueError, RuntimeError) as exc:

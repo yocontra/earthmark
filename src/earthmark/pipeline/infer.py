@@ -2432,7 +2432,7 @@ def _evaluate_box(
         tile.resolution_m,
     )
     easting, northing = _pixel_to_metric((center_y, center_x), tile)
-    geometry = Point(easting, northing)
+    geometry = Point(easting, northing) if vectors is not None else None
     decision = VetoStack(resolution_m=tile.resolution_m).evaluate(
         window_dem,
         support_pts_m2=support_mean,
@@ -2441,6 +2441,7 @@ def _evaluate_box(
         vectors=vectors,
         geometry=geometry,
         require_closure=box.class_name in ENCLOSURE_CLASS_NAMES,
+        window_support=support_window,
     )
     return decision, section
 
