@@ -6,6 +6,7 @@ import asyncio
 import logging
 import math
 import shutil
+import time
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -101,9 +102,14 @@ EPT_RESOURCES_TIMEOUT_S: Final = 30.0
 EPT_PDAL_TIMEOUT_S: Final = 60.0
 EPT_MIN_VALID_FRACTION: Final = 0.5
 OVERPASS_TIMEOUT_S: Final = 30.0
+OVERPASS_MIRROR_FAIL_THRESHOLD: Final = 2
+OVERPASS_MIRROR_COOLDOWN_S: Final = 300.0
 NAIP_TIMEOUT_S: Final = 30.0
 VETO_LAYER_NAMES: Final = ("roads", "buildings", "water", "powerlines", "mines")
 PDAL_BOUNDS_PAD_M: Final = 8.0
+
+_OVERPASS_MIRROR_FAILURES: dict[str, int] = {}
+_OVERPASS_MIRROR_COOLDOWNS: dict[str, float] = {}
 
 _ENCLOSURE_CLASS: Final = CLASS_NAMES.index("enclosure")
 _COMPOUND_CLASS: Final = CLASS_NAMES.index("compound")
@@ -1419,6 +1425,19 @@ def _write_veto_geojson(
         )
 
 
+def reset_overpass_circuit_breaker() -> None:
+    """Clear per-mirror Overpass failure streaks and cooldown deadlines."""
+    _OVERPASS_MIRROR_FAILURES.clear()
+    _OVERPASS_MIRROR_COOLDOWNS.clear()
+
+
+def _record_overpass_mirror_failure(url: str) -> None:
+    streak = _OVERPASS_MIRROR_FAILURES.get(url, 0) + 1
+    _OVERPASS_MIRROR_FAILURES[url] = streak
+    if streak >= OVERPASS_MIRROR_FAIL_THRESHOLD:
+        _OVERPASS_MIRROR_COOLDOWNS[url] = time.monotonic() + OVERPASS_MIRROR_COOLDOWN_S
+
+
 async def _try_overpass_mirrors(
     client: httpx.AsyncClient,
     *,
@@ -1429,6 +1448,10 @@ async def _try_overpass_mirrors(
 ) -> bool:
     headers = {"User-Agent": USER_AGENT}
     for url in OVERPASS_URLS:
+        deadline = _OVERPASS_MIRROR_COOLDOWNS.get(url)
+        if deadline is not None and time.monotonic() < deadline:
+            logger.debug("Skipping Overpass mirror %s for %s during cooldown", url, site_id)
+            continue
         try:
             response = await client.post(
                 url,
@@ -1437,9 +1460,11 @@ async def _try_overpass_mirrors(
                 timeout=timeout_s,
             )
         except (httpx.HTTPError, OSError, TimeoutError) as exc:
+            _record_overpass_mirror_failure(url)
             logger.warning("Overpass mirror %s failed for %s: %s", url, site_id, exc)
             continue
         if response.status_code != 200:
+            _record_overpass_mirror_failure(url)
             logger.warning(
                 "Overpass mirror %s returned HTTP %s for %s; trying next mirror",
                 url,
@@ -1450,6 +1475,7 @@ async def _try_overpass_mirrors(
         try:
             payload = cast("object", response.json())
         except (ValueError, httpx.HTTPError) as exc:
+            _record_overpass_mirror_failure(url)
             logger.warning(
                 "Overpass mirror %s returned non-JSON body for %s: %s; trying next mirror",
                 url,
@@ -1458,20 +1484,26 @@ async def _try_overpass_mirrors(
             )
             continue
         if not isinstance(payload, dict):
+            _record_overpass_mirror_failure(url)
             logger.warning("Overpass mirror %s returned unexpected payload for %s", url, site_id)
             continue
         elements = cast("dict[str, object]", payload).get("elements")
         if not isinstance(elements, list):
+            _record_overpass_mirror_failure(url)
             logger.warning(
                 "Overpass mirror %s returned JSON without elements for %s; trying next mirror",
                 url,
                 site_id,
             )
             continue
+        _OVERPASS_MIRROR_FAILURES[url] = 0
+        _OVERPASS_MIRROR_COOLDOWNS.pop(url, None)
         _parse_overpass_elements(cast("list[object]", elements), features_by_layer)
         logger.info("Overpass mirror %s succeeded for %s", url, site_id)
         return True
-    logger.warning("All Overpass mirrors failed for %s; writing empty layers", site_id)
+    logger.warning(
+        "All Overpass mirrors failed or were skipped for %s; writing empty layers", site_id
+    )
     return False
 
 

@@ -32,6 +32,7 @@ from earthmark.pipeline.scan import (
     plan_scan_grid,
     run_arizona_scan,
 )
+from earthmark.sources.vectors import VetoLayers
 from earthmark.terrain import derive_fixed_metric_stack, measure_candidate_sections
 from earthmark.vetoes import VetoDecision
 
@@ -796,6 +797,228 @@ async def test_fine_stage_support_void_skips_overpass(
     )
     assert vector_calls == expected_vector_calls
     assert len(candidates) == expected_candidates
+
+
+async def test_fetch_scan_vectors_reuses_existing_layers_without_fetch(tmp_path: Path) -> None:
+    config = _config(tmp_path, critic_backend="none")
+    cell = scan_module.ScanCell(
+        cell_id="cell_cached_vectors",
+        row=0,
+        col=0,
+        bounds_32612=(0.0, 0.0, TILE_PX * RESOLUTION_M, TILE_PX * RESOLUTION_M),
+        bounds_wgs84=(-111.0, 32.0, -110.99, 32.01),
+        ept_urls=("https://example.test/ept",),
+    )
+    vectors_dir = config.out_dir / "vectors" / cell.cell_id
+    vectors_dir.mkdir(parents=True, exist_ok=True)
+    for name in ingest_module.VETO_LAYER_NAMES:
+        write_json(vectors_dir / f"{name}.geojson", {"type": "FeatureCollection", "features": []})
+    fetch_calls = 0
+
+    async def fail_fetch(
+        bbox: tuple[float, float, float, float],
+        target_dir: Path,
+        *,
+        site_id: str,
+    ) -> bool:
+        nonlocal fetch_calls
+        await anyio.lowlevel.checkpoint()
+        del bbox, target_dir, site_id
+        fetch_calls += 1
+        msg = "existing local vectors must be reused"
+        raise AssertionError(msg)
+
+    result_dir, layers = await scan_module._fetch_scan_vectors(
+        config=config,
+        cell=cell,
+        out_dir=config.out_dir,
+        fetch_vectors_fn=fail_fetch,
+    )
+    assert fetch_calls == 0
+    assert result_dir == vectors_dir
+    assert layers is not None
+
+
+async def test_fetch_scan_vectors_fetches_when_a_layer_file_is_missing(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path, critic_backend="none")
+    cell = scan_module.ScanCell(
+        cell_id="cell_partial_vectors",
+        row=0,
+        col=0,
+        bounds_32612=(0.0, 0.0, TILE_PX * RESOLUTION_M, TILE_PX * RESOLUTION_M),
+        bounds_wgs84=(-111.0, 32.0, -110.99, 32.01),
+        ept_urls=("https://example.test/ept",),
+    )
+    vectors_dir = config.out_dir / "vectors" / cell.cell_id
+    vectors_dir.mkdir(parents=True, exist_ok=True)
+    for name in ingest_module.VETO_LAYER_NAMES[:-1]:
+        write_json(vectors_dir / f"{name}.geojson", {"type": "FeatureCollection", "features": []})
+    fetch_calls = 0
+
+    async def fake_fetch(
+        bbox: tuple[float, float, float, float],
+        target_dir: Path,
+        *,
+        site_id: str,
+    ) -> bool:
+        nonlocal fetch_calls
+        await anyio.lowlevel.checkpoint()
+        del bbox, site_id
+        fetch_calls += 1
+        for name in ingest_module.VETO_LAYER_NAMES:
+            write_json(
+                target_dir / f"{name}.geojson",
+                {"type": "FeatureCollection", "features": []},
+            )
+        return True
+
+    _result_dir, layers = await scan_module._fetch_scan_vectors(
+        config=config,
+        cell=cell,
+        out_dir=config.out_dir,
+        fetch_vectors_fn=fake_fetch,
+    )
+    assert fetch_calls == 1
+    assert layers is not None
+
+
+async def test_scan_fine_cell_reuses_provided_corridor_vectors(tmp_path: Path) -> None:
+    config = _config(tmp_path, critic_backend="none")
+    out_dir = config.out_dir
+    cell = scan_module.ScanCell(
+        cell_id="cell_corridor_reuse",
+        row=0,
+        col=0,
+        bounds_32612=(0.0, 0.0, TILE_PX * RESOLUTION_M, TILE_PX * RESOLUTION_M),
+        bounds_wgs84=(-111.0, 32.0, -110.99, 32.01),
+        ept_urls=("https://example.test/ept",),
+    )
+    dem = _ring_dem()
+    support = np.full((TILE_PX, TILE_PX), 5.0, dtype=np.float64)
+    terrain = derive_fixed_metric_stack(dem, RESOLUTION_M, support_pts_m2=support)
+    hit_dir = out_dir / "hits" / cell.cell_id
+    hit_dir.mkdir(parents=True, exist_ok=True)
+    np.save(hit_dir / "dem.npy", dem.astype(np.float32))
+    np.save(hit_dir / "support.npy", support.astype(np.float32))
+    np.save(hit_dir / "terrain.npy", terrain)
+    corridor_dir = out_dir / "_corridor_vectors"
+    corridor_dir.mkdir(parents=True, exist_ok=True)
+    fetch_calls = 0
+
+    async def fake_naip(bounds: tuple[float, float, float, float], **kwargs: Any) -> np.ndarray:
+        await anyio.lowlevel.checkpoint()
+        del bounds
+        width = int(cast("int", kwargs["width"]))
+        height = int(cast("int", kwargs["height"]))
+        return np.full((4, height, width), 0.5, dtype=np.float32)
+
+    async def fail_fetch(
+        bbox: tuple[float, float, float, float],
+        vectors_dir: Path,
+        *,
+        site_id: str,
+    ) -> bool:
+        nonlocal fetch_calls
+        await anyio.lowlevel.checkpoint()
+        del bbox, vectors_dir, site_id
+        fetch_calls += 1
+        msg = "corridor vectors must be reused for every fine cell"
+        raise AssertionError(msg)
+
+    candidates = await scan_module._scan_fine_cell(
+        config=config,
+        cell=cell,
+        out_dir=out_dir,
+        proposer=_FixedBoxProposer([_centered_box()]),
+        fetch_naip_fn=fake_naip,
+        fetch_vectors_fn=fail_fetch,
+        corridor_vectors=(corridor_dir, VetoLayers()),
+    )
+    assert fetch_calls == 0
+    assert len(candidates) == 1
+
+
+async def test_run_fine_stage_prefetches_corridor_vectors_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config(tmp_path, critic_backend="none")
+    out_dir = config.out_dir
+    cells = [
+        scan_module.ScanCell(
+            cell_id=f"cell_corridor_{index}",
+            row=0,
+            col=index,
+            bounds_32612=(0.0, 0.0, TILE_PX * RESOLUTION_M, TILE_PX * RESOLUTION_M),
+            bounds_wgs84=(-111.0, 32.0, -110.99, 32.01),
+            ept_urls=("https://example.test/ept",),
+        )
+        for index in range(2)
+    ]
+    dem = _ring_dem()
+    support = np.full((TILE_PX, TILE_PX), 5.0, dtype=np.float64)
+    terrain = derive_fixed_metric_stack(dem, RESOLUTION_M, support_pts_m2=support)
+    for cell in cells:
+        hit_dir = out_dir / "hits" / cell.cell_id
+        hit_dir.mkdir(parents=True, exist_ok=True)
+        np.save(hit_dir / "dem.npy", dem.astype(np.float32))
+        np.save(hit_dir / "support.npy", support.astype(np.float32))
+        np.save(hit_dir / "terrain.npy", terrain)
+    prefetch_calls: list[tuple[tuple[float, float, float, float], Path, str, float]] = []
+
+    async def fake_overpass(
+        bbox: tuple[float, float, float, float],
+        vectors_dir: Path,
+        *,
+        site_id: str,
+        timeout_s: float = 30.0,
+    ) -> bool:
+        await anyio.lowlevel.checkpoint()
+        prefetch_calls.append((bbox, vectors_dir, site_id, timeout_s))
+        for name in ingest_module.VETO_LAYER_NAMES:
+            write_json(
+                vectors_dir / f"{name}.geojson",
+                {"type": "FeatureCollection", "features": []},
+            )
+        return True
+
+    async def fake_naip(bounds: tuple[float, float, float, float], **kwargs: Any) -> np.ndarray:
+        await anyio.lowlevel.checkpoint()
+        del bounds
+        width = int(cast("int", kwargs["width"]))
+        height = int(cast("int", kwargs["height"]))
+        return np.full((4, height, width), 0.5, dtype=np.float32)
+
+    def proposer_factory(*, with_aerial: bool) -> _FixedBoxProposer:
+        del with_aerial
+        return _FixedBoxProposer([_centered_box()])
+
+    monkeypatch.setattr(scan_module, "fetch_overpass_vectors", fake_overpass)
+    hit_entries = [{"cell_id": cell.cell_id, "status": "coarse_hit"} for cell in cells]
+    cells_by_id = {cell.cell_id: cell for cell in cells}
+
+    for _ in range(2):
+        candidates = await scan_module._run_fine_stage(
+            config=config,
+            hit_entries=hit_entries,
+            cells_by_id=cells_by_id,
+            out_dir=out_dir,
+            proposer_factory=proposer_factory,
+            fetch_naip_fn=fake_naip,
+            fetch_vectors_fn=scan_module.fetch_overpass_vectors,
+        )
+        assert len(candidates) == 2
+
+    assert len(prefetch_calls) == 1
+    bbox, vectors_dir, site_id, timeout_s = prefetch_calls[0]
+    assert bbox == TEST_BBOX
+    assert vectors_dir == out_dir / "_corridor_vectors"
+    assert site_id == f"{out_dir.name}_corridor"
+    assert timeout_s == 25.0
+    marker = read_json(out_dir / "_corridor_vectors" / "_complete.json")
+    assert marker == {"hit": True}
 
 
 async def test_restricted_known_site_matches_redacted_from_all_outputs(tmp_path: Path) -> None:

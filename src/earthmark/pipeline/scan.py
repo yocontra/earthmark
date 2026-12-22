@@ -43,6 +43,7 @@ from earthmark.pipeline.infer import (
     safe_name,
 )
 from earthmark.pipeline.ingest import (
+    VETO_LAYER_NAMES,
     _fetch_ept_dfm,
     fetch_overpass_vectors,
     load_ept_index,
@@ -75,6 +76,10 @@ SCAN_SCHEMA = "earthmark.arizona_scan.v1"
 SCAN_STATE_FILENAME = "scan_state.jsonl"
 SCAN_STATUS_VALUES = frozenset({"empty", "no_data", "coarse_hit", "error"})
 SCAN_NAIP_TIMEOUT_S = 20.0
+CORRIDOR_PREFETCH_MAX_SPAN_DEG = 0.5
+CORRIDOR_VECTORS_DIRNAME = "_corridor_vectors"
+CORRIDOR_VECTORS_MARKER = "_complete.json"
+CORRIDOR_OVERPASS_TIMEOUT_S = 25.0
 EARTH_RADIUS_M = 6_371_008.8
 SCAN_ERRORS = (
     RuntimeError,
@@ -1238,6 +1243,10 @@ async def _fetch_scan_naip(
     return np.ascontiguousarray(array, dtype=np.float32)
 
 
+def _veto_layer_files_present(vectors_dir: Path) -> bool:
+    return all((vectors_dir / f"{name}.geojson").is_file() for name in VETO_LAYER_NAMES)
+
+
 async def _fetch_scan_vectors(
     *,
     config: ScanConfig,
@@ -1246,18 +1255,62 @@ async def _fetch_scan_vectors(
     fetch_vectors_fn: FetchVectorsFn,
 ) -> tuple[Path, VetoLayers | None]:
     vectors_dir = out_dir / "vectors" / cell.cell_id
-    await anyio.to_thread.run_sync(_ensure_dir, vectors_dir)
-    try:
-        await fetch_vectors_fn(cell.bounds_wgs84, vectors_dir, site_id=cell.cell_id)
-    except (httpx.HTTPError, OSError, RuntimeError, ValueError, TimeoutError) as exc:
-        logger.warning("Overpass fetch failed for scan cell %s: %s", cell.cell_id, exc)
-        return vectors_dir, None
+    if not _veto_layer_files_present(vectors_dir):
+        await anyio.to_thread.run_sync(_ensure_dir, vectors_dir)
+        try:
+            await fetch_vectors_fn(cell.bounds_wgs84, vectors_dir, site_id=cell.cell_id)
+        except (httpx.HTTPError, OSError, RuntimeError, ValueError, TimeoutError) as exc:
+            logger.warning("Overpass fetch failed for scan cell %s: %s", cell.cell_id, exc)
+            return vectors_dir, None
     try:
         layers = load_veto_layers_from_dir(vectors_dir, target_crs=config.metric_crs)
     except (OSError, RuntimeError, ValueError, KeyError) as exc:
         logger.warning("Vector layer load failed for scan cell %s: %s", cell.cell_id, exc)
         return vectors_dir, None
     return vectors_dir, layers
+
+
+async def _load_corridor_vectors(
+    *,
+    bbox_wgs84: tuple[float, float, float, float],
+    out_dir: Path,
+    target_crs: str,
+) -> tuple[Path, VetoLayers] | None:
+    corridor_dir = out_dir / CORRIDOR_VECTORS_DIRNAME
+    marker_path = corridor_dir / CORRIDOR_VECTORS_MARKER
+    if marker_path.is_file() and _veto_layer_files_present(corridor_dir):
+        try:
+            marker = read_json(marker_path)
+        except OSError, ValueError:
+            marker = None
+        if isinstance(marker, Mapping) and marker.get("hit") is True:
+            try:
+                layers = load_veto_layers_from_dir(corridor_dir, target_crs=target_crs)
+            except (OSError, RuntimeError, ValueError, KeyError) as exc:
+                logger.warning("Corridor vector load failed: %s", exc)
+            else:
+                return corridor_dir, layers
+    await anyio.to_thread.run_sync(_ensure_dir, corridor_dir)
+    try:
+        hit = await fetch_overpass_vectors(
+            bbox_wgs84,
+            corridor_dir,
+            site_id=f"{out_dir.name}_corridor",
+            timeout_s=CORRIDOR_OVERPASS_TIMEOUT_S,
+        )
+    except (httpx.HTTPError, OSError, RuntimeError, ValueError, TimeoutError) as exc:
+        logger.warning("Corridor Overpass fetch failed: %s", exc)
+        return None
+    if not hit:
+        logger.warning("Corridor Overpass fetch missed; falling back to per-cell vectors")
+        return None
+    write_json(marker_path, {"hit": True})
+    try:
+        layers = load_veto_layers_from_dir(corridor_dir, target_crs=target_crs)
+    except (OSError, RuntimeError, ValueError, KeyError) as exc:
+        logger.warning("Corridor vector load failed: %s", exc)
+        return None
+    return corridor_dir, layers
 
 
 def _clip_bbox_yx(
@@ -1420,6 +1473,7 @@ async def _scan_fine_cell(
     proposer: ProposerLike,
     fetch_naip_fn: FetchNaipFn,
     fetch_vectors_fn: FetchVectorsFn,
+    corridor_vectors: tuple[Path, VetoLayers] | None = None,
 ) -> list[_ScanCandidate]:
     dem_path, dem, support, terrain = _verify_hit_arrays(out_dir, cell)
     shape_yx = (int(dem.shape[0]), int(dem.shape[1]))
@@ -1468,12 +1522,15 @@ async def _scan_fine_cell(
     )
     if not surviving_indices:
         return []
-    vectors_dir, vectors = await _fetch_scan_vectors(
-        config=config,
-        cell=cell,
-        out_dir=out_dir,
-        fetch_vectors_fn=fetch_vectors_fn,
-    )
+    if corridor_vectors is not None:
+        vectors_dir, vectors = corridor_vectors
+    else:
+        vectors_dir, vectors = await _fetch_scan_vectors(
+            config=config,
+            cell=cell,
+            out_dir=out_dir,
+            fetch_vectors_fn=fetch_vectors_fn,
+        )
     if vectors is None:
         return []
     tile = replace(tile, vectors_dir=vectors_dir)
@@ -1789,6 +1846,19 @@ async def _run_fine_stage(
 ) -> list[_ScanCandidate]:
     if not hit_entries:
         return []
+    corridor_vectors: tuple[Path, VetoLayers] | None = None
+    bbox_wgs84 = config.bbox_wgs84
+    if (
+        bbox_wgs84 is not None
+        and (bbox_wgs84[2] - bbox_wgs84[0]) <= CORRIDOR_PREFETCH_MAX_SPAN_DEG
+        and (bbox_wgs84[3] - bbox_wgs84[1]) <= CORRIDOR_PREFETCH_MAX_SPAN_DEG
+        and fetch_vectors_fn is fetch_overpass_vectors
+    ):
+        corridor_vectors = await _load_corridor_vectors(
+            bbox_wgs84=bbox_wgs84,
+            out_dir=out_dir,
+            target_crs=config.metric_crs,
+        )
     proposer = proposer_factory(with_aerial=True)
     candidates: list[_ScanCandidate] = []
     try:
@@ -1809,6 +1879,7 @@ async def _run_fine_stage(
                         proposer=proposer,
                         fetch_naip_fn=fetch_naip_fn,
                         fetch_vectors_fn=fetch_vectors_fn,
+                        corridor_vectors=corridor_vectors,
                     )
                 )
             except SCAN_ERRORS as exc:
