@@ -375,6 +375,65 @@ def test_decode_enclosures_splits_giant_plateau_into_crisp_peaks() -> None:
             decode_enclosures(probability, resolution_m=1.0, refine_blob_area_m2=bad_area)
 
 
+def test_decode_enclosures_tightens_diffuse_mound_around_sharp_peak() -> None:
+    """A 2,000 m² diffuse mound tightens onto its sharp central peak."""
+    probability = np.zeros((64, 64), dtype=np.float32)
+    probability[8:58, 12:52] = 0.52
+    probability[23:43, 22:42] = 0.99
+    boxes = decode_enclosures(probability, resolution_m=1.0, min_area_m2=30.0)
+    assert len(boxes) == 1
+    box = boxes[0]
+    core = (23.0, 22.0, 43.0, 42.0)
+    assert box.bbox_yx == core
+    assert box.area_m2 == pytest.approx(400.0)
+    assert box.area_m2 < 1_200.0
+    inter_h = max(0.0, min(box.bbox_yx[2], core[2]) - max(box.bbox_yx[0], core[0]))
+    inter_w = max(0.0, min(box.bbox_yx[3], core[3]) - max(box.bbox_yx[1], core[1]))
+    inter = inter_h * inter_w
+    box_area = (box.bbox_yx[2] - box.bbox_yx[0]) * (box.bbox_yx[3] - box.bbox_yx[1])
+    core_area = (core[2] - core[0]) * (core[3] - core[1])
+    iou = inter / (box_area + core_area - inter)
+    assert iou >= 0.9
+
+
+def test_decode_enclosures_splits_two_peak_plateau_into_tight_boxes() -> None:
+    """A 3,500 m² two-peak plateau splits into two tight peak boxes."""
+    probability = np.zeros((80, 64), dtype=np.float32)
+    probability[4:74, 4:54] = 0.52
+    probability[8:28, 8:28] = 0.99
+    probability[50:70, 30:50] = 0.99
+    boxes = decode_enclosures(probability, resolution_m=1.0, min_area_m2=30.0)
+    assert len(boxes) == 2
+    assert sorted(box.bbox_yx for box in boxes) == [
+        (8.0, 8.0, 28.0, 28.0),
+        (50.0, 30.0, 70.0, 50.0),
+    ]
+    for box in boxes:
+        assert box.area_m2 == pytest.approx(400.0)
+        assert box.area_m2 < 1_200.0
+
+
+def test_decode_enclosures_second_pass_refines_dense_subcomponent() -> None:
+    """A >2,500 m² sub-component gets a second refinement pass at 72% of peak."""
+    probability = np.zeros((64, 64), dtype=np.float32)
+    probability[2:62, 2:62] = 0.65
+    probability[22:42, 22:42] = 0.99
+    boxes = decode_enclosures(probability, resolution_m=1.0, min_area_m2=30.0)
+    assert len(boxes) == 1
+    assert boxes[0].bbox_yx == (22.0, 22.0, 42.0, 42.0)
+    assert boxes[0].area_m2 == pytest.approx(400.0)
+
+
+def test_decode_enclosures_second_pass_falls_back_to_first_pass_subcomponent() -> None:
+    """When pass 2 emits no valid boxes, the first-pass sub-component is kept."""
+    probability = np.zeros((64, 64), dtype=np.float32)
+    probability[2:57, 2:57] = 0.65
+    probability[27:32, 27:32] = 0.99
+    boxes = decode_enclosures(probability, resolution_m=1.0, min_area_m2=30.0)
+    assert len(boxes) == 1
+    assert boxes[0].area_m2 == pytest.approx(3_025.0)
+
+
 def test_assert_site_disjoint_rejects_overlap() -> None:
     """Site leakage across train/val/test raises ValueError."""
     train = [
