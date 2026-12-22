@@ -588,6 +588,8 @@ def _evaluate_loss(
     batch_size: int,
     pos_weight: float = 3.5,
     neg_peak_weight: float = 0.45,
+    tversky_alpha: float = 0.45,
+    tversky_beta: float = 0.55,
 ) -> float:
     model.eval()
     total = 0.0
@@ -604,10 +606,33 @@ def _evaluate_loss(
                 class_mask,
                 pos_weight=pos_weight,
                 neg_peak_weight=neg_peak_weight,
+                tversky_alpha=tversky_alpha,
+                tversky_beta=tversky_beta,
             )
             total += float(loss.item()) * len(batch)
             seen += len(batch)
     return total / seen if seen else math.inf
+
+
+def _validate_loss_hyperparameters(
+    *,
+    pos_weight: float,
+    neg_peak_weight: float,
+    tversky_alpha: float,
+    tversky_beta: float,
+) -> None:
+    if not math.isfinite(pos_weight) or pos_weight <= 0.0:
+        msg = f"pos_weight must be positive and finite, got {pos_weight}"
+        raise ValueError(msg)
+    if not math.isfinite(neg_peak_weight) or neg_peak_weight < 0.0:
+        msg = f"neg_peak_weight must be non-negative and finite, got {neg_peak_weight}"
+        raise ValueError(msg)
+    if not math.isfinite(tversky_alpha) or tversky_alpha <= 0.0:
+        msg = f"tversky_alpha must be positive and finite, got {tversky_alpha}"
+        raise ValueError(msg)
+    if not math.isfinite(tversky_beta) or tversky_beta <= 0.0:
+        msg = f"tversky_beta must be positive and finite, got {tversky_beta}"
+        raise ValueError(msg)
 
 
 def _validate_train_args(
@@ -620,6 +645,8 @@ def _validate_train_args(
     max_steps: int | None,
     pos_weight: float,
     neg_peak_weight: float,
+    tversky_alpha: float,
+    tversky_beta: float,
 ) -> None:
     if not train_samples:
         msg = "train_samples must not be empty"
@@ -636,12 +663,12 @@ def _validate_train_args(
     if lr <= 0.0:
         msg = f"lr must be positive, got {lr}"
         raise ValueError(msg)
-    if not math.isfinite(pos_weight) or pos_weight <= 0.0:
-        msg = f"pos_weight must be positive and finite, got {pos_weight}"
-        raise ValueError(msg)
-    if not math.isfinite(neg_peak_weight) or neg_peak_weight < 0.0:
-        msg = f"neg_peak_weight must be non-negative and finite, got {neg_peak_weight}"
-        raise ValueError(msg)
+    _validate_loss_hyperparameters(
+        pos_weight=pos_weight,
+        neg_peak_weight=neg_peak_weight,
+        tversky_alpha=tversky_alpha,
+        tversky_beta=tversky_beta,
+    )
     if max_steps is not None and max_steps <= 0:
         msg = f"max_steps must be positive, got {max_steps}"
         raise ValueError(msg)
@@ -660,6 +687,8 @@ def _train_one_epoch(
     global_steps: int,
     pos_weight: float = 3.5,
     neg_peak_weight: float = 0.45,
+    tversky_alpha: float = 0.45,
+    tversky_beta: float = 0.55,
     augment: bool = True,
 ) -> tuple[float, int, bool]:
     model.train()
@@ -686,6 +715,8 @@ def _train_one_epoch(
             class_mask,
             pos_weight=pos_weight,
             neg_peak_weight=neg_peak_weight,
+            tversky_alpha=tversky_alpha,
+            tversky_beta=tversky_beta,
         )
         (loss / grad_accum_steps).backward()
         pending += 1
@@ -721,6 +752,8 @@ def train_proposer(
     max_steps: int | None = None,
     pos_weight: float = 3.5,
     neg_peak_weight: float = 0.45,
+    tversky_alpha: float = 0.45,
+    tversky_beta: float = 0.55,
     save_path: str | Path | None = None,
     augment: bool = True,
 ) -> dict[str, float]:
@@ -734,6 +767,8 @@ def train_proposer(
         max_steps=max_steps,
         pos_weight=pos_weight,
         neg_peak_weight=neg_peak_weight,
+        tversky_alpha=tversky_alpha,
+        tversky_beta=tversky_beta,
     )
     assert_site_disjoint(train_samples, val_samples)
     resolved_device = device if isinstance(device, torch.device) else resolve_device(device)
@@ -763,6 +798,8 @@ def train_proposer(
             global_steps=global_steps,
             pos_weight=pos_weight,
             neg_peak_weight=neg_peak_weight,
+            tversky_alpha=tversky_alpha,
+            tversky_beta=tversky_beta,
             augment=augment,
         )
         val_loss = (
@@ -773,6 +810,8 @@ def train_proposer(
                 batch_size=batch_size,
                 pos_weight=pos_weight,
                 neg_peak_weight=neg_peak_weight,
+                tversky_alpha=tversky_alpha,
+                tversky_beta=tversky_beta,
             )
             if val_samples
             else final_train_loss

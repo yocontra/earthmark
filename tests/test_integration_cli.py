@@ -615,6 +615,87 @@ def test_cli_train_synthetic(tmp_path: Path) -> None:
     assert int(cast("int", history["val_samples"])) >= 1
 
 
+def test_cli_train_validates_and_forwards_loss_hyperparameters(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Train CLI validates loss weights, forwards them, and records them in history."""
+    runner = CliRunner()
+    for flag, value in (
+        ("--pos-weight", "0"),
+        ("--pos-weight", "inf"),
+        ("--neg-peak-weight", "-0.1"),
+        ("--neg-peak-weight", "nan"),
+        ("--tversky-alpha", "0"),
+        ("--tversky-beta", "inf"),
+    ):
+        result = runner.invoke(
+            app,
+            [
+                "train",
+                "--synthetic",
+                "--size",
+                "64",
+                "--device",
+                "cpu",
+                flag,
+                value,
+                "--out",
+                str(tmp_path / "invalid"),
+            ],
+        )
+        assert result.exit_code != 0
+        assert flag in result.output
+    captured: dict[str, Any] = {}
+
+    def fake_train_proposer(*_args: object, **kwargs: object) -> dict[str, float]:
+        captured.update(kwargs)
+        return {
+            "train_loss": 0.5,
+            "val_loss": 0.4,
+            "best_val_loss": 0.4,
+            "steps": 2.0,
+            "epochs": 1.0,
+            "final_lr": 1e-3,
+        }
+
+    monkeypatch.setattr("earthmark.cli.train_proposer", fake_train_proposer)
+    out = tmp_path / "train_forward"
+    result = runner.invoke(
+        app,
+        [
+            "train",
+            "--synthetic",
+            "--size",
+            "64",
+            "--device",
+            "cpu",
+            "--hidden-dim",
+            "8",
+            "--pos-weight",
+            "2.25",
+            "--neg-peak-weight",
+            "0.3",
+            "--tversky-alpha",
+            "0.6",
+            "--tversky-beta",
+            "0.4",
+            "--out",
+            str(out),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert captured["pos_weight"] == pytest.approx(2.25)
+    assert captured["neg_peak_weight"] == pytest.approx(0.3)
+    assert captured["tversky_alpha"] == pytest.approx(0.6)
+    assert captured["tversky_beta"] == pytest.approx(0.4)
+    history = _json_object(out / "history.json")
+    assert float(history["pos_weight"]) == pytest.approx(2.25)
+    assert float(history["neg_peak_weight"]) == pytest.approx(0.3)
+    assert float(history["tversky_alpha"]) == pytest.approx(0.6)
+    assert float(history["tversky_beta"]) == pytest.approx(0.4)
+
+
 def test_cli_export_vlm_sft_manifest(tmp_path: Path) -> None:
     """Export CLI renders manifest candidates and exports existing plate records."""
     manifest_dir = tmp_path / "sft_manifest"
