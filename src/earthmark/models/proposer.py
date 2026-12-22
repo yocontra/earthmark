@@ -525,6 +525,103 @@ def _component_box(
     )
 
 
+def _second_pass_boxes(
+    probability: np.ndarray,
+    component: np.ndarray,
+    rows: np.ndarray,
+    columns: np.ndarray,
+    class_map: np.ndarray | None,
+    *,
+    threshold: float,
+    sub_max: float,
+    resolution_m: float,
+    min_area_m2: float,
+    max_area_m2: float,
+    structure: np.ndarray,
+) -> list[ProposerBox]:
+    pass_threshold = max(threshold, 0.72 * sub_max)
+    pass_binary = component & (probability >= pass_threshold)
+    pass_labels, pass_count = cast(
+        "tuple[np.ndarray, int]",
+        ndimage.label(pass_binary, structure=structure),
+    )
+    boxes: list[ProposerBox] = []
+    for pass_index in range(1, int(pass_count) + 1):
+        box = _component_box(
+            probability,
+            pass_labels == pass_index,
+            rows,
+            columns,
+            class_map,
+            resolution_m=resolution_m,
+            min_area_m2=min_area_m2,
+            max_area_m2=max_area_m2,
+        )
+        if box is not None:
+            boxes.append(box)
+    return boxes
+
+
+def _refined_component_boxes(
+    probability: np.ndarray,
+    component: np.ndarray,
+    rows: np.ndarray,
+    columns: np.ndarray,
+    class_map: np.ndarray | None,
+    *,
+    threshold: float,
+    resolution_m: float,
+    min_area_m2: float,
+    max_area_m2: float,
+    structure: np.ndarray,
+) -> list[ProposerBox]:
+    pixel_area_m2 = resolution_m * resolution_m
+    sub_threshold = max(threshold, 0.60 * float(probability[component].max()))
+    sub_binary = component & (probability >= sub_threshold)
+    sub_labels, sub_count = cast(
+        "tuple[np.ndarray, int]",
+        ndimage.label(sub_binary, structure=structure),
+    )
+    boxes: list[ProposerBox] = []
+    for sub_index in range(1, int(sub_count) + 1):
+        sub_component = sub_labels == sub_index
+        sub_pixel_count = int(sub_component.sum())
+        if sub_pixel_count == 0:
+            continue
+        sub_area_m2 = sub_pixel_count * pixel_area_m2
+        sub_max = float(probability[sub_component].max())
+        sub_boxes: list[ProposerBox] = []
+        if sub_area_m2 > 2_500.0 and sub_max > threshold * 1.4:
+            sub_boxes = _second_pass_boxes(
+                probability,
+                sub_component,
+                rows,
+                columns,
+                class_map,
+                threshold=threshold,
+                sub_max=sub_max,
+                resolution_m=resolution_m,
+                min_area_m2=min_area_m2,
+                max_area_m2=max_area_m2,
+                structure=structure,
+            )
+        if not sub_boxes:
+            sub_box = _component_box(
+                probability,
+                sub_component,
+                rows,
+                columns,
+                class_map,
+                resolution_m=resolution_m,
+                min_area_m2=min_area_m2,
+                max_area_m2=max_area_m2,
+            )
+            if sub_box is not None:
+                sub_boxes = [sub_box]
+        boxes.extend(sub_boxes)
+    return boxes
+
+
 def decode_enclosures(
     fg_prob: Tensor | np.ndarray,
     class_logits: Tensor | np.ndarray | None = None,
@@ -533,7 +630,7 @@ def decode_enclosures(
     threshold: float = 0.45,
     min_area_m2: float = 30.0,
     max_area_m2: float = 20_000.0,
-    refine_blob_area_m2: float = 4_000.0,
+    refine_blob_area_m2: float = 1_200.0,
 ) -> list[ProposerBox]:
     """Decode connected foreground components into scored ProposerBox candidates."""
     _validate_decode_args(
@@ -563,28 +660,21 @@ def decode_enclosures(
             continue
         area_m2 = pixel_count * pixel_area_m2
         if area_m2 > refine_blob_area_m2:
-            sub_threshold = max(threshold, 0.55 * float(probability[component].max()))
-            sub_binary = component & (probability >= sub_threshold)
-            sub_labels, sub_count = cast(
-                "tuple[np.ndarray, int]",
-                ndimage.label(sub_binary, structure=structure),
+            refined = _refined_component_boxes(
+                probability,
+                component,
+                rows,
+                columns,
+                class_map,
+                threshold=threshold,
+                resolution_m=resolution_m,
+                min_area_m2=min_area_m2,
+                max_area_m2=max_area_m2,
+                structure=structure,
             )
-            emitted = 0
-            for sub_index in range(1, int(sub_count) + 1):
-                sub_box = _component_box(
-                    probability,
-                    sub_labels == sub_index,
-                    rows,
-                    columns,
-                    class_map,
-                    resolution_m=resolution_m,
-                    min_area_m2=min_area_m2,
-                    max_area_m2=max_area_m2,
-                )
-                if sub_box is not None:
-                    boxes.append(sub_box)
-                    emitted += 1
-            if emitted == 0 and area_m2 <= max_area_m2:
+            if refined:
+                boxes.extend(refined)
+            elif area_m2 <= max_area_m2:
                 fallback = _component_box(
                     probability,
                     component,
