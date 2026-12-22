@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import gc
-import html
 import json
 import logging
 import math
 import os
+import shutil
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -46,6 +47,7 @@ from earthmark.pipeline.ingest import (
     fetch_overpass_vectors,
     load_ept_index,
 )
+from earthmark.pipeline.report import render_discovery_explorer_html
 from earthmark.sources.naip import fetch_naip_rgba
 from earthmark.sources.vectors import VetoLayers, load_veto_layers_from_dir
 from earthmark.terrain import derive_fixed_metric_stack
@@ -72,8 +74,7 @@ type KnownSiteLike = KnownSite | Mapping[str, object]
 SCAN_SCHEMA = "earthmark.arizona_scan.v1"
 SCAN_STATE_FILENAME = "scan_state.jsonl"
 SCAN_STATUS_VALUES = frozenset({"empty", "no_data", "coarse_hit", "error"})
-REPORT_TOP_PLATES = 24
-SCAN_NAIP_TIMEOUT_S = 30.0
+SCAN_NAIP_TIMEOUT_S = 20.0
 EARTH_RADIUS_M = 6_371_008.8
 SCAN_ERRORS = (
     RuntimeError,
@@ -113,6 +114,7 @@ class ScanConfig:
     resolution_m: float = 0.5
     coarse_threshold: float = 0.25
     fine_threshold: float = 0.25
+    coarse_concurrency: int = 4
     critic_backend: str = "mlx"
     critic_model: str | None = None
     critic_adapter: Path | None = None
@@ -238,6 +240,10 @@ class _TorchProposerAdapter:
 
 def _ensure_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
+
+
+def _remove_tree(path: Path) -> None:
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def _metric_transformers(metric_crs: str) -> tuple[Transformer, Transformer]:
@@ -889,15 +895,35 @@ async def _save_hit_arrays(
     write_json(hit_dir / "meta.json", dict(meta))
 
 
-async def _scan_coarse_cell_impl(
+@dataclass(frozen=True, slots=True)
+class _CoarsePrepared:
+    dem_raw: NDArray[np.float64]
+    support_clean: NDArray[np.float64]
+    terrain: NDArray[np.float32]
+
+
+def _derive_coarse_terrain(
+    dem_raw: NDArray[np.float64],
+    support_clean: NDArray[np.float64],
+    resolution_m: float,
+) -> NDArray[np.float32]:
+    return np.asarray(
+        derive_fixed_metric_stack(
+            dem_raw,
+            resolution_m,
+            support_pts_m2=support_clean,
+        ),
+        dtype=np.float32,
+    )
+
+
+async def _prepare_coarse_cell(
     *,
     config: ScanConfig,
     cell: ScanCell,
-    out_dir: Path,
     work_dir: Path,
-    proposer: ProposerLike,
     fetch_tile_fn: FetchTileFn,
-) -> dict[str, object]:
+) -> dict[str, object] | _CoarsePrepared:
     rasters = await fetch_tile_fn(
         cell.ept_urls,
         bounds=cell.bounds_32612,
@@ -931,30 +957,58 @@ async def _scan_coarse_cell_impl(
             median_support_pts_m2=median_support,
         )
     try:
-        terrain = derive_fixed_metric_stack(
+        terrain = await anyio.to_thread.run_sync(
+            _derive_coarse_terrain,
             dem_raw,
+            support_clean,
             config.resolution_m,
-            support_pts_m2=support_clean,
         )
     except ValueError:
         return _status_entry(cell, "no_data", reason="invalid_dem")
-    boxes = proposer.predict_boxes(
-        terrain,
-        None,
-        resolution_m=config.resolution_m,
-        threshold=config.coarse_threshold,
-        tta=False,
-        terrain_floor_weight=config.terrain_floor_weight,
+    return _CoarsePrepared(
+        dem_raw=dem_raw,
+        support_clean=support_clean,
+        terrain=terrain,
     )
+
+
+async def _finalize_coarse_cell(
+    *,
+    config: ScanConfig,
+    cell: ScanCell,
+    out_dir: Path,
+    prepared: _CoarsePrepared,
+    proposer: ProposerLike,
+    proposer_lock: asyncio.Lock | None = None,
+) -> dict[str, object]:
+    if proposer_lock is None:
+        boxes = proposer.predict_boxes(
+            prepared.terrain,
+            None,
+            resolution_m=config.resolution_m,
+            threshold=config.coarse_threshold,
+            tta=False,
+            terrain_floor_weight=config.terrain_floor_weight,
+        )
+    else:
+        async with proposer_lock:
+            boxes = proposer.predict_boxes(
+                prepared.terrain,
+                None,
+                resolution_m=config.resolution_m,
+                threshold=config.coarse_threshold,
+                tta=False,
+                terrain_floor_weight=config.terrain_floor_weight,
+            )
     n_boxes = len(boxes)
     max_prob = max((float(box.score) for box in boxes), default=0.0)
     if n_boxes >= 1 and max_prob >= config.coarse_threshold:
         hit_dir = out_dir / "hits" / cell.cell_id
         await _save_hit_arrays(
             hit_dir,
-            dem_raw,
-            support_clean,
-            terrain,
+            prepared.dem_raw,
+            prepared.support_clean,
+            prepared.terrain,
             {
                 "cell_id": cell.cell_id,
                 "row": cell.row,
@@ -966,7 +1020,7 @@ async def _scan_coarse_cell_impl(
                 "n_boxes": n_boxes,
             },
         )
-        del dem_raw, support_clean, terrain, boxes
+        del boxes
         return _status_entry(
             cell,
             "coarse_hit",
@@ -974,12 +1028,76 @@ async def _scan_coarse_cell_impl(
             n_boxes=n_boxes,
             hit_dir=f"hits/{cell.cell_id}",
         )
-    del dem_raw, support_clean, terrain, boxes
+    del boxes
     return _status_entry(
         cell,
         "empty",
         coarse_max_prob=max_prob,
         n_boxes=n_boxes,
+    )
+
+
+async def _scan_coarse_cell_impl(
+    *,
+    config: ScanConfig,
+    cell: ScanCell,
+    out_dir: Path,
+    work_dir: Path,
+    proposer: ProposerLike,
+    fetch_tile_fn: FetchTileFn,
+) -> dict[str, object]:
+    prepared = await _prepare_coarse_cell(
+        config=config,
+        cell=cell,
+        work_dir=work_dir,
+        fetch_tile_fn=fetch_tile_fn,
+    )
+    if isinstance(prepared, dict):
+        return prepared
+    return await _finalize_coarse_cell(
+        config=config,
+        cell=cell,
+        out_dir=out_dir,
+        prepared=prepared,
+        proposer=proposer,
+    )
+
+
+async def _scan_coarse_cell_attempt(
+    *,
+    config: ScanConfig,
+    cell: ScanCell,
+    out_dir: Path,
+    cell_dir: Path,
+    proposer: ProposerLike,
+    fetch_tile_fn: FetchTileFn,
+    proposer_lock: asyncio.Lock | None,
+    fetch_semaphore: asyncio.Semaphore | None,
+) -> dict[str, object]:
+    if fetch_semaphore is None:
+        prepared = await _prepare_coarse_cell(
+            config=config,
+            cell=cell,
+            work_dir=cell_dir,
+            fetch_tile_fn=fetch_tile_fn,
+        )
+    else:
+        async with fetch_semaphore:
+            prepared = await _prepare_coarse_cell(
+                config=config,
+                cell=cell,
+                work_dir=cell_dir,
+                fetch_tile_fn=fetch_tile_fn,
+            )
+    if isinstance(prepared, dict):
+        return prepared
+    return await _finalize_coarse_cell(
+        config=config,
+        cell=cell,
+        out_dir=out_dir,
+        prepared=prepared,
+        proposer=proposer,
+        proposer_lock=proposer_lock,
     )
 
 
@@ -991,19 +1109,27 @@ async def _scan_coarse_cell(
     work_dir: Path,
     proposer: ProposerLike,
     fetch_tile_fn: FetchTileFn,
+    proposer_lock: asyncio.Lock | None = None,
+    fetch_semaphore: asyncio.Semaphore | None = None,
 ) -> dict[str, object]:
+    cell_dir = work_dir / cell.cell_id
     try:
-        return await _scan_coarse_cell_impl(
-            config=config,
-            cell=cell,
-            out_dir=out_dir,
-            work_dir=work_dir,
-            proposer=proposer,
-            fetch_tile_fn=fetch_tile_fn,
-        )
-    except SCAN_ERRORS as exc:
-        logger.warning("Scan cell %s failed: %s", cell.cell_id, exc)
-        return _status_entry(cell, "error", error=str(exc))
+        try:
+            return await _scan_coarse_cell_attempt(
+                config=config,
+                cell=cell,
+                out_dir=out_dir,
+                cell_dir=cell_dir,
+                proposer=proposer,
+                fetch_tile_fn=fetch_tile_fn,
+                proposer_lock=proposer_lock,
+                fetch_semaphore=fetch_semaphore,
+            )
+        except SCAN_ERRORS as exc:
+            logger.warning("Scan cell %s failed: %s", cell.cell_id, exc)
+            return _status_entry(cell, "error", error=str(exc))
+    finally:
+        await anyio.to_thread.run_sync(_remove_tree, cell_dir)
 
 
 async def _fetch_scan_naip(
@@ -1408,78 +1534,6 @@ def _geojson_feature(row: Mapping[str, object]) -> dict[str, object]:
     }
 
 
-def _format_score(value: object) -> str:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return "n/a"
-    return f"{float(value):.3f}"
-
-
-def _report_summary_tables(
-    summary: Mapping[str, object],
-) -> tuple[str, str]:
-    status_counts_raw = summary.get("status_counts")
-    status_counts: Mapping[str, object] = (
-        cast("Mapping[str, object]", status_counts_raw)
-        if isinstance(status_counts_raw, Mapping)
-        else {}
-    )
-    summary_rows = "\n".join(
-        f"<tr><th>{html.escape(str(key))}</th><td>{html.escape(str(value))}</td></tr>"
-        for key, value in sorted(summary.items())
-        if key != "status_counts"
-    )
-    status_rows = "\n".join(
-        f"<tr><th>{html.escape(str(status))}</th><td>{html.escape(str(count))}</td></tr>"
-        for status, count in sorted(status_counts.items())
-    )
-    return summary_rows, status_rows
-
-
-def _report_card(row: Mapping[str, object]) -> str:
-    candidate_id = html.escape(str(row["candidate_id"]))
-    lat = float(cast("float", row["lat"]))
-    lon = float(cast("float", row["lon"]))
-    lat_text = f"{lat:.6f}"
-    lon_text = f"{lon:.6f}"
-    map_url = (
-        f"https://www.openstreetmap.org/?mlat={lat_text}&mlon={lon_text}"
-        f"#map=17/{lat_text}/{lon_text}"
-    )
-    plate_raw = row.get("plate")
-    plate_html = (
-        f'<img src="{html.escape(str(plate_raw), quote=True)}" alt="Plate {candidate_id}">'
-        if isinstance(plate_raw, str) and plate_raw
-        else '<p class="missing">No plate available.</p>'
-    )
-    bullets = row.get("evidence")
-    bullet_items = (
-        "".join(f"<li>{html.escape(str(item))}</li>" for item in cast("Sequence[object]", bullets))
-        if isinstance(bullets, Sequence) and not isinstance(bullets, (str, bytes))
-        else ""
-    )
-    falsifying_raw = row.get("falsifying_check")
-    falsifying_html = (
-        f'<p class="falsifying"><strong>Falsifying check:</strong> '
-        f"{html.escape(str(falsifying_raw))}</p>"
-        if isinstance(falsifying_raw, str) and falsifying_raw
-        else ""
-    )
-    return f"""
-<article class="card">
-  {plate_html}
-  <h3>{candidate_id}</h3>
-  <p class="coords">{html.escape(lat_text)}, {html.escape(lon_text)} ·
-     <a href="{html.escape(map_url, quote=True)}">OpenStreetMap</a></p>
-  <p class="meta">{html.escape(str(row.get("class_name") or ""))} ·
-     winning hypothesis: {html.escape(str(row.get("winning_hypothesis") or "n/a"))}</p>
-  <p class="scores">proposer {_format_score(row.get("proposer_score"))} ·
-     critic {_format_score(row.get("critic_arch_prob"))} ·
-     combined {_format_score(row.get("combined_score"))}</p>
-  <ul class="evidence">{bullet_items}</ul>
-  {falsifying_html}
-</article>"""
-
-
 def _render_report_html(
     *,
     summary: Mapping[str, object],
@@ -1487,72 +1541,13 @@ def _render_report_html(
     known_rows: Sequence[Mapping[str, object]],
     redacted_restricted_matches: int,
 ) -> str:
-    summary_rows, status_rows = _report_summary_tables(summary)
-    top_novel = list(novel_rows)[:REPORT_TOP_PLATES]
-    cards_html = "\n".join(_report_card(row) for row in top_novel)
-    if not cards_html:
-        cards_html = "<p>No novel candidates.</p>"
-    if len(novel_rows) > len(top_novel):
-        cards_html += (
-            f"\n<p>Showing top {len(top_novel)} of {len(novel_rows)} novel candidates.</p>"
-        )
-    known_items = "".join(
-        f"<li>{html.escape(str(row.get('matched_known_name') or ''))} "
-        f"(candidate {html.escape(str(row.get('candidate_id') or ''))}, "
-        f"combined {_format_score(row.get('combined_score'))})</li>"
-        for row in known_rows
+    return render_discovery_explorer_html(
+        title="Earthmark Arizona Discovery Explorer",
+        summary=summary,
+        novel_rows=novel_rows,
+        known_rows=known_rows,
+        redacted_restricted_matches=redacted_restricted_matches,
     )
-    known_html = (
-        f'<ul class="known">{known_items}</ul>'
-        if known_items
-        else "<p>No public known-site confirmations.</p>"
-    )
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>Earthmark Arizona 3DEP Scan Report</title>
-<style>
-body {{
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  margin: 24px;
-  color: #1a1a1a;
-}}
-table {{ border-collapse: collapse; margin: 8px 0 16px; }}
-th, td {{ border: 1px solid #d0d0d0; padding: 4px 10px; text-align: left; }}
-.cards {{
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
-  gap: 16px;
-}}
-.card {{ border: 1px solid #d0d0d0; border-radius: 6px; padding: 12px; }}
-.card img {{ width: 100%; height: auto; display: block; }}
-.coords, .meta, .scores {{ font-size: 13px; margin: 6px 0; }}
-.evidence {{ font-size: 13px; padding-left: 18px; }}
-.falsifying {{ font-size: 12px; color: #555; }}
-</style>
-</head>
-<body>
-<h1>Earthmark Arizona 3DEP Scan Report</h1>
-<section>
-<h2>Scan summary</h2>
-<table>{summary_rows}{status_rows}</table>
-</section>
-<section>
-<h2>Novel candidates ({len(novel_rows)})</h2>
-<div class="cards">{cards_html}</div>
-</section>
-<section>
-<h2>Known confirmations ({len(known_rows)})</h2>
-{known_html}
-</section>
-<section>
-<h2>Redacted restricted matches</h2>
-<p>{redacted_restricted_matches} restricted known-site matches were redacted.</p>
-</section>
-</body>
-</html>
-"""
 
 
 def _validate_unit_interval(name: str, value: float) -> None:
@@ -1587,6 +1582,9 @@ def _validate_config(config: ScanConfig) -> None:
     if config.max_critic_plates < 0:
         msg = f"max_critic_plates must be non-negative, got {config.max_critic_plates}"
         raise ValueError(msg)
+    if config.coarse_concurrency < 1:
+        msg = f"coarse_concurrency must be at least 1, got {config.coarse_concurrency}"
+        raise ValueError(msg)
     if config.max_tiles is not None and config.max_tiles < 0:
         msg = f"max_tiles must be non-negative or None, got {config.max_tiles}"
         raise ValueError(msg)
@@ -1605,6 +1603,7 @@ def _config_summary(config: ScanConfig) -> dict[str, object]:
         "resolution_m": config.resolution_m,
         "coarse_threshold": config.coarse_threshold,
         "fine_threshold": config.fine_threshold,
+        "coarse_concurrency": config.coarse_concurrency,
         "critic_backend": config.critic_backend,
         "critic_min_prob": config.critic_min_prob,
         "max_tiles": config.max_tiles,
@@ -1657,19 +1656,52 @@ async def _run_coarse_stage(
     work_dir = out_dir / "_raw_cache"
     await anyio.to_thread.run_sync(_ensure_dir, work_dir)
     proposer = proposer_factory(with_aerial=False)
+    fetch_semaphore = asyncio.Semaphore(config.coarse_concurrency)
+    proposer_lock = asyncio.Lock()
+    window = max(config.coarse_concurrency * 2, 1)
+    indexed = list(enumerate(pending))
+    in_flight: dict[asyncio.Task[dict[str, object]], int] = {}
+    completed: dict[int, dict[str, object]] = {}
+    next_schedule = 0
+    next_persist = 0
     try:
-        for cell in pending:
-            entry = await _scan_coarse_cell(
-                config=config,
-                cell=cell,
-                out_dir=out_dir,
-                work_dir=work_dir,
-                proposer=proposer,
-                fetch_tile_fn=fetch_tile_fn,
+        while next_persist < len(pending):
+            while next_schedule < len(indexed) and len(in_flight) < window:
+                index, cell = indexed[next_schedule]
+                task = asyncio.create_task(
+                    _scan_coarse_cell(
+                        config=config,
+                        cell=cell,
+                        out_dir=out_dir,
+                        work_dir=work_dir,
+                        proposer=proposer,
+                        fetch_tile_fn=fetch_tile_fn,
+                        proposer_lock=proposer_lock,
+                        fetch_semaphore=fetch_semaphore,
+                    )
+                )
+                in_flight[task] = index
+                next_schedule += 1
+            if not in_flight:
+                break
+            done, _pending_tasks = await asyncio.wait(
+                in_flight,
+                return_when=asyncio.FIRST_COMPLETED,
             )
-            append_scan_state(state_path, entry)
-            state[cell.cell_id] = entry
+            for task in done:
+                index = in_flight.pop(task)
+                completed[index] = task.result()
+            while next_persist in completed:
+                entry = completed.pop(next_persist)
+                cell = pending[next_persist]
+                append_scan_state(state_path, entry)
+                state[cell.cell_id] = entry
+                next_persist += 1
     finally:
+        for task in in_flight:
+            task.cancel()
+        if in_flight:
+            await asyncio.gather(*in_flight, return_exceptions=True)
         del proposer
         _release_mps_cache()
 
@@ -1864,8 +1896,15 @@ def _write_scan_outputs(
     summary: Mapping[str, object] = (
         cast("Mapping[str, object]", summary_raw) if isinstance(summary_raw, Mapping) else {}
     )
+    report_summary = dict(summary)
+    config_raw = payload.get("config")
+    if isinstance(config_raw, Mapping):
+        config_map = cast("Mapping[str, object]", config_raw)
+        for key in ("stride_px", "resolution_m"):
+            if key not in report_summary and key in config_map:
+                report_summary[key] = config_map[key]
     report_html = _render_report_html(
-        summary=summary,
+        summary=report_summary,
         novel_rows=novel_rows,
         known_rows=known_rows,
         redacted_restricted_matches=redacted_restricted_matches,
