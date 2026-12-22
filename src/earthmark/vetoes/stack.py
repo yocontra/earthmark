@@ -33,6 +33,8 @@ class VetoThresholds:
     """Deterministic threshold bundle for the Stage 2 veto stack."""
 
     min_support_pts_m2: float = 2.0
+    min_support_coverage: float = 0.75
+    min_support_pixel_pts_m2: float = 0.25
     max_thalweg_flow_acc: float = 1500.0
     max_seam_step_m: float = 0.75
     max_striping_ratio: float = 12.0
@@ -350,6 +352,28 @@ def _section_vetoes(
     return reasons, metrics
 
 
+def _support_window_vetoes(
+    window_support: np.ndarray,
+    thresholds: VetoThresholds,
+) -> tuple[list[str], dict[str, float]]:
+    ws = np.asarray(window_support)
+    if (
+        ws.ndim != 2
+        or ws.size == 0
+        or not (np.issubdtype(ws.dtype, np.floating) or np.issubdtype(ws.dtype, np.integer))
+    ):
+        msg = (
+            "window_support must be a non-empty 2-D numeric array, "
+            f"got shape {ws.shape} dtype {ws.dtype}"
+        )
+        raise ValueError(msg)
+    support_coverage = float(np.mean(np.isfinite(ws) & (ws >= thresholds.min_support_pixel_pts_m2)))
+    reasons: list[str] = []
+    if support_coverage < thresholds.min_support_coverage:
+        reasons.append("partial_ground_support_void")
+    return reasons, {"support_coverage": support_coverage}
+
+
 @dataclass(frozen=True)
 class VetoStack:
     """Deterministic Stage 2 veto stack over DEM windows and vector layers."""
@@ -367,6 +391,7 @@ class VetoStack:
         vectors: VectorLayerMap | None = None,
         geometry: BaseGeometry | None = None,
         require_closure: bool = True,
+        window_support: np.ndarray | None = None,
     ) -> VetoDecision:
         """Evaluate all veto checks for one candidate window."""
         _validate_resolution(self.resolution_m)
@@ -384,6 +409,11 @@ class VetoStack:
         metrics["support_pts_m2"] = float(support_pts_m2)
         if support_pts_m2 < t.min_support_pts_m2:
             reasons.append("insufficient_ground_support")
+
+        if window_support is not None:
+            support_reasons, support_metrics = _support_window_vetoes(window_support, t)
+            reasons.extend(support_reasons)
+            metrics.update(support_metrics)
 
         flow_reasons, flow_metrics = _flow_vetoes(
             dem,

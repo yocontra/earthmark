@@ -94,6 +94,8 @@ class _LayerProvider:
 def test_threshold_defaults_match_contract() -> None:
     thresholds = VetoThresholds()
     assert thresholds.min_support_pts_m2 == 2.0
+    assert thresholds.min_support_coverage == 0.75
+    assert thresholds.min_support_pixel_pts_m2 == 0.25
     assert thresholds.max_thalweg_flow_acc == 1500.0
     assert thresholds.max_seam_step_m == 0.75
     assert thresholds.max_striping_ratio == 12.0
@@ -139,6 +141,53 @@ def test_low_ground_support_vetoed() -> None:
     )
     assert not decision.passed
     assert "insufficient_ground_support" in decision.reasons
+
+
+def test_partial_ground_support_void_vetoed() -> None:
+    dem = _ring_dem()
+    window_support = np.full(dem.shape, 5.0, dtype=np.float64)
+    window_support[:, : WINDOW_SIZE // 2] = 0.0
+    decision = VetoStack().evaluate(
+        dem,
+        support_pts_m2=8.0,
+        radius_m=RING_RADIUS_M,
+        window_support=window_support,
+    )
+    assert not decision.passed
+    assert "partial_ground_support_void" in decision.reasons
+    assert decision.metrics["support_coverage"] == pytest.approx(0.5)
+
+
+def test_full_support_coverage_passes() -> None:
+    dem = _ring_dem()
+    window_support = np.full(dem.shape, 5.0, dtype=np.float64)
+    decision = VetoStack().evaluate(
+        dem,
+        support_pts_m2=8.0,
+        radius_m=RING_RADIUS_M,
+        window_support=window_support,
+    )
+    assert decision.passed, decision.reasons
+    assert decision.metrics["support_coverage"] == pytest.approx(1.0)
+    assert "partial_ground_support_void" not in decision.reasons
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        np.ones((0, 8), dtype=np.float64),
+        np.ones(8, dtype=np.float64),
+        np.full((8, 8), "a"),
+    ],
+)
+def test_invalid_window_support_rejected(invalid: np.ndarray) -> None:
+    with pytest.raises(ValueError, match="window_support"):
+        VetoStack().evaluate(
+            _ring_dem(),
+            support_pts_m2=8.0,
+            radius_m=RING_RADIUS_M,
+            window_support=invalid,
+        )
 
 
 def test_external_v_valley_drainage_wash_vetoed() -> None:
