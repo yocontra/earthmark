@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Any, cast
 
@@ -198,6 +199,49 @@ def test_render_discovery_explorer_html_contains_gallery_map_and_escapes() -> No
         "Detrended Radial Cross-Section",
     ):
         assert panel_label in html
+
+
+def test_render_discovery_explorer_html_places_badges_above_plate_and_hides_map_loading() -> None:
+    summary = {"n_cells_in_state": 2, "stride_px": 448, "resolution_m": 0.5}
+    novel = _novel_row("cand-badge", plate="plates/cand-badge.png")
+    known = _known_row("known-badge", plate="plates/known-badge.png")
+    html = render_discovery_explorer_html(
+        title="Polished Explorer",
+        summary=summary,
+        novel_rows=[novel],
+        known_rows=[known],
+        redacted_restricted_matches=0,
+    )
+
+    cards = re.findall(r"<article\b.*?</article>", html, flags=re.DOTALL)
+    assert len(cards) == 2
+    card = cards[0]
+    badge_strip_idx = card.index('<div class="card-badges">')
+    badge_idx = card.index('<span class="badge badge-novel">')
+    media_idx = card.index('<div class="card-media">')
+    plate_idx = card.index('<img class="plate-thumb"')
+    assert badge_strip_idx < badge_idx < media_idx < plate_idx
+    assert re.search(
+        r'<div class="card-badges">.*?<span class="star".*?</span>\s*</div>\s*'
+        r'<div class="card-media">',
+        card,
+        flags=re.DOTALL,
+    )
+    media_block = re.search(r'<div class="card-media">.*?</div>', card, flags=re.DOTALL)
+    assert media_block is not None
+    assert 'class="badge' not in media_block.group(0)
+    assert 'class="star"' not in media_block.group(0)
+
+    assert '<div id="map" role="application" aria-label="Interactive discovery map"></div>' in html
+    map_block = re.search(r'<div id="map"[^>]*>(.*?)</div>', html, flags=re.DOTALL)
+    assert map_block is not None
+    assert "Map loading…" not in map_block.group(1)
+    assert re.search(r'<div id="map-loading"[^>]*>Map loading…</div>', html)
+    assert ".map-loading[hidden] { display: none; }" in html
+    assert re.search(r"map\.whenReady\(\(\) => \{\s*hideMapLoading\(\);", html)
+    assert re.search(r'typeof L === "undefined"\) \{\s*markMapOffline\(\);', html)
+    assert re.search(r"catch \(err\) \{\s*map = null;\s*markMapOffline\(\);", html)
+    assert html.count("hideMapLoading();") >= 2
 
 
 def test_render_discovery_explorer_html_never_leaks_restricted_rows() -> None:

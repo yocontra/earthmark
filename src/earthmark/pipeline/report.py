@@ -136,6 +136,7 @@ h1 {
 .panel-head h2 { margin: 0; font-size: 1.05rem; letter-spacing: -0.01em; }
 .panel-head span { color: var(--muted); font-size: 12px; }
 .map-wrap { padding: 12px; }
+.map-frame { position: relative; }
 #map {
   width: 100%;
   height: 510px;
@@ -150,6 +151,19 @@ h1 {
   color: var(--muted);
   font-size: 14px;
 }
+.map-loading {
+  position: absolute;
+  inset: 0;
+  z-index: 500;
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  background: #0f1720;
+  color: var(--muted);
+  font-size: 14px;
+  pointer-events: none;
+}
+.map-loading[hidden] { display: none; }
 .offline-notice {
   margin-top: 10px;
   padding: 10px 12px;
@@ -261,6 +275,17 @@ h1 {
 }
 .card[hidden] { display: none !important; }
 .card:hover { border-color: #3b4a5e; }
+.card-badges {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: linear-gradient(180deg, #0d141d, #0a1016);
+  border-bottom: 1px solid var(--border);
+}
+.card-high .card-badges { border-bottom-color: rgba(245, 158, 11, 0.45); }
+.card-badge-flags { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
 .card-media { position: relative; background: #080c11; aspect-ratio: 3 / 2; }
 .plate-thumb {
   width: 100%;
@@ -279,25 +304,20 @@ h1 {
   text-align: center;
 }
 .badge {
-  position: absolute;
-  top: 10px;
-  left: 10px;
+  display: inline-flex;
+  align-items: center;
   border-radius: 999px;
-  padding: 4px 8px;
+  padding: 4px 9px;
   font-size: 10px;
   font-weight: 800;
   letter-spacing: 0.08em;
   text-transform: uppercase;
   background: rgba(11, 15, 20, 0.82);
   border: 1px solid currentColor;
-  backdrop-filter: blur(6px);
 }
 .badge-novel { color: var(--novel); }
 .badge-known { color: var(--known); }
 .star {
-  position: absolute;
-  top: 9px;
-  right: 10px;
   width: 24px;
   height: 24px;
   border-radius: 50%;
@@ -628,6 +648,17 @@ _JS = """
 
   let map = null;
   const markers = new Map();
+  function hideMapLoading() {
+    const loading = document.getElementById("map-loading");
+    if (loading) { loading.hidden = true; }
+  }
+  function markMapOffline() {
+    hideMapLoading();
+    const offline = document.getElementById("map-offline");
+    const mapEl = document.getElementById("map");
+    if (offline) { offline.hidden = false; }
+    if (mapEl) { mapEl.classList.add("map-offline"); }
+  }
   function buildPopup(row) {
     const root = document.createElement("div");
     root.className = "map-popup";
@@ -689,14 +720,20 @@ _JS = """
     }
   }
   function initMap() {
-    const offline = document.getElementById("map-offline");
-    const mapEl = document.getElementById("map");
     if (typeof L === "undefined") {
-      if (offline) { offline.hidden = false; }
-      if (mapEl) { mapEl.classList.add("map-offline"); }
+      markMapOffline();
       return;
     }
-    map = L.map("map", { center: [34.0, -111.5], zoom: 6 });
+    try {
+      map = L.map("map", { center: [34.0, -111.5], zoom: 6 });
+    } catch (err) {
+      map = null;
+      markMapOffline();
+      return;
+    }
+    map.whenReady(() => {
+      hideMapLoading();
+    });
     const satellite = L.tileLayer(
       "https://{s}.tile.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
       { maxZoom: 19, attribution: "Esri World Imagery" }
@@ -1419,6 +1456,7 @@ def _render_card(row: Mapping[str, object], index: int) -> str:
         if high
         else ""
     )
+    flags_html = f'<span class="card-badge-flags">{star}</span>' if high else ""
     plate_raw = row.get("plate")
     plate = plate_raw if isinstance(plate_raw, str) and plate_raw else None
     if plate is not None:
@@ -1480,10 +1518,12 @@ def _render_card(row: Mapping[str, object], index: int) -> str:
     return f"""
 <article class="{html.escape(card_class, quote=True)}" data-index="{index}"
   data-kind="{html.escape(kind, quote=True)}" data-candidate-id="{escaped_id}">
+  <div class="card-badges">
+    <span class="badge {badge_class}">{html.escape(badge_label)}</span>
+    {flags_html}
+  </div>
   <div class="card-media">
     {media}
-    <span class="badge {badge_class}">{html.escape(badge_label)}</span>
-    {star}
     <button type="button" class="inspect-btn" data-inspect="{index}">Inspect Plate</button>
   </div>
   <div class="card-body">
@@ -1869,10 +1909,10 @@ def render_discovery_explorer_html(
         "<span>Esri World Imagery · USGS Topo · OpenStreetMap</span>",
         "</div>",
         '<div class="map-wrap">',
-        (
-            '<div id="map" role="application" aria-label="Interactive discovery map">'
-            "Map loading…</div>"
-        ),
+        '<div class="map-frame">',
+        '<div id="map" role="application" aria-label="Interactive discovery map"></div>',
+        '<div id="map-loading" class="map-loading" aria-live="polite">Map loading…</div>',
+        "</div>",
         (
             '<div id="map-offline" class="offline-notice" hidden>Map offline: Leaflet '
             "1.9 could not load from its CDN. Every discovery remains available in the "

@@ -66,6 +66,7 @@ from earthmark.pipeline.infer import (
     safe_name,
 )
 from earthmark.pipeline.ingest import refresh_overpass_vectors
+from earthmark.pipeline.scan import ARIZONA_PRIORITY_CORRIDORS
 from earthmark.release import ReleaseSpec, export_hf_release_bundle
 from earthmark.sources import load_preserved_southwest_labels
 from earthmark.terrain import (
@@ -94,6 +95,7 @@ if TYPE_CHECKING:
 
     from earthmark.eval import PlantedCalibrationReport
     from earthmark.pipeline.infer import DetectorFn
+    from earthmark.pipeline.scan import PriorityCorridor
 
 type BoxPx = tuple[float, float, float, float]
 
@@ -2735,6 +2737,33 @@ def _validate_scan_numeric(
         raise typer.BadParameter(msg)
 
 
+def _run_scan_config(config: ScanConfig) -> dict[str, object]:
+    return asyncio.run(run_arizona_scan(config))
+
+
+def _resolve_priority_corridors(raw: list[str] | None) -> list[PriorityCorridor]:
+    if raw is None or len(raw) == 0:
+        return list(ARIZONA_PRIORITY_CORRIDORS)
+    requested: set[str] = set()
+    for item in raw:
+        for part in item.split(","):
+            slug = part.strip()
+            if slug:
+                requested.add(slug)
+    if not requested:
+        msg = "--corridors requires at least one corridor slug"
+        raise typer.BadParameter(msg)
+    known = {corridor.slug: corridor for corridor in ARIZONA_PRIORITY_CORRIDORS}
+    unknown = sorted(requested - set(known))
+    if unknown:
+        msg = (
+            f"unknown --corridors slug(s): {', '.join(unknown)}; "
+            f"available: {', '.join(sorted(known))}"
+        )
+        raise typer.BadParameter(msg)
+    return [corridor for corridor in ARIZONA_PRIORITY_CORRIDORS if corridor.slug in requested]
+
+
 @app.command("scan")
 def scan_command(
     *,
@@ -2882,7 +2911,7 @@ def scan_command(
         tta=tta,
         terrain_floor_weight=terrain_floor_weight,
     )
-    payload = asyncio.run(run_arizona_scan(config))
+    payload = _run_scan_config(config)
     summary_raw = payload.get("summary")
     summary: Mapping[str, object] = (
         cast("Mapping[str, object]", summary_raw) if isinstance(summary_raw, dict) else {}
@@ -2901,6 +2930,171 @@ def scan_command(
     table.add_row("Discoveries GeoJSON", str(out / "discoveries.geojson"))
     table.add_row("Report", str(out / "report.html"))
     console.print(table)
+
+
+@app.command("scan-az")
+def scan_az_command(
+    *,
+    proposer_checkpoint: Annotated[
+        Path,
+        typer.Option("--proposer-checkpoint", help="Trained proposer checkpoint path."),
+    ],
+    out_dir: Annotated[
+        Path,
+        typer.Option("--out-dir", help="Output directory for per-corridor scan runs."),
+    ] = Path("runs_v2/az_statewide"),
+    corridors: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--corridors",
+            help="Optional comma-separated or repeatable corridor slugs to scan.",
+        ),
+    ] = None,
+    tiles_per_corridor: Annotated[
+        int,
+        typer.Option("--tiles-per-corridor", help="Maximum scanned tiles per corridor."),
+    ] = 250,
+    concurrency: Annotated[
+        int,
+        typer.Option("--concurrency", help="Maximum concurrent coarse-stage tasks."),
+    ] = 4,
+    tile_size: Annotated[int, typer.Option("--tile-size", help="Tile side in pixels.")] = 512,
+    stride_px: Annotated[int, typer.Option("--stride-px", help="Grid stride in pixels.")] = 448,
+    coarse_threshold: Annotated[
+        float,
+        typer.Option("--coarse-threshold", help="Coarse proposal probability threshold."),
+    ] = 0.25,
+    fine_threshold: Annotated[
+        float,
+        typer.Option("--fine-threshold", help="Fine proposal probability threshold."),
+    ] = 0.25,
+    terrain_floor_weight: Annotated[
+        float,
+        typer.Option(
+            "--terrain-floor-weight",
+            help="Minimum fraction of the terrain-only probability kept when aerial is present.",
+        ),
+    ] = 0.75,
+    tta: Annotated[
+        bool,
+        typer.Option(
+            "--tta/--no-tta",
+            help="Average four D4 rotations at inference for rotation-stable scores.",
+        ),
+    ] = True,
+    critic_backend: Annotated[
+        str,
+        typer.Option("--critic-backend", help="Critic backend: none, auto, mlx, or ollama."),
+    ] = "mlx",
+    critic_model: Annotated[
+        str | None,
+        typer.Option("--critic-model", help="Optional critic model override."),
+    ] = None,
+    critic_adapter: Annotated[
+        Path | None,
+        typer.Option("--critic-adapter", help="Optional LoRA adapter path."),
+    ] = None,
+    critic_min_prob: Annotated[
+        float,
+        typer.Option("--critic-min-prob", help="Minimum critic probability for acceptance."),
+    ] = 0.65,
+    known_sites_path: Annotated[
+        Path | None,
+        typer.Option("--known-sites-path", help="Optional known_sites.json path override."),
+    ] = None,
+    ept_cache_path: Annotated[
+        Path | None,
+        typer.Option("--ept-cache-path", help="Optional cached EPT resources GeoJSON path."),
+    ] = None,
+    explorer_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--explorer-dir",
+            help="Explorer output directory (default: <out-dir>/explorer).",
+        ),
+    ] = None,
+) -> None:
+    """Scan Arizona priority corridors sequentially and rebuild the explorer after each."""
+    if not proposer_checkpoint.is_file():
+        msg = f"--proposer-checkpoint file not found: {proposer_checkpoint}"
+        raise typer.BadParameter(msg)
+    _validate_scan_intervals(
+        coarse_threshold=coarse_threshold,
+        fine_threshold=fine_threshold,
+        critic_min_prob=critic_min_prob,
+        terrain_floor_weight=terrain_floor_weight,
+    )
+    _validate_scan_numeric(
+        tile_size=tile_size,
+        stride_px=stride_px,
+        hidden_dim=128,
+        resolution_m=0.5,
+        max_tiles=tiles_per_corridor,
+        max_critic_plates=100,
+        known_match_radius_m=150.0,
+        critic_backend=critic_backend,
+        concurrency=concurrency,
+    )
+    selected = _resolve_priority_corridors(corridors)
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    explorer_out = Path(explorer_dir) if explorer_dir is not None else out_path / "explorer"
+    explorer_scan_dirs = [
+        child
+        for child in sorted(out_path.iterdir())
+        if child.is_dir()
+        and child.resolve() != explorer_out.resolve()
+        and (child / "discoveries.json").is_file()
+    ]
+    summary_rows: list[tuple[str, str, str, str]] = []
+    index_path: Path | None = None
+    for corridor in selected:
+        corridor_out = out_path / corridor.slug
+        config = ScanConfig(
+            out_dir=corridor_out,
+            proposer_checkpoint=proposer_checkpoint,
+            bbox_wgs84=corridor.bbox,
+            tile_size=tile_size,
+            stride_px=stride_px,
+            coarse_threshold=coarse_threshold,
+            fine_threshold=fine_threshold,
+            coarse_concurrency=concurrency,
+            critic_backend=critic_backend,
+            critic_model=critic_model,
+            critic_adapter=critic_adapter,
+            critic_min_prob=critic_min_prob,
+            max_tiles=tiles_per_corridor,
+            known_sites_path=known_sites_path,
+            ept_cache_path=ept_cache_path,
+            tta=tta,
+            terrain_floor_weight=terrain_floor_weight,
+        )
+        payload = _run_scan_config(config)
+        if not any(path.resolve() == corridor_out.resolve() for path in explorer_scan_dirs):
+            explorer_scan_dirs.append(corridor_out)
+        index_path = build_discovery_explorer(explorer_scan_dirs, explorer_out)
+        summary_raw = payload.get("summary")
+        summary: Mapping[str, object] = (
+            cast("Mapping[str, object]", summary_raw) if isinstance(summary_raw, dict) else {}
+        )
+        summary_rows.append(
+            (
+                corridor.label,
+                str(summary.get("n_cells_in_state")),
+                str(summary.get("n_novel_candidates")),
+                str(summary.get("n_known_confirmations")),
+            )
+        )
+    table = Table(title="Arizona priority corridor scan")
+    table.add_column("Corridor")
+    table.add_column("Cells scanned", justify="right")
+    table.add_column("Novel", justify="right")
+    table.add_column("Known", justify="right")
+    for label, cells, novel, known in summary_rows:
+        table.add_row(label, cells, novel, known)
+    console.print(table)
+    if index_path is not None:
+        console.print(f"Explorer: {index_path}")
 
 
 @app.command("build-report")
