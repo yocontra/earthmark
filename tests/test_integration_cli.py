@@ -853,3 +853,98 @@ def test_cli_eval_site_metrics(tmp_path: Path) -> None:
     assert report["recall"] == 1.0
     assert float(report["precision"]) == pytest.approx(2.0 / 3.0)
     assert float(report["fp_per_km2"]) == pytest.approx(100.0)
+
+
+def test_cli_scan_rejects_nonpositive_concurrency(tmp_path: Path) -> None:
+    """Scan CLI rejects --concurrency values below 1."""
+    checkpoint = tmp_path / "proposer.pt"
+    checkpoint.write_bytes(b"checkpoint")
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "scan",
+            "--out",
+            str(tmp_path / "scan_out"),
+            "--checkpoint",
+            str(checkpoint),
+            "--bbox",
+            "0,0,1,1",
+            "--concurrency",
+            "0",
+        ],
+    )
+    assert result.exit_code == 2
+    assert "--concurrency must be at least 1" in result.output
+
+
+def test_cli_build_report_writes_explorer_bundle(tmp_path: Path) -> None:
+    """build-report aggregates scan discoveries into HTML, JSON, and GeoJSON outputs."""
+    scan_dir = tmp_path / "scan"
+    scan_dir.mkdir()
+    payload = {
+        "schema": "earthmark.arizona_scan.v1",
+        "config": {"stride_px": 448, "resolution_m": 0.5, "tile_size": 512},
+        "summary": {
+            "n_cells_in_state": 4,
+            "n_cells_planned": 4,
+            "n_novel_candidates": 1,
+            "n_known_confirmations": 0,
+            "redacted_restricted_matches": 0,
+        },
+        "novel_candidates": [
+            {
+                "candidate_id": "cand-1",
+                "cell_id": "cell-1",
+                "lat": 32.2,
+                "lon": -111.0,
+                "class_name": "enclosure",
+                "proposer_score": 0.9,
+                "critic_arch_prob": 0.85,
+                "combined_score": 0.87,
+                "winning_hypothesis": "archaeological_earthwork",
+                "evidence": ["closed circular rim in LRM panel"],
+                "falsifying_check": "field survey finds no wall",
+                "radius_m": 5.0,
+            }
+        ],
+        "known_confirmations": [],
+        "redacted_restricted_matches": 0,
+    }
+    (scan_dir / "discoveries.json").write_text(json.dumps(payload), encoding="utf-8")
+    out = tmp_path / "explorer"
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "build-report",
+            "--scan-dir",
+            str(scan_dir),
+            "--out",
+            str(out),
+            "--title",
+            "Synthetic Explorer",
+        ],
+        env={"COLUMNS": "300"},
+    )
+    assert result.exit_code == 0, result.output
+    index_path = out / "index.html"
+    combined_json = out / "discoveries_combined.json"
+    combined_geojson = out / "discoveries_combined.geojson"
+    assert index_path.is_file()
+    assert combined_json.is_file()
+    assert combined_geojson.is_file()
+    assert str(index_path) in result.output
+    assert str(combined_json) in result.output
+    assert str(combined_geojson) in result.output
+    combined = _json_object(combined_json)
+    assert combined["title"] == "Synthetic Explorer"
+    summary = _as_dict(combined["summary"])
+    assert summary["n_scans"] == 1
+    assert summary["n_cells_in_state"] == 4
+    assert summary["n_novel_candidates"] == 1
+    assert summary["n_known_confirmations"] == 0
+    geojson = _json_object(combined_geojson)
+    assert geojson["type"] == "FeatureCollection"
+    features = cast("list[object]", geojson["features"])
+    assert len(features) == 1

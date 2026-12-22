@@ -46,6 +46,7 @@ from earthmark.models import (
 )
 from earthmark.pipeline import (
     ScanConfig,
+    build_discovery_explorer,
     build_proposer_detector,
     build_vlm_sft_from_train_manifest,
     ingest_southwest,
@@ -2703,9 +2704,13 @@ def _validate_scan_numeric(
     max_critic_plates: int,
     known_match_radius_m: float,
     critic_backend: str,
+    concurrency: int,
 ) -> None:
     if tile_size <= 0:
         msg = f"--tile-size must be positive, got {tile_size}"
+        raise typer.BadParameter(msg)
+    if concurrency < 1:
+        msg = f"--concurrency must be at least 1, got {concurrency}"
         raise typer.BadParameter(msg)
     if stride_px <= 0:
         msg = f"--stride-px must be positive, got {stride_px}"
@@ -2775,6 +2780,10 @@ def scan_command(
         float,
         typer.Option("--fine-threshold", help="Fine proposal probability threshold."),
     ] = 0.25,
+    concurrency: Annotated[
+        int,
+        typer.Option("--concurrency", help="Maximum concurrent coarse-stage fetch/scoring tasks."),
+    ] = 4,
     critic_backend: Annotated[
         str,
         typer.Option("--critic-backend", help="Critic backend: none, auto, mlx, or ollama."),
@@ -2844,6 +2853,7 @@ def scan_command(
         max_critic_plates=max_critic_plates,
         known_match_radius_m=known_match_radius_m,
         critic_backend=critic_backend,
+        concurrency=concurrency,
     )
     config = ScanConfig(
         out_dir=out,
@@ -2858,6 +2868,7 @@ def scan_command(
         resolution_m=resolution_m,
         coarse_threshold=coarse_threshold,
         fine_threshold=fine_threshold,
+        coarse_concurrency=concurrency,
         critic_backend=critic_backend,
         critic_model=critic_model,
         critic_adapter=critic_adapter,
@@ -2889,4 +2900,63 @@ def scan_command(
     table.add_row("Discoveries JSON", str(out / "discoveries.json"))
     table.add_row("Discoveries GeoJSON", str(out / "discoveries.geojson"))
     table.add_row("Report", str(out / "report.html"))
+    console.print(table)
+
+
+@app.command("build-report")
+def build_report_command(
+    *,
+    scan_dir: Annotated[
+        list[Path],
+        typer.Option(
+            "--scan-dir",
+            help="Scan output directory containing discoveries.json (repeatable).",
+        ),
+    ],
+    out: Annotated[
+        Path,
+        typer.Option("--out", help="Output directory for the discovery explorer."),
+    ],
+    title: Annotated[
+        str,
+        typer.Option("--title", help="Title shown in the discovery explorer."),
+    ] = "Earthmark Arizona Discovery Explorer",
+) -> None:
+    """Aggregate one or more scan directories into a discovery explorer bundle."""
+    if not scan_dir:
+        msg = "--scan-dir requires at least one directory"
+        raise typer.BadParameter(msg)
+    for directory in scan_dir:
+        if not directory.is_dir():
+            msg = f"--scan-dir directory not found: {directory}"
+            raise typer.BadParameter(msg)
+        if not (directory / "discoveries.json").is_file():
+            msg = f"--scan-dir missing discoveries.json: {directory}"
+            raise typer.BadParameter(msg)
+    index_path = build_discovery_explorer(scan_dir, out, title=title)
+    combined_json = out / "discoveries_combined.json"
+    combined_geojson = out / "discoveries_combined.geojson"
+    combined_raw = read_json(combined_json)
+    combined: Mapping[str, object] = (
+        cast("Mapping[str, object]", combined_raw) if isinstance(combined_raw, dict) else {}
+    )
+    summary_raw = combined.get("summary")
+    summary: Mapping[str, object] = (
+        cast("Mapping[str, object]", summary_raw) if isinstance(summary_raw, dict) else {}
+    )
+    table = Table(title="Discovery explorer", show_header=False)
+    table.add_column("Item", style="bold")
+    table.add_column("Value")
+    table.add_row("Index HTML", str(index_path))
+    table.add_row("Combined JSON", str(combined_json))
+    table.add_row("Combined GeoJSON", str(combined_geojson))
+    table.add_row("Scans", str(summary.get("n_scans")))
+    table.add_row("Cells scanned", str(summary.get("n_cells_in_state")))
+    table.add_row("Novel candidates", str(summary.get("n_novel_candidates")))
+    table.add_row("Known confirmations", str(summary.get("n_known_confirmations")))
+    table.add_row("High confidence", str(summary.get("n_high_confidence")))
+    table.add_row(
+        "Restricted matches redacted",
+        str(summary.get("redacted_restricted_matches")),
+    )
     console.print(table)
