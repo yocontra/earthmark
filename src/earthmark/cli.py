@@ -1517,6 +1517,10 @@ def _train_from_samples(
     epochs: int,
     batch_size: int,
     lr: float,
+    pos_weight: float,
+    neg_peak_weight: float,
+    tversky_alpha: float,
+    tversky_beta: float,
     device: str,
     seed: int,
     hard_neg_rounds: int,
@@ -1542,10 +1546,35 @@ def _train_from_samples(
         epochs=epochs,
         batch_size=batch_size,
         lr=lr,
+        pos_weight=pos_weight,
+        neg_peak_weight=neg_peak_weight,
+        tversky_alpha=tversky_alpha,
+        tversky_beta=tversky_beta,
         device=device,
         seed=seed,
         save_path=save_path,
     )
+
+
+def _validate_train_loss_args(
+    *,
+    pos_weight: float,
+    neg_peak_weight: float,
+    tversky_alpha: float,
+    tversky_beta: float,
+) -> None:
+    if not math.isfinite(pos_weight) or pos_weight <= 0.0:
+        msg = f"--pos-weight must be positive and finite, got {pos_weight}"
+        raise typer.BadParameter(msg)
+    if not math.isfinite(neg_peak_weight) or neg_peak_weight < 0.0:
+        msg = f"--neg-peak-weight must be non-negative and finite, got {neg_peak_weight}"
+        raise typer.BadParameter(msg)
+    if not math.isfinite(tversky_alpha) or tversky_alpha <= 0.0:
+        msg = f"--tversky-alpha must be positive and finite, got {tversky_alpha}"
+        raise typer.BadParameter(msg)
+    if not math.isfinite(tversky_beta) or tversky_beta <= 0.0:
+        msg = f"--tversky-beta must be positive and finite, got {tversky_beta}"
+        raise typer.BadParameter(msg)
 
 
 def _validate_train_command(
@@ -1555,6 +1584,10 @@ def _validate_train_command(
     epochs: int,
     batch_size: int,
     resolution_m: float,
+    pos_weight: float,
+    neg_peak_weight: float,
+    tversky_alpha: float,
+    tversky_beta: float,
     hard_neg_rounds: int,
     planted_aug: int,
     max_pos_fg_fraction: float,
@@ -1570,6 +1603,12 @@ def _validate_train_command(
     if not math.isfinite(resolution_m) or resolution_m <= 0.0:
         msg = f"--resolution-m must be positive and finite, got {resolution_m}"
         raise typer.BadParameter(msg)
+    _validate_train_loss_args(
+        pos_weight=pos_weight,
+        neg_peak_weight=neg_peak_weight,
+        tversky_alpha=tversky_alpha,
+        tversky_beta=tversky_beta,
+    )
     if hard_neg_rounds < 0:
         msg = f"--hard-neg-rounds must be non-negative, got {hard_neg_rounds}"
         raise typer.BadParameter(msg)
@@ -1601,6 +1640,10 @@ def _run_synthetic_training(
     aerial_backbone: str,
     hidden_dim: int,
     lr: float,
+    pos_weight: float,
+    neg_peak_weight: float,
+    tversky_alpha: float,
+    tversky_beta: float,
     seed: int,
     device: str,
     pretrained: bool,
@@ -1651,6 +1694,10 @@ def _run_synthetic_training(
         epochs=epochs,
         batch_size=batch_size,
         lr=lr,
+        pos_weight=pos_weight,
+        neg_peak_weight=neg_peak_weight,
+        tversky_alpha=tversky_alpha,
+        tversky_beta=tversky_beta,
         device=device,
         seed=seed,
         hard_neg_rounds=hard_neg_rounds,
@@ -1672,6 +1719,10 @@ def _run_synthetic_training(
         "hard_neg_rounds": hard_neg_rounds,
         "planted_aug": planted_aug,
         "excluded_oversized_positives": excluded_oversized,
+        "pos_weight": pos_weight,
+        "neg_peak_weight": neg_peak_weight,
+        "tversky_alpha": tversky_alpha,
+        "tversky_beta": tversky_beta,
     }
     write_json(destination / "history.json", summary)
     return summary
@@ -1688,6 +1739,10 @@ def _run_manifest_training(
     aerial_backbone: str,
     hidden_dim: int,
     lr: float,
+    pos_weight: float,
+    neg_peak_weight: float,
+    tversky_alpha: float,
+    tversky_beta: float,
     seed: int,
     device: str,
     pretrained: bool,
@@ -1738,6 +1793,10 @@ def _run_manifest_training(
         epochs=epochs,
         batch_size=batch_size,
         lr=lr,
+        pos_weight=pos_weight,
+        neg_peak_weight=neg_peak_weight,
+        tversky_alpha=tversky_alpha,
+        tversky_beta=tversky_beta,
         device=device,
         seed=seed,
         hard_neg_rounds=hard_neg_rounds,
@@ -1759,6 +1818,10 @@ def _run_manifest_training(
         "hard_neg_rounds": hard_neg_rounds,
         "planted_aug": planted_aug,
         "excluded_oversized_positives": excluded_oversized,
+        "pos_weight": pos_weight,
+        "neg_peak_weight": neg_peak_weight,
+        "tversky_alpha": tversky_alpha,
+        "tversky_beta": tversky_beta,
     }
     write_json(destination / "history.json", summary)
     return summary
@@ -1822,6 +1885,22 @@ def train_command(
     backbone: Annotated[str, typer.Option("--backbone", help="Timm backbone name.")] = "resnet18",
     hidden_dim: Annotated[int, typer.Option("--hidden-dim", help="FPN hidden dimension.")] = 16,
     lr: Annotated[float, typer.Option("--lr", help="Learning rate.")] = 1e-3,
+    pos_weight: Annotated[
+        float,
+        typer.Option("--pos-weight", help="Positive-class BCE weight."),
+    ] = 3.5,
+    neg_peak_weight: Annotated[
+        float,
+        typer.Option("--neg-peak-weight", help="Background top-k peak loss weight."),
+    ] = 0.45,
+    tversky_alpha: Annotated[
+        float,
+        typer.Option("--tversky-alpha", help="Tversky false-positive weight."),
+    ] = 0.45,
+    tversky_beta: Annotated[
+        float,
+        typer.Option("--tversky-beta", help="Tversky false-negative weight."),
+    ] = 0.55,
     seed: Annotated[int, typer.Option("--seed", help="Random seed.")] = 42,
     device: Annotated[str, typer.Option("--device", help="Device preference.")] = "auto",
     ssl_checkpoint: Annotated[
@@ -1873,6 +1952,10 @@ def train_command(
         epochs=epochs,
         batch_size=batch_size,
         resolution_m=resolution_m,
+        pos_weight=pos_weight,
+        neg_peak_weight=neg_peak_weight,
+        tversky_alpha=tversky_alpha,
+        tversky_beta=tversky_beta,
         hard_neg_rounds=hard_neg_rounds,
         planted_aug=planted_aug,
         max_pos_fg_fraction=max_pos_fg_fraction,
@@ -1890,6 +1973,10 @@ def train_command(
             aerial_backbone=aerial_backbone,
             hidden_dim=hidden_dim,
             lr=lr,
+            pos_weight=pos_weight,
+            neg_peak_weight=neg_peak_weight,
+            tversky_alpha=tversky_alpha,
+            tversky_beta=tversky_beta,
             seed=seed,
             device=device,
             pretrained=pretrained,
@@ -1915,6 +2002,10 @@ def train_command(
             aerial_backbone=aerial_backbone,
             hidden_dim=hidden_dim,
             lr=lr,
+            pos_weight=pos_weight,
+            neg_peak_weight=neg_peak_weight,
+            tversky_alpha=tversky_alpha,
+            tversky_beta=tversky_beta,
             seed=seed,
             device=device,
             pretrained=pretrained,
