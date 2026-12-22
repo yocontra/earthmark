@@ -352,26 +352,57 @@ def _section_vetoes(
     return reasons, metrics
 
 
+def _support_coverage(
+    support: np.ndarray,
+    thresholds: VetoThresholds,
+    *,
+    name: str,
+) -> float:
+    array = np.asarray(support)
+    if (
+        array.ndim != 2
+        or array.size == 0
+        or not (np.issubdtype(array.dtype, np.floating) or np.issubdtype(array.dtype, np.integer))
+    ):
+        msg = (
+            f"{name} must be a non-empty 2-D numeric array, "
+            f"got shape {array.shape} dtype {array.dtype}"
+        )
+        raise ValueError(msg)
+    return float(np.mean(np.isfinite(array) & (array >= thresholds.min_support_pixel_pts_m2)))
+
+
 def _support_window_vetoes(
     window_support: np.ndarray,
     thresholds: VetoThresholds,
 ) -> tuple[list[str], dict[str, float]]:
-    ws = np.asarray(window_support)
-    if (
-        ws.ndim != 2
-        or ws.size == 0
-        or not (np.issubdtype(ws.dtype, np.floating) or np.issubdtype(ws.dtype, np.integer))
-    ):
-        msg = (
-            "window_support must be a non-empty 2-D numeric array, "
-            f"got shape {ws.shape} dtype {ws.dtype}"
-        )
-        raise ValueError(msg)
-    support_coverage = float(np.mean(np.isfinite(ws) & (ws >= thresholds.min_support_pixel_pts_m2)))
+    support_coverage = _support_coverage(window_support, thresholds, name="window_support")
     reasons: list[str] = []
     if support_coverage < thresholds.min_support_coverage:
         reasons.append("partial_ground_support_void")
     return reasons, {"support_coverage": support_coverage}
+
+
+def _support_vetoes(
+    *,
+    window_support: np.ndarray | None,
+    box_support: np.ndarray | None,
+    thresholds: VetoThresholds,
+) -> tuple[list[str], dict[str, float]]:
+    reasons: list[str] = []
+    metrics: dict[str, float] = {}
+    if window_support is not None:
+        window_reasons, window_metrics = _support_window_vetoes(window_support, thresholds)
+        reasons.extend(window_reasons)
+        metrics.update(window_metrics)
+    if box_support is not None:
+        box_support_coverage = _support_coverage(box_support, thresholds, name="box_support")
+        metrics["box_support_coverage"] = box_support_coverage
+        if box_support_coverage < thresholds.min_support_coverage and (
+            "partial_ground_support_void" not in reasons
+        ):
+            reasons.append("partial_ground_support_void")
+    return reasons, metrics
 
 
 @dataclass(frozen=True)
@@ -392,6 +423,7 @@ class VetoStack:
         geometry: BaseGeometry | None = None,
         require_closure: bool = True,
         window_support: np.ndarray | None = None,
+        box_support: np.ndarray | None = None,
     ) -> VetoDecision:
         """Evaluate all veto checks for one candidate window."""
         _validate_resolution(self.resolution_m)
@@ -410,10 +442,13 @@ class VetoStack:
         if support_pts_m2 < t.min_support_pts_m2:
             reasons.append("insufficient_ground_support")
 
-        if window_support is not None:
-            support_reasons, support_metrics = _support_window_vetoes(window_support, t)
-            reasons.extend(support_reasons)
-            metrics.update(support_metrics)
+        support_reasons, support_metrics = _support_vetoes(
+            window_support=window_support,
+            box_support=box_support,
+            thresholds=t,
+        )
+        reasons.extend(support_reasons)
+        metrics.update(support_metrics)
 
         flow_reasons, flow_metrics = _flow_vetoes(
             dem,

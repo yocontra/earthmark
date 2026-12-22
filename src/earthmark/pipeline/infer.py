@@ -2409,6 +2409,18 @@ def _pixel_to_metric(
     return (easting, northing)
 
 
+def _unpadded_box_support(
+    box: ProposerBox,
+    support: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    height, width = int(support.shape[0]), int(support.shape[1])
+    y0 = max(0, min(height - 1, math.floor(float(box.bbox_yx[0]))))
+    x0 = max(0, min(width - 1, math.floor(float(box.bbox_yx[1]))))
+    y1 = max(y0 + 1, min(height, math.ceil(float(box.bbox_yx[2]))))
+    x1 = max(x0 + 1, min(width, math.ceil(float(box.bbox_yx[3]))))
+    return support[y0:y1, x0:x1]
+
+
 def _evaluate_box(
     tile: _EvalTile,
     box: ProposerBox,
@@ -2424,6 +2436,7 @@ def _evaluate_box(
     col_start, col_stop = clamped_window(center_x, window_half, width)
     window_dem = tile.dem[row_start:row_stop, col_start:col_stop]
     support_window = tile.support[row_start:row_stop, col_start:col_stop]
+    box_support_window = _unpadded_box_support(box, tile.support)
     support_mean = float(np.mean(np.where(np.isfinite(support_window), support_window, 0.0)))
     section = measure_candidate_sections(
         tile.dem,
@@ -2442,6 +2455,7 @@ def _evaluate_box(
         geometry=geometry,
         require_closure=box.class_name in ENCLOSURE_CLASS_NAMES,
         window_support=support_window,
+        box_support=box_support_window,
     )
     return decision, section
 

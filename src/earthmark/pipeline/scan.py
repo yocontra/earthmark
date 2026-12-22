@@ -1725,8 +1725,6 @@ def _score_candidate_with_critic(
     if candidate.plate_path is None or not candidate.plate_path.is_file():
         return None, "missing_plate"
     context = _format_candidate_context(
-        class_name=candidate.box.class_name,
-        score=float(candidate.box.score),
         section=candidate.section,
         support_pts_m2=candidate.support_pts_m2,
         lrm_max_residual_m=candidate.lrm_max_residual_m,

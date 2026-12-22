@@ -158,6 +158,41 @@ def test_partial_ground_support_void_vetoed() -> None:
     assert decision.metrics["support_coverage"] == pytest.approx(0.5)
 
 
+def test_box_support_void_vetoed_despite_covered_window() -> None:
+    dem = _ring_dem()
+    window_support = np.full(dem.shape, 5.0, dtype=np.float64)
+    box_support = window_support.copy()
+    box_support[:, : WINDOW_SIZE // 2] = 0.0
+    decision = VetoStack().evaluate(
+        dem,
+        support_pts_m2=8.0,
+        radius_m=RING_RADIUS_M,
+        window_support=window_support,
+        box_support=box_support,
+    )
+    assert not decision.passed
+    assert decision.reasons.count("partial_ground_support_void") == 1
+    assert decision.metrics["support_coverage"] == pytest.approx(1.0)
+    assert decision.metrics["box_support_coverage"] == pytest.approx(0.5)
+
+
+def test_box_and_window_support_void_reason_deduplicated() -> None:
+    dem = _ring_dem()
+    support = np.full(dem.shape, 5.0, dtype=np.float64)
+    support[:, : WINDOW_SIZE // 2] = 0.0
+    decision = VetoStack().evaluate(
+        dem,
+        support_pts_m2=8.0,
+        radius_m=RING_RADIUS_M,
+        window_support=support,
+        box_support=support,
+    )
+    assert not decision.passed
+    assert decision.reasons.count("partial_ground_support_void") == 1
+    assert decision.metrics["support_coverage"] == pytest.approx(0.5)
+    assert decision.metrics["box_support_coverage"] == pytest.approx(0.5)
+
+
 def test_full_support_coverage_passes() -> None:
     dem = _ring_dem()
     window_support = np.full(dem.shape, 5.0, dtype=np.float64)
@@ -187,6 +222,24 @@ def test_invalid_window_support_rejected(invalid: np.ndarray) -> None:
             support_pts_m2=8.0,
             radius_m=RING_RADIUS_M,
             window_support=invalid,
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        np.ones((0, 8), dtype=np.float64),
+        np.ones(8, dtype=np.float64),
+        np.full((8, 8), "a"),
+    ],
+)
+def test_invalid_box_support_rejected(invalid: np.ndarray) -> None:
+    with pytest.raises(ValueError, match="box_support"):
+        VetoStack().evaluate(
+            _ring_dem(),
+            support_pts_m2=8.0,
+            radius_m=RING_RADIUS_M,
+            box_support=invalid,
         )
 
 
