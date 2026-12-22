@@ -1,7 +1,8 @@
 """MLX-VLM LoRA supervised fine-tuning for the Stage 3 critic.
 
-Dataset layout follows the installed ``mlx_vlm.train``: a local folder
-containing ``train.jsonl`` and ``validation.jsonl`` rows of the form
+Dataset layout follows ``earthmark.critic.lora_runner`` (mlx-vlm 0.7.6): a
+local folder containing ``train.jsonl`` and ``validation.jsonl`` rows of the
+form
 ``{"images": [path, ...], "messages": [{"role": ..., "content": ...}, ...]}``.
 """
 
@@ -28,7 +29,7 @@ VALIDATION_FILENAME = "validation.jsonl"
 
 @dataclass(frozen=True, slots=True)
 class MlxVlmLoraConfig:
-    """LoRA SFT settings mapped onto the installed ``mlx_vlm.train`` flags."""
+    """LoRA SFT settings mapped onto ``earthmark.critic.lora_runner`` flags."""
 
     model: str = "mlx-community/Qwen2.5-VL-7B-Instruct-4bit"
     max_iters: int = 25
@@ -223,7 +224,7 @@ def prepare_mlx_vlm_dataset(
     val_fraction: float = 0.2,
     seed: int = 42,
 ) -> tuple[Path, Path, int, int]:
-    """Convert exported SFT JSONL into ``mlx_vlm.train`` train/validation files.
+    """Convert exported SFT JSONL into ``lora_runner`` train/validation files.
 
     Rows are validated, image paths are resolved to absolute paths, and the
     split is shuffled deterministically with ``seed``. A single-row dataset
@@ -257,35 +258,27 @@ def build_mlx_vlm_train_command(
     data_dir: Path,
     out_dir: Path,
 ) -> list[str]:
-    """Build the installed ``mlx_vlm.train`` command for VLM SFT LoRA.
+    """Build the native ``mlx-vlm 0.7.6`` LoRA SFT command.
 
-    ``config.max_iters`` maps to ``--iters`` (the training iteration count).
-    The installed parser's ``--max-iters`` is a usage cap, not an iteration
-    count, so it is intentionally never emitted.
+    The command invokes ``earthmark.critic.lora_runner``, which wraps
+    ``mlx-vlm`` trainers directly over the prepared ``train.jsonl`` and
+    ``validation.jsonl`` split without the ``datasets`` dependency.
     """
     command = [
         sys.executable,
         "-m",
-        "mlx_vlm.train",
-        "--task",
-        "vlm",
-        "--algorithm",
-        "sft",
+        "earthmark.critic.lora_runner",
         "--model",
         config.model,
-        "--data",
+        "--data-dir",
         str(data_dir),
-        "--train-split",
-        "train",
-        "--validation-split",
-        "validation",
-        "--train-type",
-        "lora",
+        "--out-dir",
+        str(out_dir),
         "--iters",
         str(config.max_iters),
         "--batch-size",
         str(config.batch_size),
-        "--learning-rate",
+        "--lr",
         str(config.learning_rate),
         "--lora-rank",
         str(config.lora_rank),
@@ -293,29 +286,25 @@ def build_mlx_vlm_train_command(
         str(config.lora_alpha),
         "--lora-dropout",
         str(config.lora_dropout),
-        "--quantization-bits",
-        str(config.quantization_bits),
         "--seed",
         str(config.seed),
         "--max-memory-gb",
         str(config.max_memory_gb),
-        "--output-path",
-        str(out_dir),
+        "--cache-limit-bytes",
+        str(config.clear_cache_threshold_bytes),
+        "--grad-clip",
+        str(config.grad_clip),
+        "--grad-accum",
+        str(config.gradient_accumulation_steps),
     ]
-    if config.clear_cache_threshold_bytes > 0:
-        command.extend(["--clear-cache-threshold", str(config.clear_cache_threshold_bytes)])
-    if config.grad_clip > 0.0:
-        command.extend(["--grad-clip", str(config.grad_clip)])
     if config.grad_checkpoint:
         command.append("--grad-checkpoint")
-    if config.train_vision:
-        command.append("--train-vision")
     if config.train_on_completions:
         command.append("--train-on-completions")
-    if config.gradient_accumulation_steps > 1:
-        command.extend(["--gradient-accumulation-steps", str(config.gradient_accumulation_steps)])
     if config.lr_schedule is not None:
         command.extend(["--lr-schedule", config.lr_schedule])
+    if config.train_vision:
+        command.append("--train-vision")
     if config.resume_adapter_file is not None:
         command.extend(["--resume-adapter-file", str(config.resume_adapter_file)])
     return command

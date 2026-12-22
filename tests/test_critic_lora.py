@@ -19,6 +19,7 @@ from earthmark.critic import (
     MlxVlmLoraConfig,
     build_mlx_vlm_train_command,
     export_mlx_vlm_sft_dataset,
+    lora_runner,
     prepare_mlx_vlm_dataset,
     run_mlx_vlm_lora_sft,
 )
@@ -165,87 +166,195 @@ def test_prepare_mlx_vlm_dataset_rejects_unexpected_roles(tmp_path: Path):
         prepare_mlx_vlm_dataset(sft, tmp_path / "out")
 
 
-def test_build_mlx_vlm_train_command_uses_installed_parser_flags(tmp_path: Path):
-    train_module = pytest.importorskip("mlx_vlm.train")
+def _minimal_lora_runner_args() -> list[str]:
+    return [
+        "--model",
+        "mlx-community/test-model",
+        "--data-dir",
+        "data",
+        "--out-dir",
+        "run",
+    ]
+
+
+def test_build_mlx_vlm_train_command_maps_config_fields(tmp_path: Path):
     data_dir = tmp_path / "data"
     out_dir = tmp_path / "run"
 
     default_config = MlxVlmLoraConfig()
     default_command = build_mlx_vlm_train_command(default_config, data_dir, out_dir)
+    assert default_command[:3] == [
+        sys.executable,
+        "-m",
+        "earthmark.critic.lora_runner",
+    ]
+    for legacy_flag in (
+        "--task",
+        "--algorithm",
+        "--data",
+        "--train-split",
+        "--validation-split",
+        "--train-type",
+        "--quantization-bits",
+        "--output-path",
+        "--clear-cache-threshold",
+        "--gradient-accumulation-steps",
+    ):
+        assert legacy_flag not in default_command
     assert "--train-vision" not in default_command
-    assert "--max-iters" not in default_command
-    assert default_command[default_command.index("--max-memory-gb") + 1] == str(
-        default_config.max_memory_gb
-    )
-    assert default_command[default_command.index("--clear-cache-threshold") + 1] == str(
-        default_config.clear_cache_threshold_bytes
-    )
-    assert default_command[default_command.index("--grad-clip") + 1] == "1.0"
-    assert "--grad-checkpoint" in default_command
-    assert "--train-on-completions" in default_command
-    assert default_command[default_command.index("--gradient-accumulation-steps") + 1] == "4"
-    assert default_command[default_command.index("--lr-schedule") + 1] == "cosine_decay"
     assert "--resume-adapter-file" not in default_command
-    default_args, default_settings = train_module.parse_args(default_command[3:])
-    assert default_args.grad_clip == 1.0
-    assert default_args.train_vision is False
-    assert default_args.train_on_completions is True
-    assert default_args.gradient_accumulation_steps == 4
-    assert default_args.lr_schedule == "cosine_decay"
-    assert default_args.resume_adapter_file is None
-    assert default_settings.iters == default_config.max_iters
+
+    default_args = lora_runner.parse_args(default_command[3:])
+    assert default_args.model == default_config.model
+    assert default_args.data_dir == data_dir
+    assert default_args.out_dir == out_dir
+    assert default_args.iters == default_config.max_iters
+    assert default_args.batch_size == default_config.batch_size
+    assert default_args.lr == default_config.learning_rate
+    assert default_args.lora_rank == default_config.lora_rank
+    assert default_args.lora_alpha == default_config.lora_alpha
+    assert default_args.lora_dropout == default_config.lora_dropout
+    assert default_args.seed == default_config.seed
     assert default_args.max_memory_gb == default_config.max_memory_gb
-    assert default_args.clear_cache_threshold == default_config.clear_cache_threshold_bytes
+    assert default_args.cache_limit_bytes == default_config.clear_cache_threshold_bytes
+    assert default_args.grad_clip == default_config.grad_clip
     assert default_args.grad_checkpoint is True
-    assert default_settings.grad_checkpoint is True
-    assert default_settings.clear_cache_threshold == default_config.clear_cache_threshold_bytes
+    assert default_args.train_on_completions is True
+    assert default_args.grad_accum == default_config.gradient_accumulation_steps
+    assert default_args.lr_schedule == default_config.lr_schedule
+    assert default_args.train_vision is False
+    assert default_args.resume_adapter_file is None
 
-    config = MlxVlmLoraConfig(train_vision=True)
-    command = build_mlx_vlm_train_command(config, data_dir, out_dir)
-    assert command[:3] == [sys.executable, "-m", "mlx_vlm.train"]
-    assert "--max-iters" not in command
-    args, settings = train_module.parse_args(command[3:])
-    assert settings.iters == config.max_iters
-    assert settings.batch_size == config.batch_size
-    assert args.task == "vlm"
-    assert args.algorithm == "sft"
-    assert args.model == config.model
-    assert args.data == str(data_dir)
-    assert args.train_split == "train"
-    assert args.validation_split == "validation"
-    assert args.train_type == "lora"
-    assert args.iters == config.max_iters
-    assert args.batch_size == config.batch_size
-    assert args.learning_rate == config.learning_rate
-    assert args.lora_rank == config.lora_rank
-    assert args.lora_alpha == config.lora_alpha
-    assert args.lora_dropout == config.lora_dropout
-    assert args.quantization_bits == config.quantization_bits
-    assert args.seed == config.seed
-    assert args.train_vision is True
-    assert args.max_memory_gb == config.max_memory_gb
-    assert args.clear_cache_threshold == config.clear_cache_threshold_bytes
-    assert args.grad_checkpoint is True
-    assert args.adapter_file == str(out_dir / "adapters.safetensors")
+    enabled = MlxVlmLoraConfig(
+        train_vision=True,
+        resume_adapter_file=tmp_path / "prev",
+    )
+    enabled_command = build_mlx_vlm_train_command(enabled, data_dir, out_dir)
+    enabled_args = lora_runner.parse_args(enabled_command[3:])
+    assert enabled_args.train_vision is True
+    assert enabled_args.resume_adapter_file == tmp_path / "prev"
 
-    disabled = MlxVlmLoraConfig(grad_checkpoint=False, clear_cache_threshold_bytes=0)
+    disabled = MlxVlmLoraConfig(
+        grad_checkpoint=False,
+        train_on_completions=False,
+        lr_schedule=None,
+    )
     disabled_command = build_mlx_vlm_train_command(disabled, data_dir, out_dir)
     assert "--grad-checkpoint" not in disabled_command
-    assert "--clear-cache-threshold" not in disabled_command
-    assert disabled_command[disabled_command.index("--max-memory-gb") + 1] == str(
-        disabled.max_memory_gb
-    )
-    disabled_args, _ = train_module.parse_args(disabled_command[3:])
+    assert "--train-on-completions" not in disabled_command
+    assert "--lr-schedule" not in disabled_command
+    disabled_args = lora_runner.parse_args(disabled_command[3:])
     assert disabled_args.grad_checkpoint is False
-    assert disabled_args.clear_cache_threshold == 0
+    assert disabled_args.train_on_completions is False
+    assert disabled_args.lr_schedule is None
 
     custom = MlxVlmLoraConfig(max_memory_gb=12.5, clear_cache_threshold_bytes=500_000_000)
     custom_command = build_mlx_vlm_train_command(custom, data_dir, out_dir)
     assert custom_command[custom_command.index("--max-memory-gb") + 1] == "12.5"
-    assert custom_command[custom_command.index("--clear-cache-threshold") + 1] == "500000000"
-    custom_args, _ = train_module.parse_args(custom_command[3:])
+    assert custom_command[custom_command.index("--cache-limit-bytes") + 1] == "500000000"
+    custom_args = lora_runner.parse_args(custom_command[3:])
     assert custom_args.max_memory_gb == 12.5
-    assert custom_args.clear_cache_threshold == 500_000_000
+    assert custom_args.cache_limit_bytes == 500_000_000
+
+
+def test_lora_runner_parse_args_defaults():
+    args = lora_runner.parse_args(_minimal_lora_runner_args())
+    assert args.model == "mlx-community/test-model"
+    assert args.data_dir == Path("data")
+    assert args.out_dir == Path("run")
+    assert args.iters == 25
+    assert args.batch_size == 1
+    assert args.lr == 1e-4
+    assert args.lora_rank == 8
+    assert args.lora_alpha == 16.0
+    assert args.lora_dropout == 0.0
+    assert args.seed == 42
+    assert args.max_memory_gb == 20.0
+    assert args.cache_limit_bytes == 2_000_000_000
+    assert args.grad_clip == 1.0
+    assert args.grad_checkpoint is False
+    assert args.train_on_completions is False
+    assert args.grad_accum == 1
+    assert args.lr_schedule is None
+    assert args.train_vision is False
+    assert args.resume_adapter_file is None
+    assert args.max_seq_length == 2048
+    assert args.val_batches == 25
+    assert args.steps_per_report == 10
+    assert args.steps_per_eval == 200
+    assert args.steps_per_save == 100
+
+
+def test_lora_runner_parse_args_accepts_full_validation_sweep():
+    args = lora_runner.parse_args([*_minimal_lora_runner_args(), "--val-batches", "-1"])
+    assert args.val_batches == -1
+
+
+@pytest.mark.parametrize(
+    ("flag", "value", "match"),
+    [
+        ("--model", "   ", "model"),
+        ("--iters", "0", "iters"),
+        ("--batch-size", "0", "batch_size"),
+        ("--lr", "0", "learning_rate"),
+        ("--lr", "-0.001", "learning_rate"),
+        ("--lr", "nan", "learning_rate"),
+        ("--lr", "inf", "learning_rate"),
+        ("--lora-rank", "0", "lora_rank"),
+        ("--lora-alpha", "0", "lora_alpha"),
+        ("--lora-alpha", "nan", "lora_alpha"),
+        ("--lora-dropout", "-0.1", "lora_dropout"),
+        ("--lora-dropout", "1.0", "lora_dropout"),
+        ("--max-memory-gb", "0", "max_memory_gb"),
+        ("--max-memory-gb", "inf", "max_memory_gb"),
+        ("--cache-limit-bytes", "-1", "cache_limit_bytes"),
+        ("--grad-clip", "-0.1", "grad_clip"),
+        ("--grad-clip", "nan", "grad_clip"),
+        ("--grad-accum", "0", "grad_accum"),
+        ("--max-seq-length", "0", "max_seq_length"),
+        ("--val-batches", "0", "val_batches"),
+        ("--val-batches", "-2", "val_batches"),
+        ("--steps-per-report", "0", "steps_per_report"),
+        ("--steps-per-eval", "0", "steps_per_eval"),
+        ("--steps-per-save", "0", "steps_per_save"),
+        ("--resume-adapter-file", "   ", "resume_adapter_file"),
+    ],
+)
+def test_lora_runner_parse_args_rejects_invalid_values(flag: str, value: str, match: str):
+    argv = [*_minimal_lora_runner_args(), flag, value]
+    with pytest.raises(ValueError, match=match):
+        lora_runner.parse_args(argv)
+
+
+def test_lora_runner_parse_args_rejects_unknown_lr_schedule():
+    with pytest.raises(SystemExit):
+        lora_runner.parse_args([*_minimal_lora_runner_args(), "--lr-schedule", "linear"])
+
+
+def test_lora_runner_parse_args_requires_model_data_and_out():
+    with pytest.raises(SystemExit):
+        lora_runner.parse_args([])
+
+
+def test_lora_runner_resolve_adapter_dir_accepts_dir_or_weights_file(tmp_path: Path):
+    adapter_dir = tmp_path / "adapter"
+    adapter_dir.mkdir()
+    weights = adapter_dir / "adapters.safetensors"
+    weights.write_bytes(b"weights")
+    assert lora_runner._resolve_adapter_dir(adapter_dir) == adapter_dir
+    assert lora_runner._resolve_adapter_dir(weights) == adapter_dir
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        lora_runner._resolve_adapter_dir(tmp_path / "missing")
+
+
+def test_lora_runner_load_jsonl_rows_parses_objects(tmp_path: Path):
+    path = tmp_path / "train.jsonl"
+    path.write_text(
+        '{"images": ["a"], "messages": []}\n\n{"images": ["b"], "messages": []}\n',
+        encoding="utf-8",
+    )
+    rows = lora_runner._load_jsonl_rows(path)
+    assert [row["images"] for row in rows] == [["a"], ["b"]]
 
 
 @pytest.mark.parametrize("value", [0.0, -1.0, float("inf"), float("nan")])
@@ -260,11 +369,20 @@ def test_mlx_vlm_lora_config_rejects_invalid_grad_clip(value: float):
         MlxVlmLoraConfig(grad_clip=value)
 
 
-def test_build_mlx_vlm_train_command_omits_grad_clip_when_disabled(tmp_path: Path):
+def test_build_mlx_vlm_train_command_maps_zero_grad_clip(tmp_path: Path):
     config = MlxVlmLoraConfig(grad_clip=0.0)
     command = build_mlx_vlm_train_command(config, tmp_path / "data", tmp_path / "run")
-    assert "--grad-clip" not in command
-    assert "grad_clip" not in command
+    assert command[command.index("--grad-clip") + 1] == "0.0"
+    args = lora_runner.parse_args(command[3:])
+    assert args.grad_clip == 0.0
+
+
+def test_build_mlx_vlm_train_command_maps_zero_cache_limit(tmp_path: Path):
+    config = MlxVlmLoraConfig(clear_cache_threshold_bytes=0)
+    command = build_mlx_vlm_train_command(config, tmp_path / "data", tmp_path / "run")
+    assert command[command.index("--cache-limit-bytes") + 1] == "0"
+    args = lora_runner.parse_args(command[3:])
+    assert args.cache_limit_bytes == 0
 
 
 def test_mlx_vlm_lora_config_rejects_negative_clear_cache_threshold():
@@ -272,7 +390,7 @@ def test_mlx_vlm_lora_config_rejects_negative_clear_cache_threshold():
         MlxVlmLoraConfig(clear_cache_threshold_bytes=-1)
 
 
-def test_build_mlx_vlm_train_command_omits_disabled_completion_options(tmp_path: Path):
+def test_build_mlx_vlm_train_command_maps_disabled_completion_options(tmp_path: Path):
     config = MlxVlmLoraConfig(
         train_on_completions=False,
         gradient_accumulation_steps=1,
@@ -280,9 +398,11 @@ def test_build_mlx_vlm_train_command_omits_disabled_completion_options(tmp_path:
     )
     command = build_mlx_vlm_train_command(config, tmp_path / "data", tmp_path / "run")
     assert "--train-on-completions" not in command
-    assert "--gradient-accumulation-steps" not in command
+    assert command[command.index("--grad-accum") + 1] == "1"
     assert "--lr-schedule" not in command
     assert "--resume-adapter-file" not in command
+    args = lora_runner.parse_args(command[3:])
+    assert args.grad_accum == 1
 
 
 def test_build_mlx_vlm_train_command_emits_resume_adapter_file(tmp_path: Path):
@@ -322,7 +442,7 @@ def test_run_mlx_vlm_lora_sft_with_mock_runner(tmp_path: Path):
     def fake_runner(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         calls.append(command)
         assert kwargs == {"capture_output": True, "text": True, "check": False}
-        output_path = Path(command[command.index("--output-path") + 1])
+        output_path = Path(command[command.index("--out-dir") + 1])
         output_path.mkdir(parents=True, exist_ok=True)
         (output_path / "adapters.safetensors").write_bytes(b"adapter weights")
         return subprocess.CompletedProcess(
