@@ -1,6 +1,6 @@
 # Arizona Discovery Findings
 
-Public findings from the Earthmark v2 Arizona scan: a resumable coarse-to-fine run over 9 priority corridors using 0.5 m 3DEP lidar terrain and NAIP aerial imagery, with a locked dual-stream proposer, a local 3B VLM critic, a deterministic metric/GIS veto stack, and a sealed evidence ledger.
+Phase 1 findings from the Earthmark v2 Arizona scan: the first regional deployment of Earthmark's global open LiDAR archaeology pipeline, a resumable coarse-to-fine run over 9 priority corridors using 0.5 m 3DEP lidar terrain and NAIP aerial imagery, with a locked dual-stream proposer, a local 3B VLM critic, a deterministic metric/GIS veto stack, and a sealed evidence ledger.
 
 > **Verification caveat.** A candidate that is unmatched against our public site index is a **hypothesis**, not a confirmed undiscovered site. Each candidate remains unverified until qualified archaeologists and the appropriate state/tribal heritage authorities review it and conduct a field check. Remote-sensing geometry alone cannot establish cultural origin, age, or significance.
 
