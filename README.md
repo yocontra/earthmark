@@ -6,6 +6,8 @@ Physics-first discovery of ancestral archaeological earthworks in the US Southwe
 
 Earthmark v2 replaces the v1 1 m patch-classifier pilot with a deterministic, physics-first five-stage pipeline: fixed-metric terrain encoding, cross-view self-supervised pretraining, a dual-stream GeoFM proposer, a zero-ML physics/GIS veto stack, a local multi-witness VLM critic, and a sealed evidence ledger. The pre-v2 codebase is archived at Git tag `v1` (commit `e23081c`).
 
+**Arizona discovery findings:** see [`FINDINGS.md`](FINDINGS.md) for the 9-corridor Arizona scan summary and the 25-plate, 6-panel visual proof gallery (14 top unmatched candidates, 8 public known-site confirmations, and 3 audited modern/natural false positives).
+
 ## Architecture
 
 | Stage | Responsibility | Modules |
@@ -50,21 +52,27 @@ earthmark ingest-sw --out <dir>
 earthmark refresh-vectors --test-manifest <path>
 earthmark run-eval --checkpoint <path> --test-manifest <path> --out <dir>
 earthmark eval --pred <path> --ref <path> --out <path>
+earthmark scan --checkpoint <path> --out <dir>
+earthmark scan-az --proposer-checkpoint <path> --out-dir <dir>
+earthmark build-report --scan-dir <dir> --out <dir>
 earthmark export-release --proposer-checkpoint <path> --out <dir> --repo-id <id> --version <version>
 ```
 
 `planted-bench` is the calibration gate that must pass before field or human review. See [`docs/TRAINING.md`](docs/TRAINING.md) for the local training playbook and budget.
 
-## Verified Benchmarks (`v1` vs `v2.0.0`, `sw_v2_run8`)
+## Verified Benchmarks (`v1`, `v2.0.0`, and locked `proposer_soup_a80`)
 
-Metrics below are copied from the bundled `eval_report.json` for release `earthmark-v2-sw-d1`; none are rounded beyond the reported precision.
+Metrics below are copied from the bundled `eval_report.json` for release `earthmark-v2-sw-d1` (`sw_v2_run8`) and from the locked `proposer_soup_a80` evaluation summary; none are rounded beyond the reported precision.
 
 | Evaluation | Scope | Verified result |
 | --- | --- | --- |
 | Frozen held-out `sw_test_v2` | `22` public SW ruins + `14` negative controls, `@0.115`, `Qwen2.5-VL-3B-Instruct-4bit` LoRA | Recall `0.455` (95% CI `[0.273, 0.636]`, `24.6x` vs `v1` `0.0185`); precision `0.588` (95% CI `[0.416, 0.833]`, `490x` vs `v1` `0.0012`); `P@10 = 0.700`; `8.72 FP/km²` (`12/14` negative controls rejected); `19/19` valid critic verdicts (`0/19` inconsistent) |
+| Locked ensemble `proposer_soup_a80` (`0.8 * run11 + 0.2 * run12`) + `run8` 3B critic | Held-out `sw_test_v2` (`22` public SW ruins + `14` negatives) and size-stress `sw_test_v3_512` | `sw_test_v2`: recall `63.6%` (`14/22`), post-critic precision `63.6%` (`14/22`), `AUROC = 0.9091`, `P@10 = 1.000`, `8.72 FP/km²`; `sw_test_v3_512`: recall `45.5%` (`10/22`), `AUROC = 0.8929` |
 | Secondary held-out `sw_real` | `4` ruins + `6` negative controls, `@0.115` | Recall `0.500`; precision `1.000` (`P@10 = 1.000`); `4/4` valid critic verdicts (`0/4` inconsistent) |
 | Stage 1B proposer | `VAL` (`n=40`, NAIP-matched) and `sw_test_v2`; shift equivariance; `planted-bench` | `VAL` `dual_auc = 0.785` / `terrain_auc = 0.782`; `sw_test_v2` `dual_auc = 0.799` / `terrain_auc = 0.789` (`8.7x` median separation `0.244` vs `0.028`); shift equivariance (`+48, +48` px) `0.748–0.944` across `6` public ruins; `planted-bench` (`size=512`) `0/18` (`0.0%`) decoys, `5/8` (`62.5%`) in `>=5` medium density (`stone_ring`, `rectangular_compound`, `mound` at `100%` precision; negative-relief `linear_canal` conservatively suppressed) |
 | Stage 3 critic | `Qwen2.5-VL-3B-Instruct-4bit` language LoRA; Eval C | `val_loss = 0.0713`; `val_token_accuracy = 97.48%`; `peak_memory = 6.11 GB` (runs on 16 GB Apple Silicon Macs); Eval C (`36` held-out plates, zero `score=` leak) `auroc_arch_score = 0.900`, `auroc_prob = 0.858`, `0/35` inconsistent (`35/36` valid JSON; 1 synthetic-peak fallback failure on `neg_urban_phx`, while end-to-end `eval_v2` achieved `19/19` valid including `neg_urban_phx`) |
+
+The locked `proposer_soup_a80` ensemble (`0.8 * sw_v2_run11 + 0.2 * sw_v2_run12`) is reported alongside the `v2.0.0` (`sw_v2_run8`) release benchmark: on `sw_test_v2` it raises recall to `63.6%` (`14/22`) and post-critic precision to `63.6%` (`14/22`) while keeping the same `8.72 FP/km²` negative-control rate. The published `v2.0.0` release artifacts are unchanged.
 
 ## Release Bundle & HuggingFace Upload
 
@@ -94,6 +102,7 @@ Region metadata and role-labelled AOIs live in [`configs/regions/us_southwest.ya
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — five-stage pipeline, exact modules, bands, vetoes, and evaluation contracts.
 - [`docs/TRAINING.md`](docs/TRAINING.md) — M2 Max training playbook, cache budget, splits, VLM LoRA fine-tuning, verified `sw_v2_run8` recipe, and Phase 2 transfer sources.
+- [`FINDINGS.md`](FINDINGS.md) — Arizona Discovery Findings & 6-Panel Visual Proof Gallery: 9-corridor scan summary, `25` audited 6-panel plates in `docs/findings/plates/`, public known-site confirmations, and ethical/redaction notes.
 
 ## License
 
