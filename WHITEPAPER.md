@@ -1,11 +1,11 @@
-# Earthmark v2: A Physics-First Dual-Stream and VLM-Critic Pipeline for Airborne LiDAR Discovery of Ancestral Earthworks in the Arid US Southwest
+# Earthmark v2: A Fixed-Metric Dual-Stream and VLM-Critic Pipeline for Airborne LiDAR Discovery of Ancestral Earthworks in the Arid US Southwest
 
 **Authors:** Earthmark Contributors  
 **Date:** December 2026  
 **arXiv categories:** `cs.CV` (primary), `cs.LG`, Archaeological Remote Sensing  
 **Code:** <https://github.com/yocontra/earthmark> (Apache-2.0; `v1` tag `e23081c`)  
 **Release:** `earthmark/earthmark-v2-sw-d1` (`v2.0.0`, 487 MB, 13 files, `SHA256SUMS.txt`)  
-**Documentation:** `README.md`, `FINDINGS.md`, `docs/ARCHITECTURE.md`, `docs/TRAINING.md`  
+**Documentation:** `README.md`, `FINDINGS.md`  
 **Data sources:** USGS 3DEP LiDAR, USDA NAIP RGB, OpenStreetMap / Overpass vectors, preserved public site labels
 
 > **Ethics & Redaction notice.** This manuscript reports restricted-index matches only in aggregate. No restricted site name, identifier, coordinate, or plate is published. Restricted matches encountered during scanning are withheld before aggregation and catalog export. An unmatched candidate is a remote-sensing hypothesis — not a confirmed archaeological site — and remote-sensing geometry alone cannot establish cultural origin, age, or significance. Publication of any candidate requires review by qualified archaeologists and coordination with the appropriate state, federal, and tribal heritage authorities.
@@ -14,7 +14,7 @@
 
 ## Abstract
 
-We present Earthmark v2, a fully local, auditable five-stage pipeline for discovering ancestral archaeological earthworks in airborne LiDAR over the arid US Southwest. Earthmark v1 was a negative result: a 1 m LiDAR patch-classifier pilot achieved site-disjoint recall of `0.0185` and precision proxy of `0.0012`, blocked by extreme label scarcity and shortcut-prone negative terrain. Earthmark v2 changes the substrate rather than tuning that model. It encodes each 0.5 m tile into a fixed-metric, eight-band terrain stack with no per-tile stretching; pretrains a cross-view DINO terrain encoder; trains a terrain-primary dual-stream (`convnext_small` + `resnet18`) proposer with a gated residual aerial path, `0.65` aerial dropout, Tversky + weighted BCE + 25×25-dilated negative-peak suppression; filters every candidate through a zero-ML deterministic physics and GIS veto stack; renders 768×512 six-panel diagnostic plates for a local `Qwen2.5-VL-3B-Instruct-4bit` LoRA critic with score-free context and JSON-schema-constrained decoding; and seals surviving evidence in a SHA-256 ledger with a resumable statewide scanner and Discovery Explorer.
+We present Earthmark v2, a fully local, auditable five-stage pipeline for discovering ancestral archaeological earthworks in airborne LiDAR over the arid US Southwest. Earthmark v1 was a negative result: a 1 m LiDAR patch-classifier pilot achieved site-disjoint recall of `0.0185` and precision proxy of `0.0012`, blocked by extreme label scarcity and shortcut-prone negative terrain. Earthmark v2 changes the substrate rather than tuning that model. It encodes each 0.5 m tile into a fixed-metric, eight-band terrain stack with no per-tile stretching; pretrains a cross-view DINO terrain encoder; trains a terrain-primary dual-stream (`convnext_small` + `resnet18`) proposer with a gated residual aerial path, `0.65` aerial dropout, Tversky + weighted BCE + 25×25-dilated negative-peak suppression; passes every candidate through a zero-ML deterministic metric and GIS veto stack; renders 768×512 six-panel diagnostic plates for a local `Qwen2.5-VL-3B-Instruct-4bit` LoRA critic with score-free context and JSON-schema-constrained decoding; and seals surviving evidence in a SHA-256 ledger with a resumable statewide scanner and Discovery Explorer.
 
 On the frozen 22-ruin, 14-negative-control `sw_test_v2` benchmark, the v2.0.0 release (`sw_v2_run8`) achieves recall `0.455` (95% CI `[0.273, 0.636]`), precision `0.588` (`[0.416, 0.833]`), AUROC `0.799`, and `8.72` negative-control false positives per km² (`12/14` negative controls rejected) — `24.6×` v1 recall and `490×` v1 precision. A zero-training linear model soup `θ_soup = 0.8·θ_run11 + 0.2·θ_run12` (`soup_a80`) reaches Stage 1B+2 recall `0.636` (`14/22`) and precision `0.609` (`14/23`), AUROC `0.9091`, and same negative-control rate; adding the run8 critic yields post-critic recall and precision `0.636` (`14/22`) with `25/25` valid critic verdicts. On the 512 px size-stress benchmark `sw_test_v3_512`, `soup_a80` reaches recall `0.455` (`10/22`) and AUROC `0.8929`. In a blind statewide Arizona deployment over nine priority corridors (`2,187` tiles, `109.73 km²` of 0.5 m LiDAR footprint), the pipeline produced `441` deduplicated novel candidates, `14` blind public known-site confirmations within a `150 m` match radius, `75` high-confidence candidates (`critic_arch_prob ≥ 0.80`), and `2` restricted-index matches reported only in aggregate and withheld. We document failure modes — untagged quarries, missing OSM railways, agricultural rows, a 256→512 px scale gap, NAIP `502/504` outages, and wide confidence intervals at `n = 22` — and provide a heritage-safe reproducibility contract.
 
@@ -26,7 +26,7 @@ On the frozen 22-ruin, 14-negative-control `sw_test_v2` benchmark, the v2.0.0 re
 
 Airborne LiDAR has transformed archaeological prospection by revealing low-relief earthworks beneath canopy and scrub [1,5,6]. The arid US Southwest poses a distinct set of challenges: masonry pueblos and fieldhouses survive as low stone wall alignments only `0.2–3.0 m` high; the same terrain contains abundant natural basalt rims, mesas, washes, and modern ranching, mining, agricultural, and transportation earthworks; public site inventories are sparse, imbalanced, and partly restricted; and NAIP optical imagery often hides stone architecture beneath desert scrub. A detector that succeeds by painting large foreground blobs or by exploiting modern vector context will fail on both scientific and heritage-protection grounds.
 
-Earthmark treats detection as a staged evidence problem. Physics-derived relief encodings, deterministic vetoes, and site-disjoint protocol run before any learned or multimodal verdict, and every accepted record is sealed into a tamper-evident ledger. The pipeline is designed to run entirely on local Apple Silicon (MPS/MLX) so that restricted site data need not leave the workstation.
+Earthmark treats detection as a staged evidence problem. Fixed-metric relief encodings, deterministic vetoes, and a site-disjoint protocol run before any learned or multimodal verdict, and every accepted record is sealed into a tamper-evident ledger. The pipeline runs entirely on local Apple Silicon (MPS/MLX) so restricted site data need not leave the workstation.
 
 ### 1.2 The Earthmark v1 negative result
 
@@ -37,7 +37,7 @@ The archived v1 release (git tag `v1`, commit `e23081c`) was a 1 m LiDAR Arizona
 1. **Fixed-metric terrain encoding.** A deterministic, no-stretch eight-band 0.5 m stack (`lrm_2m`, `lrm_6m`, `lrm_15m`, positive/negative openness, sky-view factor, slope, log support) plus 8-diameter detrended radial cross-sections with explicit closure, rim relief, slope, and relief statistics.
 2. **Cross-view terrain SSL and dual-stream fusion.** DINO-CV pretraining with complementary band masking, followed by a terrain-primary `DualStreamProposer` with gated tanh residual aerial fusion (`aerial_residual_scale = 0.35`), `AERIAL_DROPOUT = 0.65`, and an inference terrain floor.
 3. **Sparse-segmentation objective and anti-blob decoding.** Weighted BCE (`pos_weight = 3.5` default; `5.0` in run12), Tversky (`α = 0.45`, `β = 0.55` default; `0.40/0.60` in run12), cross-entropy, and a `25×25`-dilated top-64 negative-peak loss, with two-pass tight-peak decoding (`60%`/`72%`) and four-view D4 TTA.
-4. **Zero-ML physics and GIS vetoes.** Deterministic ground-support, unpadded box-support void, D8 thalweg, seam/striping, vector-buffer, relief, cliff, and closure checks, plus corridor-level Overpass prefetch and a per-mirror circuit breaker.
+4. **Zero-ML metric and GIS vetoes.** Fixed-metric relief, ground-support, unpadded box-support void, D8 thalweg, seam/striping, vector-buffer, relief, cliff, and closure checks, plus corridor-level Overpass prefetch and a per-mirror circuit breaker.
 5. **Local VLM critic with score-free context.** 768×512 six-panel plates, strict five-hypothesis JSON verdicts, completion-only LoRA SFT via a native `mlx-vlm` runner, JSON-schema constrained decoding, and cached verdicts under a 20 GB MLX memory cap (inside a ≤24 GB unified-memory envelope).
 6. **Auditable statewide deployment and heritage safeguards.** SHA-256-sealed evidence ledger, resumable coarse-to-fine scanner, Discovery Explorer, strict aggregate-only redaction of restricted matches, and full CLI/data/checksum reproducibility.
 
@@ -55,7 +55,7 @@ Local Relief Models — band-passed residual relief at an explicit metric scale 
 
 ### 2.3 Self-supervised geospatial representation learning
 
-DINO established self-distillation with a momentum teacher, centered/sharpened teacher targets, and multi-view augmentation for label-free visual pretraining [6]. DINOv2 showed that such self-supervised features transfer broadly across dense prediction tasks [16], motivating local terrain pretraining. Earthmark's DINO-CV variant adapts ConvNeXt-Small [7] to eight terrain channels and constructs complementary masked views aligned to the physics bands (`lrm_6m` and `support_log` remain shared), so the encoder learns cross-band consistency rather than relying on a single cue.
+DINO established self-distillation with a momentum teacher, centered/sharpened teacher targets, and multi-view augmentation for label-free visual pretraining [6]. DINOv2 showed that such self-supervised features transfer broadly across dense prediction tasks [16], motivating local terrain pretraining. Earthmark's DINO-CV variant adapts ConvNeXt-Small [7] to eight terrain channels and constructs complementary masked views aligned to the metric bands (`lrm_6m` and `support_log` remain shared), so the encoder learns cross-band consistency rather than relying on a single cue.
 
 ### 2.4 Dual-stream fusion
 
@@ -86,11 +86,11 @@ The D1 target region is the US Southwest (Arizona and Four Corners), configured 
 - **OpenStreetMap veto vectors** queried through Overpass for five families: roads, buildings, water, powerlines, and mines. Archaeological-tagged buildings (`building=ruins`, `ruins=yes`, or `historic` in `{ruins, archaeological_site, fort, monument, memorial, heritage}`) and non-vehicular highway types (footway, path, steps, track, cycleway, etc.) are excluded from veto layers so that archaeological features and trails are not vetoed as modern structures.
 - **Preserved public site catalog** `data_v2/preserved_v1_labels/known_sites.json` contains `2,118` records: `2,092` public and `26` restricted. It supplies training positives, building-type hard negatives (`903` building records), and the blind known-match index. Restricted records are used only for withholding logic and are never published.
 
-**Rasterization and catalog composition.** EPT/LAZ DFM rasters are written at `0.5 m` with inverse-distance interpolation and separate ground-return counts; valid DEM fraction must be at least `0.50` (`EPT_MIN_VALID_FRACTION`), remaining NaNs are nearest-filled, and support is counts per m² (`EPT_MIN_VALID_FRACTION = 0.5`; `PDAL_BOUNDS_PAD_M = 8`). The catalog spans source fields `nrhp` (`1,139`), `public` (`696`), `osm` (`257`), and small reviewed/provisional subsets; type counts include `903 building`, `600 unknown_structure`, `165 archaeological_site`, `129 structure`, `54 district`, `49 site`, and `21 pueblo_room_block`, alongside petroglyph and cliff-dwelling classes. Positive training types are restricted to `archaeological_site`, `pueblo_room_block`, `hilltop_fort_or_wall`, `settlement`, `ruins`, `fortification`, `site`, `district`, and `label_cluster`; `building` records feed hard negatives.
+**Rasterization and catalog composition.** EPT/LAZ DFM rasters are written at `0.5 m` with inverse-distance interpolation and separate ground-return counts; `EPT_MIN_VALID_FRACTION = 0.5` requires at least `0.50` valid DEM, remaining NaNs are nearest-filled, and support is counts per m² (`PDAL_BOUNDS_PAD_M = 8`). The catalog spans source fields `nrhp` (`1,139`), `public` (`696`), `osm` (`257`), and small reviewed/provisional subsets; type counts include `903 building`, `600 unknown_structure`, `165 archaeological_site`, `129 structure`, `54 district`, `49 site`, and `21 pueblo_room_block`, alongside petroglyph and cliff-dwelling classes. Positive training types are restricted to `archaeological_site`, `pueblo_room_block`, `hilltop_fort_or_wall`, `settlement`, `ruins`, `fortification`, `site`, `district`, and `label_cluster`; `building` records feed hard negatives.
 
 ### 3.2 Split construction and leakage control
 
-Training and evaluation use site-disjoint splits with fail-closed verification (`assert_site_disjoint` raises if any `site_id` appears in more than one split). The frozen evaluation manifests each hold `22` public ruins and `14` negative controls:
+Training and evaluation use site-disjoint splits with fail-closed verification (`assert_site_disjoint` raises if any `site_id` appears in more than one split). The frozen evaluation manifests hold `22` public ruins and `14` negative controls at the two primary scales, and `4` ruins / `6` controls for `sw_real`:
 
 | Manifest | Tile span | Ruins | Neg. controls | Footprint | Notes |
 | --- | --- | ---: | ---: | ---: | --- |
@@ -136,7 +136,7 @@ flowchart LR
 
 ### 4.1 Stage 0: Fixed-metric terrain encoding and cross-sections
 
-For a filled DEM `z` (metres), the eight bands occupy `[0, 1]` with fixed physics constants (`FixedMetricConfig`) and no per-tile rescaling. With Gaussian low-pass `G_σ` (`σ = scale/2`, truncation at `±scale`), the signed local-relief bands are
+For a filled DEM `z` (metres), the eight bands occupy `[0, 1]` with fixed metric constants (`FixedMetricConfig`) and no per-tile rescaling. With Gaussian low-pass `G_σ` (`σ = scale/2`, truncation at `±scale`), the signed local-relief bands are
 
 $$b_k = 0.5 + 0.5\,\mathrm{clip}\!\left(\frac{z - G_{\sigma_k}(z)}{c_k},-1,1\right),\qquad (s_k,c_k)\in\{(2,1.5),(6,3.0),(15,6.0)\}\ \mathrm{m},$$
 
@@ -166,7 +166,7 @@ $$\mathcal{L}_{\mathrm{Tversky}} = 1 - \frac{\sum p y + 1}{\sum p y + \alpha\sum
 
 $$\mathcal{L} = \mathrm{BCE}_\gamma + 1.0\,\mathcal{L}_{\mathrm{Tversky}} + 1.0\,\mathcal{L}_{\mathrm{CE}} + w_{\mathrm{peak}}\mathcal{L}_{\mathrm{peak}},\qquad w_{\mathrm{peak}} = 0.45,\ \gamma = 0.0.$$
 
-The negative-peak term takes `max_pool2d(y, 25, stride=1, padding=12)`, keeps background pixels where the dilated target `< 0.5`, selects the top `64` foreground logits per tile, and applies BCE against zero. It runs on every tile by default (`neg_tiles_only=False`), suppressing localized false blobs on both positive and negative tiles while the `25×25` buffer leaves nearby ruin walls unpenalized. Run12 recorded overrides: `pos_weight = 5.0`, `neg_peak_weight = 0.35`, `Tversky α/β = 0.40/0.60`. Run8 trained `298` train / `40` validation tiles, `35` epochs, `2` hard-negative rounds, `8` mined hard negatives, `48` planted augmentations, `2450` steps, `best_val_loss = 1.0950`, and calibrated threshold `0.115`.
+The negative-peak term takes `max_pool2d(y, 25, stride=1, padding=12)`, keeps background pixels where the dilated target `< 0.5`, selects the top `64` foreground logits per tile, and applies BCE against zero. It runs on every tile by default (`neg_tiles_only=False`), suppressing localized false blobs on both positive and negative tiles while the `25×25` buffer leaves nearby ruin walls unpenalized. Run12 overrode `pos_weight = 5.0`, `neg_peak_weight = 0.35`, and `Tversky α/β = 0.40/0.60`. Run8 trained `298` train / `40` validation tiles, `35` epochs, `2` hard-negative rounds, `8` mined hard negatives, `48` planted augmentations, `2,450` steps, `best_val_loss = 1.0950`, and calibrated threshold `0.115`.
 
 **Training recipes.** The three proposer runs differ in initialization, data volume, and loss overrides; values are read from each run's `history.json`.
 
@@ -184,7 +184,7 @@ $$\theta_{\mathrm{soup}}(\alpha) = \alpha\,\theta_{\mathrm{run11}} + (1-\alpha)\
 
 The released `proposer_soup_a80.pt` uses `α = 0.8` (`0.8·run11 + 0.2·run12`) and was selected on VAL (`qualifies = true` only for `a80`).
 
-### 4.3 Stage 2: Zero-ML deterministic physics and GIS veto stack
+### 4.3 Stage 2: Zero-ML deterministic metric and GIS veto stack
 
 `VetoStack` is deterministic and emits a `VetoDecision(passed, reasons, metrics)`. Default thresholds (`VetoThresholds`) are:
 
@@ -200,7 +200,7 @@ The released `proposer_soup_a80.pt` uses `α = 0.8` (`0.8·run11 + 0.2·run12`) 
 | Cliff | `mean_slope_deg > 38.0°` | `cliff_slope` |
 | Enclosure closure | `closure_ratio < 0.25` when `require_closure` | `low_enclosure_closure` |
 
-The **unpadded box-support void veto** slices the raw support raster to the decoded box bounds using `floor(y_min)…ceil(y_max)` and `floor(x_min)…ceil(x_max)` with no padding; coverage must reach `0.75` at `0.25 pts/m²` per cell. This catches partial ground-return voids inside a candidate that padding or interpolation would dilute. Support coverage is evaluated on both the local window and this unpadded footprint.
+The **unpadded box-support void veto** slices the raw support raster to decoded box bounds using `floor(y_min)…ceil(y_max)` and `floor(x_min)…ceil(x_max)` with no padding; coverage must reach `0.75` at `0.25 pts/m²` per cell. This catches partial ground-return voids inside a candidate that padding or interpolation would dilute, and coverage is checked on both the local window and this unpadded footprint.
 
 `detect_seam_and_striping` computes the seam metric as the largest row/column median absolute step minus the median background step, and the striping ratio by fitting and removing a least-squares plane, applying a 2D Hann window, and comparing the peak high-frequency axial FFT magnitude (excluding axial frequencies below `max(4, dim // 6)`) with the mean off-axis magnitude (`freq_x > 0` and `freq_y > 0`), so sloped terrain and circular stone rings are not mistaken for stripes. The D8 flow limit allows closed ring-shaped basins by setting the thalweg threshold to at least `1.5` times the candidate disk area. Vector tests use `STRtree` intersection against buffered points.
 
@@ -267,7 +267,7 @@ The soup evaluation (`soup_eval_summary.json`) scans the interpolation weight an
 | 0.6 | 0.75 | 0.130 | 0.7650 | 0.80 | 0.0193 | 0.8961 | 1.00 | 0.0349 | 1 | 0.8701 | 0.80 | 0.0652 | 5 |
 | 0.5 | 0.0 | 0.165 | 0.7750 | 0.80 | 0.0127 | 0.8799 | 0.90 | 0.0254 | 0 | 0.8539 | 0.80 | 0.0498 | 1 |
 
-The frontier is honest about trade-offs: lower α (`0.5`) yields the lowest VAL negative-tile median (`0.0127`), fewest giant boxes (`0` on v2; `1` on v3), and the highest VAL AUROC (`0.775`), but loses true positives (`14` TP at `τ=0.165` vs `16` for `a80` at `τ=0.10`) and drops v2 AUROC to `0.8799`. `a80` preserves the strongest test AUROC and tile-level P@10 on both test sets while keeping the same negative-control rate as v2.0.0.
+The frontier shows clear trade-offs: lower α (`0.5`) yields the lowest VAL negative-tile median (`0.0127`), fewest giant boxes (`0` on v2; `1` on v3), and the highest VAL AUROC (`0.775`), but loses true positives (`14` TP at `τ=0.165` vs `16` for `a80` at `τ=0.10`) and drops v2 AUROC to `0.8799`. `a80` preserves the strongest test AUROC and tile-level P@10 on both test sets while keeping the same negative-control rate as v2.0.0.
 
 **Selected `a80` anti-blob and localization diagnostics** (from `soup_eval_summary.json`, `floor_0.0`):
 
@@ -301,7 +301,7 @@ The frontier is honest about trade-offs: lower α (`0.5`) yields the lowest VAL 
 
 ## 6. Blind Statewide Arizona Deployment (`109.73 km²`, 9 Priority Corridors)
 
-The locked `proposer_soup_a80` ensemble, run8 3B critic, physics/GIS veto stack, and sealed evidence ledger scanned nine public priority corridors with `0.5 m` 3D EPT LiDAR, NAIP, and Overpass vectors. Cells are `512 px` at `448 px` stride (`224 m` step), giving per-cell footprint `0.050176 km²`; `2,187` cells therefore cover **`109.734912 km²`** (`109.73 km²`). Recorded corridor thresholds ranged from `0.085` to `0.20`, critic min probability `0.65`, and known-match radius `150 m`.
+The locked `proposer_soup_a80` ensemble, run8 3B critic, deterministic metric/GIS veto stack, and sealed evidence ledger scanned nine public priority corridors with `0.5 m` 3D EPT LiDAR, NAIP, and Overpass vectors. Cells are `512 px` at `448 px` stride (`224 m` step), giving per-cell footprint `0.050176 km²`; `2,187` cells therefore cover **`109.734912 km²`** (`109.73 km²`). Recorded corridor thresholds ranged from `0.085` to `0.20`, critic min probability `0.65`, and known-match radius `150 m`.
 
 ### 6.1 Nine-corridor quantitative results
 
@@ -388,7 +388,7 @@ All stages run locally on an Apple Silicon M2 Max laptop with `64 GB` unified RA
 
 **Scale gap.** Moving from `256 px` (`128 m`) to `512 px` (`256 m`) tiles degrades `soup_a80` from AUROC `0.9091` to `0.8929`, recall from `0.636` to `0.455`, precision from `0.609` to `0.132`, and doubles giant decoded boxes (`big_gt_4k` `2 → 9`), while localization collapses (`peak ≤15 m` `7 → 2`) and negative-control FP rises `8.72 → 17.44 km⁻²`. Operating at `512 px` appears to dilute fixed-metric features relative to the learned receptive field; training or inference at the target scale, or scale-consistent multi-resolution training, is required before statewide claims are size-invariant.
 
-**Network and data availability.** NAIP `502/504` responses occur; the client retries transient statuses (`429,500,502,503,504`) up to three times with linear backoff, the scanner applies a `20 s` timeout, and terrain-only inference proceeds when NAIP is unavailable (`AERIAL_DROPOUT = 0.65` preserves terrain competence). Plate `r017075_c001886__c000` documents a complete `NAIP RGB Unavailable` card. EPT/ingest failures produce `77` error-state tiles across the nine corridors; these remain in the metric footprint but yield no candidate.
+**Network and data availability.** NAIP `502/504` responses occur; the client retries transient statuses (`429,500,502,503,504`) up to three times with linear backoff, applies a `20 s` scanner timeout, and falls back to terrain-only inference when NAIP is unavailable (`AERIAL_DROPOUT = 0.65` preserves terrain competence). Plate `r017075_c001886__c000` documents a complete `NAIP RGB Unavailable` card. EPT/ingest failures produce `77` error-state tiles across the nine corridors; these remain in the metric footprint but yield no candidate.
 
 **Critic instability and model drift.** Eval C shows a synthetic-heavy adapter collapsing (`auroc_prob = 0.5146`, `3` unique probabilities), while the run8 adapter reaches `0.8584`/`0.9003`. Later adapters (run11-v2, run12) recover partially (`0.6964`/`0.6769`) but remain below run8. The run8 Eval C had one fallback failure (`35/36` valid on `neg_urban_phx`), although end-to-end `eval_v2` produced `19/19` valid verdicts. Critic probabilities are decision aids, not calibrated archaeological probabilities.
 
@@ -404,7 +404,7 @@ All stages run locally on an Apple Silicon M2 Max laptop with `64 GB` unified RA
 
 **Critic context and prompt sensitivity.** The 3B critic is sensitive to SFT composition (`auroc_prob = 0.5146` for the synthetic-heavy adapter versus `0.8584` for run8). Removing detector score and class from context reduces direct anchoring, but plate rendering choices (hillshade azimuths, LRM window, panel layout) can still bias visual verdicts; prompt/plate ablations and site-disjoint probability calibration remain future work.
 
-**Phase 2 global transfer.** The codebase catalogues three external sources: `adaf_ireland` (ADAF Ireland, Apache-2.0, `exact_masks`), `chactun_maya` (Chactun Maya, CC BY 4.0, `exact_masks`), and `historic_england_aim_uk` (Historic England AIM, OGL, `public_external_weak`). Transfer to Ireland, the Maya lowlands, and the UK requires preserving source CRS, cleaning geometries, re-running site-disjoint splits and the planted-benchmark gate in each target region, and obtaining local heritage-authority permissions; no transfer claims are made here.
+**Phase 2 global transfer.** Three optional external transfer sources are catalogued: `adaf_ireland` (ADAF Ireland, Apache-2.0, `exact_masks`), `chactun_maya` (Chactún Maya, CC BY 4.0, `exact_masks`), and `historic_england_aim_uk` (Historic England AIM, OGL, `public_external_weak`). Transfer to Ireland, the Maya lowlands, and the UK requires preserving source CRS, cleaning geometries, re-running site-disjoint splits and the planted-benchmark gate in each target region, and obtaining local heritage-authority permissions; no transfer claims are made here.
 
 ---
 
@@ -440,7 +440,7 @@ earthmark export-release --proposer-checkpoint <path> --out <dir> --repo-id <id>
 
 Configuration is region-driven (`configs/regions/us_southwest.yaml`): `EPSG:32612`, `0.5 m`, `max_cache_gb = 4.0`, `52` AOIs across `test/val/train/negative_control`. Training uses `assert_site_disjoint` fail-closed checks, deterministic seeds (`seed = 42` default), and restores the best validation state. Critic verdicts are cached by SHA-256 over plate bytes, backend, model, adapter, and context; evidence seals recompute and fail closed on tamper. `earthmark export-release` writes `SHA256SUMS.txt`; `verify_release_checksums("release/earthmark-v2-sw-d1")` or `sha256sum -c SHA256SUMS.txt` verifies the `487 MB`, `13`-file bundle. `make check` runs `ruff check src tests`, `ty check`, and `ruff format --check src tests`; `make test` runs `pytest -q`.
 
-**Licensing and attribution.** Project code and release artifacts are Apache-2.0 (`LICENSE`, `THIRD_PARTY_LICENSES.md`). USGS 3DEP LiDAR/DEM products and USDA NAIP imagery are U.S. federal public-domain datasets; OpenStreetMap data are © OpenStreetMap contributors under ODbL. External transfer catalogs are listed in `src/earthmark/sources/transfer.py` with their own terms: `adaf_ireland` (Apache-2.0), `chactun_maya` (CC BY 4.0), and `historic_england_aim_uk` (OGL, weak external supervision). The critic base model is used through local MLX-VLM; users must comply with the upstream model license when redistributing adapters.
+**Licensing and attribution.** Project code and release artifacts are Apache-2.0 (`LICENSE`, `THIRD_PARTY_LICENSES.md`). USGS 3DEP LiDAR/DEM products and USDA NAIP imagery are U.S. federal public-domain datasets; OpenStreetMap data are © OpenStreetMap contributors under ODbL. Optional external transfer catalogs (`src/earthmark/sources/transfer.py`) carry their own terms: `adaf_ireland` (Apache-2.0), `chactun_maya` (CC BY 4.0), and `historic_england_aim_uk` (OGL, weak external supervision). The critic base model is used through local MLX-VLM; users must comply with the upstream model license when redistributing adapters.
 
 **Data and artifact links.** Code: <https://github.com/yocontra/earthmark>; release bundle: `earthmark/earthmark-v2-sw-d1` (`v2.0.0`); USGS 3DEP: <https://www.usgs.gov/3d-elevation-program>; USDA NAIP: <https://www.fsa.usda.gov/resources/data-and-reports/national-agriculture-imagery-program-naip>; OSM Overpass: <https://overpass-api.de>. Artifact provenance for every number in this manuscript: `runs_v2/sw_v2_run8/eval_report.json`, `runs_v2/sw_v2_soup_11_12/*/eval_summary.json` and `soup_eval_summary.json`, `runs_v2/sw_v2_run11/*/eval_summary.json`, `runs_v2/sw_v2_run12/*/eval_summary.json`, `runs_v2/az_scan_*/discoveries.json`, and `runs_v2/az_statewide_explorer/discoveries_combined.json`.
 

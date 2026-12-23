@@ -10,9 +10,9 @@ downstream redistributors must verify the current upstream terms.
 | USGS 3DEP / The National Map | public domain | unlabeled terrain and DEMs |
 | USDA NAIP | public domain | aerial imagery |
 | OpenStreetMap | ODbL | veto vectors and hard negatives |
-| ADAF Ireland | Apache-2.0 | transfer source with exact masks |
-| Chactún Maya lidar/masks, Figshare DOI `10.6084/m9.figshare.22202395` | CC BY 4.0 | transfer source with exact masks |
-| Historic England Aerial Investigation Mapping | Open Government Licence v3.0 | weak external labels |
+| ADAF Ireland | Apache-2.0 | optional external transfer source (`exact_masks`); not bundled in this repo |
+| Chactún Maya lidar/masks, Figshare DOI `10.6084/m9.figshare.22202395` | CC BY 4.0 | optional external transfer source (`exact_masks`); not bundled in this repo |
+| Historic England Aerial Investigation Mapping | Open Government Licence v3.0 | optional external transfer source (`public_external_weak`); not bundled in this repo |
 
 ## Models and code
 
