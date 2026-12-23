@@ -1,6 +1,6 @@
 # Arizona Discovery Findings
 
-Public findings from the Earthmark v2 Arizona scan: a resumable coarse-to-fine discovery run over 9 priority corridors using 0.5 m 3DEP lidar terrain and NAIP aerial imagery, with a locked dual-stream proposer (`proposer_soup_a80`, `0.8 * run11 + 0.2 * run12`), a local 3B VLM critic (`run8`), a deterministic physics/GIS veto stack, and a sealed evidence ledger.
+Public findings from the Earthmark v2 Arizona scan: a resumable coarse-to-fine run over 9 priority corridors using 0.5 m 3DEP lidar terrain and NAIP aerial imagery, with a locked dual-stream proposer, a local 3B VLM critic, a deterministic metric/GIS veto stack, and a sealed evidence ledger.
 
 > **Verification caveat.** A candidate that is unmatched against our public site index is a **hypothesis**, not a confirmed undiscovered site. Each candidate remains unverified until qualified archaeologists and the appropriate state/tribal heritage authorities review it and conduct a field check. Remote-sensing geometry alone cannot establish cultural origin, age, or significance.
 
@@ -11,7 +11,7 @@ The 9-corridor Arizona scan covered `2,187` tiles (`109.73 km²` of 0.5 m lidar 
 - `441` deduplicated novel candidates (unmatched against the preserved public site index)
 - `14` deduplicated public known-site confirmations (within the 150 m known-match radius)
 - `75` high-confidence candidates (`critic_arch_prob >= 0.80`)
-- `2` restricted-index matches, withheld and reported **in aggregate only** — no restricted site names or coordinates appear in this report
+- `2` restricted-index matches, withheld and reported **in aggregate only**; no restricted site names or coordinates appear in this report
 
 This document presents `25` auditable 6-panel plates in three groups:
 
@@ -40,20 +40,20 @@ Read directly from `runs_v2/az_scan_*/discoveries.json` and `runs_v2/az_statewid
 Footnotes:
 
 - Area is `cells × (448 px stride × 0.5 m)² = cells × 0.050176 km²`; per-row areas are rounded, while the exact footprint is `109.734912 km²`. Tonto Pilot completed with `196` critic rejections and `0` surviving novel candidates; corridor runs also recorded `77` error-state tiles in total, which contribute to the footprint but not to candidate counts.
-- `*` Per-corridor counts are from each `az_scan_<corridor>/discoveries.json` summary and are **before** cross-corridor deduplication. The statewide deduplicated totals (`441` novel, `14` known, `75` high-confidence, `2` restricted redacted) come from `discoveries_combined.json`; per-scan high-confidence counts sum to `81`.
+- `*` Per-corridor counts come from each `az_scan_<corridor>/discoveries.json` summary and are **before** cross-corridor deduplication. Statewide deduplicated totals (`441` novel, `14` known, `75` high-confidence, `2` restricted redacted) come from `discoveries_combined.json`; per-scan high-confidence counts sum to `81`.
 - `High-confidence` means the critic archeology probability is `>= 0.80`.
 
 ## How to read the 6-panel plates
 
-Each plate is a dark-theme diagnostic rendering used by the critic and for human audit. Panels are arranged 2 rows × 3 columns:
+Each plate is a dark-theme diagnostic rendering used by the critic and for human audit, arranged 2 rows × 3 columns:
 
 | Panel | Row/column | What it shows | What to look for |
 | --- | --- | --- | --- |
-| **Fixed-Metric LRM 6 m** | top-left | Local Relief Model at a fixed 6 m metric scale, with terrain trend removed | Closed micro-relief rings, rectangular walls, terraces, and mounds that stand out from the surrounding terrain |
-| **Chiba Red Relief** | top-middle | Red-relief composite of slope and positive/negative openness | Raised rims and ridges versus depressions; a coherent ring/rectangle is stronger evidence than a single noisy edge |
+| **Fixed-Metric LRM 6 m** | top-left | Local Relief Model at a fixed 6 m metric scale, with terrain trend removed | Closed micro-relief rings, rectangular walls, terraces, and mounds standing out from surrounding terrain |
+| **Chiba Red Relief** | top-middle | Red-relief composite of slope and positive/negative openness | Raised rims and ridges versus depressions; a coherent ring/rectangle is stronger evidence than one noisy edge |
 | **Multi-Azimuth Hillshade** | top-right | Hillshade blended across multiple sun directions | Continuous walls, corners, roomblock edges, and terraces without directional shadow bias |
 | **NAIP RGB** | bottom-left | Aerial optical imagery (or an `Unavailable` card when NAIP was not retrieved) | Whether the feature is visible in color imagery; LiDAR-only expressions may be invisible under vegetation, soil, or lighting |
-| **Ground-Return Support Density** | bottom-middle | Lidar ground-return density in points/m² | Whether the anomaly is supported by real ground returns rather than interpolation across voids; sparse support lowers confidence |
+| **Ground-Return Support Density** | bottom-middle | Lidar ground-return density in points/m² | Whether real ground returns support the anomaly rather than interpolation across voids; sparse support lowers confidence |
 | **Detrended Radial Cross-Section** | bottom-right | Detrended relief (m) versus radial distance (m) from the candidate center | Symmetric rim/berm peaks around a central low or platform; closure and rim relief summarize whether the feature is a closed enclosure |
 
 Scores quoted below are read from the scan discoveries:
@@ -127,7 +127,7 @@ These are novel candidates (unmatched against the public site index). Descriptio
 
 - **WGS84:** `(34.196311, -112.096588)` · elevation `974.3 m` · class `enclosure` · radius `13.0 m`
 - **Scores:** proposer `0.669` · critic `0.71` · combined `0.475`
-- **Morphology:** Raised ~12 m rectilinear masonry lookout or promontory structure. Strong relief (`max |Δz| = 5.342 m`, mean rim relief `2.482 m`, closure `1.00`, mean slope `11.75°`) with `49.3 pts/m²` support. High vertical expression and steep rim make it a strong candidate for a built stone feature; field check needed to separate from natural rock outcrop or historic construction.
+- **Morphology:** Raised ~12 m rectilinear masonry lookout or promontory structure. Strong relief (`max |Δz| = 5.342 m`, mean rim relief `2.482 m`, closure `1.00`, mean slope `11.75°`) with `49.3 pts/m²` support. High vertical expression and a steep rim make it a strong built-stone candidate; field check needed to separate it from natural rock outcrop or historic construction.
 - **Imagery:** [Google Maps Satellite](https://www.google.com/maps?q=34.196311,-112.096588&t=k) · [Google Earth](https://earth.google.com/web/@34.196311,-112.096588,1200a,800d,35y,0h,0t,0r) · [CalTopo](https://caltopo.com/map.html#ll=34.196311,-112.096588&z=17&b=imagery)
 
 ![r016894_c001781__c000](docs/findings/plates/r016894_c001781__c000.png)
@@ -136,7 +136,7 @@ These are novel candidates (unmatched against the public site index). Descriptio
 
 - **WGS84:** `(34.230454, -112.053338)` · elevation `1,089.0 m` · class `enclosure` · radius `12.4 m`
 - **Scores:** proposer `0.578` · critic `0.71` · combined `0.411`
-- **Morphology:** Rectangular masonry outlier roomblock across the canyon from a known pueblo. Closed, coherent rim (`max |Δz| = 2.349 m`, mean rim relief `1.025 m`, closure `1.00`, mean slope `5.71°`) with `59.8 pts/m²` support. Plausible outlying roomblock; candidate remains unmatched in the public index.
+- **Morphology:** Rectangular masonry outlier roomblock across the canyon from a known pueblo. Closed, coherent rim (`max |Δz| = 2.349 m`, mean rim relief `1.025 m`, closure `1.00`, mean slope `5.71°`) with `59.8 pts/m²` support. Plausible outlying roomblock; remains unmatched in the public index.
 - **Imagery:** [Google Maps Satellite](https://www.google.com/maps?q=34.230454,-112.053338&t=k) · [Google Earth](https://earth.google.com/web/@34.230454,-112.053338,1200a,800d,35y,0h,0t,0r) · [CalTopo](https://caltopo.com/map.html#ll=34.230454,-112.053338&z=17&b=imagery)
 
 ![r016911_c001798__c001](docs/findings/plates/r016911_c001798__c001.png)
@@ -190,7 +190,7 @@ These are novel candidates (unmatched against the public site index). Descriptio
 
 - **WGS84:** `(34.199987, -112.101885)` · elevation `1,028.6 m` · class `enclosure` · radius `12.7 m`
 - **Scores:** proposer `0.490` · critic `0.71` · combined `0.348`
-- **Morphology:** Circular ring-berm enclosure with closed, steep rim (`max |Δz| = 3.870 m`, mean rim relief `2.215 m`, closure `1.00`, mean slope `12.49°`) and `67.4 pts/m²` support. **Honest ambiguity:** a circular earthen ring in this Arizona rangeland setting could be a historic earthen stock tank as plausibly as a prehistoric stone ring; it should not be interpreted as archaeological without field and archival confirmation.
+- **Morphology:** Circular ring-berm enclosure with closed, steep rim (`max |Δz| = 3.870 m`, mean rim relief `2.215 m`, closure `1.00`, mean slope `12.49°`) and `67.4 pts/m²` support. **Honest ambiguity:** a circular earthen ring in this Arizona rangeland could be a historic earthen stock tank as plausibly as a prehistoric stone ring; do not interpret it as archaeological without field and archival confirmation.
 - **Imagery:** [Google Maps Satellite](https://www.google.com/maps?q=34.199987,-112.101885&t=k) · [Google Earth](https://earth.google.com/web/@34.199987,-112.101885,1200a,800d,35y,0h,0t,0r) · [CalTopo](https://caltopo.com/map.html#ll=34.199987,-112.101885&z=17&b=imagery)
 
 ![r016896_c001778__c000](docs/findings/plates/r016896_c001778__c000.png)
@@ -199,13 +199,12 @@ These are novel candidates (unmatched against the public site index). Descriptio
 
 ## Section 2 — Blind Public Known-Site Confirmations (8 plates)
 
-These candidates were discovered blind by the proposer and critic, then matched after the fact to public labels in the preserved v1 site catalog within the `150 m` match radius. They serve as a live calibration check that the pipeline recovers real public sites from the same terrain evidence.
+These candidates were discovered blind by the proposer and critic, then matched after the fact to public labels in the preserved v1 site catalog within the `150 m` match radius. They are a live calibration check that the pipeline recovers real public sites from the same terrain evidence. Each plate matched a public site; unnamed entries are public sites whose catalog names are withheld here.
 
 ### r016896_c001776__c000 — Agua Fria: public known site (unnamed)
 
 - **WGS84:** `(34.199879, -112.106815)` · elevation `1,073.4 m` · class `enclosure` · radius `23.1 m`
 - **Scores:** proposer `0.930` · critic `0.86` · combined `0.800`
-- **Public match:** unnamed public archaeological site (within `150 m` match radius)
 - **Morphology:** Closed enclosure anomaly with strong rim (`max |Δz| = 2.887 m`, mean rim relief `1.680 m`, closure `1.00`, mean slope `6.66°`) and `73.4 pts/m²` support. Highest combined score among the known-site confirmations.
 - **Imagery:** [Google Maps Satellite](https://www.google.com/maps?q=34.199879,-112.106815&t=k) · [Google Earth](https://earth.google.com/web/@34.199879,-112.106815,1200a,800d,35y,0h,0t,0r) · [CalTopo](https://caltopo.com/map.html#ll=34.199879,-112.106815&z=17&b=imagery)
 
@@ -215,7 +214,6 @@ These candidates were discovered blind by the proposer and critic, then matched 
 
 - **WGS84:** `(34.19256, -112.063517)` · elevation `1,140.5 m` · class `enclosure` · radius `22.0 m`
 - **Scores:** proposer `0.920` · critic `0.86` · combined `0.791`
-- **Public match:** unnamed public archaeological site (within `150 m` match radius)
 - **Morphology:** Closed enclosure anomaly with coherent rim (`max |Δz| = 1.745 m`, mean rim relief `1.261 m`, closure `1.00`, mean slope `5.84°`) and dense support (`82.6 pts/m²`).
 - **Imagery:** [Google Maps Satellite](https://www.google.com/maps?q=34.19256,-112.063517&t=k) · [Google Earth](https://earth.google.com/web/@34.19256,-112.063517,1200a,800d,35y,0h,0t,0r) · [CalTopo](https://caltopo.com/map.html#ll=34.19256,-112.063517&z=17&b=imagery)
 
@@ -225,7 +223,7 @@ These candidates were discovered blind by the proposer and critic, then matched 
 
 - **WGS84:** `(34.25182, -112.033355)` · elevation `1,114.9 m` · class `compound` · radius `26.5 m`
 - **Scores:** proposer `0.916` · critic `0.86` · combined `0.788`
-- **Public match:** `Pueblo La Plata` (public site, within `150 m` match radius)
+- **Public match:** `Pueblo La Plata`
 - **Morphology:** Compound anomaly matching public Pueblo La Plata, with strong closed rim (`max |Δz| = 4.268 m`, mean rim relief `2.041 m`, closure `1.00`, mean slope `7.41°`) and `76.9 pts/m²` support.
 - **Imagery:** [Google Maps Satellite](https://www.google.com/maps?q=34.25182,-112.033355&t=k) · [Google Earth](https://earth.google.com/web/@34.25182,-112.033355,1200a,800d,35y,0h,0t,0r) · [CalTopo](https://caltopo.com/map.html#ll=34.25182,-112.033355&z=17&b=imagery)
 
@@ -235,7 +233,6 @@ These candidates were discovered blind by the proposer and critic, then matched 
 
 - **WGS84:** `(34.194382, -112.06382)` · elevation `1,135.1 m` · class `compound` · radius `19.1 m`
 - **Scores:** proposer `0.869` · critic `0.86` · combined `0.748`
-- **Public match:** unnamed public archaeological site (within `150 m` match radius)
 - **Morphology:** Compound enclosure anomaly with closed rim (`max |Δz| = 1.858 m`, mean rim relief `0.902 m`, closure `1.00`, mean slope `7.28°`) and `93.9 pts/m²` support.
 - **Imagery:** [Google Maps Satellite](https://www.google.com/maps?q=34.194382,-112.06382&t=k) · [Google Earth](https://earth.google.com/web/@34.194382,-112.06382,1200a,800d,35y,0h,0t,0r) · [CalTopo](https://caltopo.com/map.html#ll=34.194382,-112.06382&z=17&b=imagery)
 
@@ -245,7 +242,6 @@ These candidates were discovered blind by the proposer and critic, then matched 
 
 - **WGS84:** `(34.218717, -112.095824)` · elevation `1,067.5 m` · class `compound` · radius `17.9 m`
 - **Scores:** proposer `0.866` · critic `0.71` · combined `0.615`
-- **Public match:** unnamed public archaeological site (within `150 m` match radius)
 - **Morphology:** Compound anomaly with closed rim (`max |Δz| = 1.377 m`, mean rim relief `0.784 m`, closure `1.00`, mean slope `7.20°`) and `87.9 pts/m²` support.
 - **Imagery:** [Google Maps Satellite](https://www.google.com/maps?q=34.218717,-112.095824&t=k) · [Google Earth](https://earth.google.com/web/@34.218717,-112.095824,1200a,800d,35y,0h,0t,0r) · [CalTopo](https://caltopo.com/map.html#ll=34.218717,-112.095824&z=17&b=imagery)
 
@@ -255,7 +251,6 @@ These candidates were discovered blind by the proposer and critic, then matched 
 
 - **WGS84:** `(34.204446, -112.055805)` · elevation `1,149.4 m` · class `enclosure` · radius `11.9 m`
 - **Scores:** proposer `0.674` · critic `0.86` · combined `0.580`
-- **Public match:** unnamed public archaeological site (within `150 m` match radius)
 - **Morphology:** Low-amplitude anomaly consistent with a pair of circular stone fieldhouse mounds. Subtle measurements (`max |Δz| = 0.652 m`, mean rim relief `0.088 m`, closure `0.25`, mean slope `2.76°`) reflect the low, broken mound rims; the public match supports interpretation as a subtle habitation feature.
 - **Imagery:** [Google Maps Satellite](https://www.google.com/maps?q=34.204446,-112.055805&t=k) · [Google Earth](https://earth.google.com/web/@34.204446,-112.055805,1200a,800d,35y,0h,0t,0r) · [CalTopo](https://caltopo.com/map.html#ll=34.204446,-112.055805&z=17&b=imagery)
 
@@ -265,7 +260,6 @@ These candidates were discovered blind by the proposer and critic, then matched 
 
 - **WGS84:** `(34.23128, -112.055638)` · elevation `1,031.8 m` · class `enclosure` · radius `16.3 m`
 - **Scores:** proposer `0.546` · critic `0.71` · combined `0.387`
-- **Public match:** unnamed public archaeological site (within `150 m` match radius)
 - **Morphology:** Closed enclosure anomaly with strong rim (`max |Δz| = 4.361 m`, mean rim relief `1.773 m`, closure `1.00`, mean slope `9.36°`) and `70.5 pts/m²` support.
 - **Imagery:** [Google Maps Satellite](https://www.google.com/maps?q=34.23128,-112.055638&t=k) · [Google Earth](https://earth.google.com/web/@34.23128,-112.055638,1200a,800d,35y,0h,0t,0r) · [CalTopo](https://caltopo.com/map.html#ll=34.23128,-112.055638&z=17&b=imagery)
 
@@ -275,7 +269,6 @@ These candidates were discovered blind by the proposer and critic, then matched 
 
 - **WGS84:** `(34.248105, -112.02579)` · elevation `1,133.6 m` · class `enclosure` · radius `13.3 m`
 - **Scores:** proposer `0.428` · critic `0.71` · combined `0.304`
-- **Public match:** unnamed public archaeological site (within `150 m` match radius)
 - **Morphology:** Subtle low-relief enclosure (`max |Δz| = 0.802 m`, mean rim relief `0.273 m`, closure `0.81`, mean slope `2.75°`) with dense support (`116.1 pts/m²`). Recovered and matched to a public unnamed site.
 - **Imagery:** [Google Maps Satellite](https://www.google.com/maps?q=34.248105,-112.02579&t=k) · [Google Earth](https://earth.google.com/web/@34.248105,-112.02579,1200a,800d,35y,0h,0t,0r) · [CalTopo](https://caltopo.com/map.html#ll=34.248105,-112.02579&z=17&b=imagery)
 
@@ -285,13 +278,13 @@ These candidates were discovered blind by the proposer and critic, then matched 
 
 ## Section 3 — Audited Modern / Natural False Positives (3 plates)
 
-These anomalies passed the automated proposer/critic gates but were audited and identified as modern or agricultural features. They are documented here as false positives and are **excluded** from archaeological claims. Their plates remain useful for inspecting model failure modes.
+These anomalies passed the automated proposer/critic gates but were audited and identified as modern or agricultural features. All three are excluded from archaeological claims; their plates remain useful for inspecting model failure modes.
 
 ### r017103_c001860__c000 — Verde Valley: modern gravel/aggregate quarry spoil pile
 
 - **WGS84:** `(34.618536, -111.907856)` · elevation `984.8 m` · class `compound` · radius `19.6 m`
 - **Scores:** proposer `0.795` · critic `0.71` · combined `0.565`
-- **Morphology and audit:** Closed high-relief anomaly (`max |Δz| = 5.139 m`, mean rim relief `3.174 m`, closure `1.00`, mean slope `10.20°`, `72.1 pts/m²` support). Strong proposer score, but context/imagery audit identifies an untagged modern gravel/aggregate quarry spoil pile. Excluded as a modern false positive.
+- **Morphology and audit:** Closed high-relief anomaly (`max |Δz| = 5.139 m`, mean rim relief `3.174 m`, closure `1.00`, mean slope `10.20°`, `72.1 pts/m²` support). Strong proposer score, but context/imagery audit identifies an untagged modern gravel/aggregate quarry spoil pile.
 - **Imagery:** [Google Maps Satellite](https://www.google.com/maps?q=34.618536,-111.907856&t=k) · [Google Earth](https://earth.google.com/web/@34.618536,-111.907856,1200a,800d,35y,0h,0t,0r) · [CalTopo](https://caltopo.com/map.html#ll=34.618536,-111.907856&z=17&b=imagery)
 
 ![r017103_c001860__c000](docs/findings/plates/r017103_c001860__c000.png)
@@ -300,7 +293,7 @@ These anomalies passed the automated proposer/critic gates but were audited and 
 
 - **WGS84:** `(35.026089, -110.709606)` · elevation `1,483.2 m` · class `compound` · radius `24.9 m`
 - **Scores:** proposer `0.717` · critic `0.71` · combined `0.509`
-- **Morphology and audit:** Low-relief linear-to-compound anomaly (`max |Δz| = 1.063 m`, mean rim relief `0.332 m`, closure `0.88`, mean slope `2.25°`) with sparse ground-return support (`16.0 pts/m²`). Audited as modern BNSF railroad yard tracks. Excluded as a modern false positive.
+- **Morphology and audit:** Low-relief linear-to-compound anomaly (`max |Δz| = 1.063 m`, mean rim relief `0.332 m`, closure `0.88`, mean slope `2.25°`) with sparse ground-return support (`16.0 pts/m²`). Audited as modern BNSF railroad yard tracks.
 - **Imagery:** [Google Maps Satellite](https://www.google.com/maps?q=35.026089,-110.709606&t=k) · [Google Earth](https://earth.google.com/web/@35.026089,-110.709606,1200a,800d,35y,0h,0t,0r) · [CalTopo](https://caltopo.com/map.html#ll=35.026089,-110.709606&z=17&b=imagery)
 
 ![r017303_c002350__c000](docs/findings/plates/r017303_c002350__c000.png)
@@ -309,7 +302,7 @@ These anomalies passed the automated proposer/critic gates but were audited and 
 
 - **WGS84:** `(32.934146, -111.545671)` · elevation `433.9 m` · class `compound` · radius `18.4 m`
 - **Scores:** proposer `0.814` · critic `0.87` · combined `0.708`
-- **Morphology and audit:** Compound anomaly with a high critic score (`0.87`) and combined score (`0.708`); `max |Δz| = 0.747 m`, mean rim relief `0.477 m`, closure `0.81`, mean slope `6.36°`, `70.1 pts/m²` support. Audited as stacked agricultural material / farm rows along an irrigated field boundary. Excluded as a modern agricultural false positive.
+- **Morphology and audit:** Compound anomaly with a high critic score (`0.87`) and combined score (`0.708`); `max |Δz| = 0.747 m`, mean rim relief `0.477 m`, closure `0.81`, mean slope `6.36°`, `70.1 pts/m²` support. Audited as stacked agricultural material / farm rows along an irrigated field boundary.
 - **Imagery:** [Google Maps Satellite](https://www.google.com/maps?q=32.934146,-111.545671&t=k) · [Google Earth](https://earth.google.com/web/@32.934146,-111.545671,1200a,800d,35y,0h,0t,0r) · [CalTopo](https://caltopo.com/map.html#ll=32.934146,-111.545671&z=17&b=imagery)
 
 ![r016268_c002004__c000](docs/findings/plates/r016268_c002004__c000.png)
@@ -321,12 +314,13 @@ These anomalies passed the automated proposer/critic gates but were audited and 
 - **Unmatched does not mean undiscovered or confirmed.** A novel candidate is a remote-sensing hypothesis. Confirmation requires review by qualified archaeologists and coordination with the appropriate state and tribal heritage authorities (for Arizona, AZSITE / Arizona State Museum, the State Historic Preservation Office, and tribal THPOs). Field visits require the relevant permits and landowner/tribal permissions.
 - **Redaction of restricted sites.** The scan encountered `2` matches against restricted-index sites (reported as an aggregate count only). No restricted site names, identifiers, or coordinates are reproduced in this report or in `README.md`; restricted matches were withheld during aggregation.
 - **Modern and natural look-alikes.** Rectilinear and circular relief anomalies can be caused by historic stock tanks, agricultural terracing/stacked farm material, quarry spoil, railroad grades, or natural rock and drainage patterns; the three audited false positives above are examples. The plates are evidence for expert review, not archaeological determinations.
-- **Coordinates are candidate tile centers.** Published WGS84 coordinates are tile-level candidate centers for verification, not legal site boundaries or precise feature extents. Radar/lidar signatures and coordinates should not be treated as authoritative until field-verified.
+- **Coordinates are candidate tile centers.** Published WGS84 coordinates are tile-level candidate centers for verification, not legal site boundaries or precise feature extents. LiDAR signatures and coordinates should not be treated as authoritative until field-verified.
 - **Scores are decision aids.** Proposer, critic, and combined scores rank candidates for review; they are not calibrated probabilities that a feature is an archaeological site.
 
 ## Provenance and reproduction
 
 - Per-corridor scan outputs: `runs_v2/az_scan_<corridor>/discoveries.json` (9 corridors). Statewide aggregation: `runs_v2/az_statewide_explorer/discoveries_combined.json`.
+- Model provenance: locked proposer `proposer_soup_a80` (`0.8 * run11 + 0.2 * run12`), run8 local 3B `mlx-vlm` critic LoRA, and deterministic metric/GIS vetoes.
 - Scan geometry and model configuration: `0.5 m` lidar tiles (`512 px`, `448 px` stride = `224 m` step, `EPSG:32612`), terrain backbone `convnext_small`, aerial backbone `resnet18`, local `mlx` critic, `150 m` known-site match radius, corridor coarse/fine thresholds between `0.085` and `0.20`.
 - Rendering: 6-panel plates (`Fixed-Metric LRM 6 m`, `Chiba Red Relief`, `Multi-Azimuth Hillshade`, `NAIP RGB`, `Ground-Return Support Density`, `Detrended Radial Cross-Section`) were rendered by the Earthmark Stage 3 critic plate pipeline; the `25` public plates in `docs/findings/plates/` are reproductions of the audited candidates.
 
